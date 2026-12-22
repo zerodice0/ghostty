@@ -2965,33 +2965,33 @@ pub fn cursorIsAtPrompt(self: *Terminal) bool {
     };
 }
 
-/// Horizontal tab moves the cursor to the next tabstop, clearing
-/// the screen to the left the tabstop.
-pub fn horizontalTab(self: *Terminal) void {
-    while (self.screens.active.cursor.x < self.scrolling_region.right) {
-        // Move the cursor right
-        self.screens.active.cursorRight(1);
-
-        // If the last cursor position was a tabstop we return. We do
-        // "last cursor position" because we want a space to be written
-        // at the tabstop unless we're at the end (the while condition).
-        if (self.tabstops.get(self.screens.active.cursor.x)) return;
+/// Move forward by count tab stops, stopping at the right margin.
+pub fn horizontalTab(self: *Terminal, count: u16) void {
+    const screen = self.screens.active;
+    const right_limit = self.scrolling_region.right;
+    const start = screen.cursor.x;
+    var x = start;
+    for (0..count) |_| {
+        if (x >= right_limit) break;
+        x = @intCast(self.tabstops.next(x + 1, right_limit) orelse right_limit);
     }
+
+    // The screen-level move keeps pending wrap unchanged.
+    if (x != start) screen.cursorRight(x - start);
 }
 
-// Same as horizontalTab but moves to the previous tabstop instead of the next.
-pub fn horizontalTabBack(self: *Terminal) void {
-    // With origin mode enabled, our leftmost limit is the left margin.
+/// Move backward by count tab stops, stopping at the left margin in origin mode.
+pub fn horizontalTabBack(self: *Terminal, count: u16) void {
+    const screen = self.screens.active;
     const left_limit = if (self.modes.get(.origin)) self.scrolling_region.left else 0;
-
-    while (true) {
-        // If we're already at the edge of the screen, then we're done.
-        if (self.screens.active.cursor.x <= left_limit) return;
-
-        // Move the cursor left
-        self.screens.active.cursorLeft(1);
-        if (self.tabstops.get(self.screens.active.cursor.x)) return;
+    const start = screen.cursor.x;
+    var x = start;
+    for (0..count) |_| {
+        if (x <= left_limit) break;
+        x = @intCast(self.tabstops.previous(left_limit, x - 1) orelse left_limit);
     }
+
+    if (x != start) screen.cursorLeft(start - x);
 }
 
 /// Clear tab stops.
@@ -8612,7 +8612,7 @@ test "Terminal: print with wraparound disabled clears pending wrap after CBT" {
         try t.printString("abcdef");
         t.modes.set(.wraparound, false);
         // CBT preserves pending wrap even though the cursor leaves the margin.
-        t.horizontalTabBack();
+        t.horizontalTabBack(1);
         try testing.expect(t.screens.active.cursor.pending_wrap);
         try t.print('x');
         try testing.expect(!t.screens.active.cursor.pending_wrap);
@@ -9260,17 +9260,17 @@ test "Terminal: horizontal tabs" {
 
     // HT
     try t.print('1');
-    t.horizontalTab();
+    t.horizontalTab(1);
     try testing.expectEqual(@as(usize, 8), t.screens.active.cursor.x);
 
     // HT
-    t.horizontalTab();
+    t.horizontalTab(1);
     try testing.expectEqual(@as(usize, 16), t.screens.active.cursor.x);
 
     // HT at the end
-    t.horizontalTab();
+    t.horizontalTab(1);
     try testing.expectEqual(@as(usize, 19), t.screens.active.cursor.x);
-    t.horizontalTab();
+    t.horizontalTab(1);
     try testing.expectEqual(@as(usize, 19), t.screens.active.cursor.x);
 }
 
@@ -9283,7 +9283,7 @@ test "Terminal: horizontal tabs starting on tabstop" {
     t.setCursorPos(t.screens.active.cursor.y, 9);
     try t.print('X');
     t.setCursorPos(t.screens.active.cursor.y, 9);
-    t.horizontalTab();
+    t.horizontalTab(1);
     try t.print('A');
 
     {
@@ -9303,7 +9303,7 @@ test "Terminal: horizontal tabs with right margin" {
     t.scrolling_region.right = 5;
     t.setCursorPos(t.screens.active.cursor.y, 1);
     try t.print('X');
-    t.horizontalTab();
+    t.horizontalTab(1);
     try t.print('A');
 
     {
@@ -9323,17 +9323,17 @@ test "Terminal: horizontal tabs back" {
     t.setCursorPos(t.screens.active.cursor.y, 20);
 
     // HT
-    t.horizontalTabBack();
+    t.horizontalTabBack(1);
     try testing.expectEqual(@as(usize, 16), t.screens.active.cursor.x);
 
     // HT
-    t.horizontalTabBack();
+    t.horizontalTabBack(1);
     try testing.expectEqual(@as(usize, 8), t.screens.active.cursor.x);
 
     // HT
-    t.horizontalTabBack();
+    t.horizontalTabBack(1);
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
-    t.horizontalTabBack();
+    t.horizontalTabBack(1);
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
 }
 
@@ -9346,7 +9346,7 @@ test "Terminal: horizontal tabs back starting on tabstop" {
     t.setCursorPos(t.screens.active.cursor.y, 9);
     try t.print('X');
     t.setCursorPos(t.screens.active.cursor.y, 9);
-    t.horizontalTabBack();
+    t.horizontalTabBack(1);
     try t.print('A');
 
     {
@@ -9367,7 +9367,7 @@ test "Terminal: horizontal tabs with left margin in origin mode" {
     t.scrolling_region.right = 5;
     t.setCursorPos(1, 2);
     try t.print('X');
-    t.horizontalTabBack();
+    t.horizontalTabBack(1);
     try t.print('A');
 
     {
@@ -9388,13 +9388,93 @@ test "Terminal: horizontal tab back with cursor before left margin" {
     t.modes.set(.enable_left_and_right_margin, true);
     t.setLeftAndRightMargin(5, 0);
     t.restoreCursor();
-    t.horizontalTabBack();
+    t.horizontalTabBack(1);
     try t.print('X');
 
     {
         const str = try t.plainString(testing.allocator);
         defer testing.allocator.free(str);
         try testing.expectEqualStrings("X", str);
+    }
+}
+
+test "Terminal: counted tabs match cell-by-cell movement" {
+    const alloc = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5441_4253);
+    const rand = prng.random();
+
+    for (1..701) |width| {
+        const cols: size.CellCountInt = @intCast(width);
+        var t = try init(testing.io, alloc, .{ .cols = cols, .rows = 2 });
+        defer t.deinit(alloc);
+        var stream = t.vtStream();
+        defer stream.deinit();
+
+        switch (width % 4) {
+            0 => {},
+            1 => t.tabstops.reset(0),
+            2, 3 => {
+                t.tabstops.reset(0);
+                const mask: u8 = if (width % 4 == 2) 63 else 1;
+                for (0..width) |col| {
+                    if (rand.int(u8) & mask == 0) t.tabstops.set(col);
+                }
+            },
+            else => unreachable,
+        }
+
+        const screen = t.screens.active;
+        for ([_]bool{ false, true }) |origin| {
+            t.modes.set(.origin, origin);
+            t.scrolling_region.left = rand.intRangeAtMost(size.CellCountInt, 0, cols -| 2);
+            t.scrolling_region.right = rand.intRangeAtMost(
+                size.CellCountInt,
+                @min(t.scrolling_region.left + 1, cols - 1),
+                cols - 1,
+            );
+            for ([_]bool{ false, true }) |backward| {
+                for ([_]u16{ 0, 1, rand.intRangeAtMost(u16, 2, 8), std.math.maxInt(u16) }) |count| {
+                    const x = rand.intRangeAtMost(size.CellCountInt, 0, cols - 1);
+                    const y = rand.intRangeAtMost(size.CellCountInt, 0, t.rows - 1);
+                    const pending_wrap = rand.boolean();
+                    screen.cursorAbsolute(x, y);
+                    screen.cursor.pending_wrap = pending_wrap;
+                    for (0..count) |_| {
+                        const before = screen.cursor.x;
+                        if (backward) {
+                            const limit = if (origin) t.scrolling_region.left else 0;
+                            while (screen.cursor.x > limit) {
+                                screen.cursorLeft(1);
+                                if (t.tabstops.get(screen.cursor.x)) break;
+                            }
+                        } else {
+                            while (screen.cursor.x < t.scrolling_region.right) {
+                                screen.cursorRight(1);
+                                if (t.tabstops.get(screen.cursor.x)) break;
+                            }
+                        }
+                        if (screen.cursor.x == before) break;
+                    }
+                    const expected = screen.cursor;
+                    const expected_pin_x = expected.page_pin.x;
+
+                    screen.cursorAbsolute(x, y);
+                    screen.cursor.pending_wrap = pending_wrap;
+                    var buf: [8]u8 = undefined;
+                    stream.nextSlice(if (!backward and count == 1) "\t" else try std.fmt.bufPrint(
+                        &buf,
+                        "\x1b[{d}{c}",
+                        .{ count, @as(u8, if (backward) 'Z' else 'I') },
+                    ));
+                    try testing.expectEqual(expected.x, screen.cursor.x);
+                    try testing.expectEqual(expected.y, screen.cursor.y);
+                    try testing.expectEqual(expected.pending_wrap, screen.cursor.pending_wrap);
+                    try testing.expectEqual(expected.page_row, screen.cursor.page_row);
+                    try testing.expectEqual(expected.page_cell, screen.cursor.page_cell);
+                    try testing.expectEqual(expected_pin_x, screen.cursor.page_pin.x);
+                }
+            }
+        }
     }
 }
 
@@ -16125,11 +16205,11 @@ test "Terminal: tabClear single" {
     var t = try init(io_impl, alloc, .{ .cols = 30, .rows = 5 });
     defer t.deinit(alloc);
 
-    t.horizontalTab();
+    t.horizontalTab(1);
     t.tabClear(.current);
     try testing.expect(!t.isDirty(.{ .active = .{ .x = 0, .y = 0 } }));
     t.setCursorPos(1, 1);
-    t.horizontalTab();
+    t.horizontalTab(1);
     try testing.expectEqual(@as(usize, 16), t.screens.active.cursor.x);
 }
 
@@ -16142,7 +16222,7 @@ test "Terminal: tabClear all" {
     t.tabClear(.all);
     try testing.expect(!t.isDirty(.{ .active = .{ .x = 0, .y = 0 } }));
     t.setCursorPos(1, 1);
-    t.horizontalTab();
+    t.horizontalTab(1);
     try testing.expectEqual(@as(usize, 29), t.screens.active.cursor.x);
 }
 

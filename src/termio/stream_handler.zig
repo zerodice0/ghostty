@@ -234,8 +234,8 @@ pub const StreamHandler = struct {
             .print_repeat => try self.terminal.printRepeat(value),
             .bell => self.bell(),
             .backspace => self.terminal.backspace(),
-            .horizontal_tab => self.horizontalTab(value),
-            .horizontal_tab_back => self.horizontalTabBack(value),
+            .horizontal_tab => self.terminal.horizontalTab(value),
+            .horizontal_tab_back => self.terminal.horizontalTabBack(value),
             .linefeed => {
                 @branchHint(.likely);
                 try self.linefeed();
@@ -554,22 +554,6 @@ pub const StreamHandler = struct {
 
     inline fn bell(self: *StreamHandler) void {
         self.surfaceMessageWriter(.ring_bell);
-    }
-
-    inline fn horizontalTab(self: *StreamHandler, count: u16) void {
-        for (0..count) |_| {
-            const x = self.terminal.screens.active.cursor.x;
-            self.terminal.horizontalTab();
-            if (x == self.terminal.screens.active.cursor.x) break;
-        }
-    }
-
-    inline fn horizontalTabBack(self: *StreamHandler, count: u16) void {
-        for (0..count) |_| {
-            const x = self.terminal.screens.active.cursor.x;
-            self.terminal.horizontalTabBack();
-            if (x == self.terminal.screens.active.cursor.x) break;
-        }
     }
 
     inline fn linefeed(self: *StreamHandler) !void {

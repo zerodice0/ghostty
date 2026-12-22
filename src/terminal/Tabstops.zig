@@ -19,6 +19,11 @@ const assert = @import("../quirks.zig").inlineAssert;
 const Unit = u8;
 const unit_bits = @bitSizeOf(Unit);
 
+const Word = usize;
+const word_bytes = @sizeOf(Word);
+const word_bits = @bitSizeOf(Word);
+const WordShift = std.math.Log2Int(Word);
+
 /// The number of columns we preallocate for. This is kind of high which
 /// costs us some memory, but this is more columns than my 6k monitor at
 /// 12-point font size, so this should prevent allocation in almost all
@@ -116,6 +121,51 @@ pub fn get(self: Tabstops, col: usize) bool {
     };
 
     return unit & mask == mask;
+}
+
+/// Find the first stop in the inclusive range, or null if there is none.
+pub fn next(self: *const Tabstops, first: usize, last: usize) ?usize {
+    var i = first / word_bits;
+    const end = last / word_bits;
+    var bits = self.word(i) & (~@as(Word, 0) << @as(WordShift, @intCast(first % word_bits)));
+    while (bits == 0) {
+        if (i == end) return null;
+        i += 1;
+        bits = self.word(i);
+    }
+
+    const col = i * word_bits + @ctz(bits);
+    return if (col <= last) col else null;
+}
+
+/// Find the last stop in the inclusive range, or null if there is none.
+pub fn previous(self: *const Tabstops, first: usize, last: usize) ?usize {
+    var i = last / word_bits;
+    const end = first / word_bits;
+    var bits = self.word(i) & (~@as(Word, 0) >> @as(WordShift, @intCast(word_bits - 1 - last % word_bits)));
+    while (bits == 0) {
+        if (i == end) return null;
+        i -= 1;
+        bits = self.word(i);
+    }
+
+    const col = i * word_bits + (word_bits - 1 - @clz(bits));
+    return if (col >= first) col else null;
+}
+
+inline fn word(self: *const Tabstops, i: usize) Word {
+    const offset = i * word_bytes;
+    if (offset < prealloc_count) {
+        return std.mem.readInt(Word, self.prealloc_stops[offset..][0..word_bytes], .little);
+    }
+
+    const tail = self.dynamic_stops[offset - prealloc_count ..];
+    if (tail.len >= word_bytes) return std.mem.readInt(Word, tail[0..word_bytes], .little);
+
+    // The dynamic segment is byte-sized, so its last word can be partial.
+    var bits: Word = 0;
+    for (tail, 0..) |byte, j| bits |= @as(Word, byte) << @as(WordShift, @intCast(j * unit_bits));
+    return bits;
 }
 
 const resize_tw = tripwire.module(enum {
@@ -229,6 +279,24 @@ test "Tabstops: dynamic allocations" {
 
     // Prealloc still works
     try testing.expect(!t.get(5));
+}
+
+test "Tabstops: word searches across storage segments" {
+    const boundary = prealloc_columns;
+    const last = boundary + 2 * word_bits + 4;
+    var t = try init(testing.allocator, last + 1, 0);
+    defer t.deinit(testing.allocator);
+    for ([_]usize{ 0, boundary - 1, boundary, last }) |col| t.set(col);
+
+    try testing.expectEqual(@as(?usize, boundary - 1), t.next(1, last));
+    try testing.expectEqual(@as(?usize, boundary), t.next(boundary, last));
+    try testing.expectEqual(@as(?usize, last), t.next(boundary + 1, last));
+    try testing.expectEqual(@as(?usize, null), t.next(boundary + 1, last - 1));
+
+    try testing.expectEqual(@as(?usize, last), t.previous(0, last));
+    try testing.expectEqual(@as(?usize, boundary), t.previous(0, last - 1));
+    try testing.expectEqual(@as(?usize, boundary - 1), t.previous(0, boundary - 1));
+    try testing.expectEqual(@as(?usize, null), t.previous(1, boundary - 2));
 }
 
 test "Tabstops: resize to existing capacity does not allocate" {

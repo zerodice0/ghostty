@@ -706,8 +706,8 @@ pub const Handler = struct {
             .delete_lines => self.terminal.deleteLines(value),
             .scroll_up => try self.terminal.scrollUp(value),
             .scroll_down => self.terminal.scrollDown(value),
-            .horizontal_tab => self.horizontalTab(value),
-            .horizontal_tab_back => self.horizontalTabBack(value),
+            .horizontal_tab => self.terminal.horizontalTab(value),
+            .horizontal_tab_back => self.terminal.horizontalTabBack(value),
             .tab_clear_current => self.terminal.tabClear(.current),
             .tab_clear_all => self.terminal.tabClear(.all),
             .tab_set => self.terminal.tabSet(),
@@ -2083,22 +2083,6 @@ pub const Handler = struct {
         var buf: [24]u8 = undefined;
         const resp = std.mem.printSentinel(&buf, "\x1b[{s}", .{report}, 0) catch return;
         self.writePty(resp);
-    }
-
-    inline fn horizontalTab(self: *Handler, count: u16) void {
-        for (0..count) |_| {
-            const x = self.terminal.screens.active.cursor.x;
-            self.terminal.horizontalTab();
-            if (x == self.terminal.screens.active.cursor.x) break;
-        }
-    }
-
-    inline fn horizontalTabBack(self: *Handler, count: u16) void {
-        for (0..count) |_| {
-            const x = self.terminal.screens.active.cursor.x;
-            self.terminal.horizontalTabBack();
-            if (x == self.terminal.screens.active.cursor.x) break;
-        }
     }
 
     /// Report that a render hold began or ended. See `Effects.render_hold`.
