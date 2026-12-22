@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = @import("../quirks.zig").inlineAssert;
+const fastmem = @import("../fastmem.zig");
 const font = @import("../font/main.zig");
 const terminal = @import("../terminal/main.zig");
 const renderer = @import("../renderer.zig");
@@ -214,6 +215,35 @@ pub const Contents = struct {
         self.full_revision = self.revision;
     }
 
+    /// Move retained rows by a nonzero signed y offset. The caller must
+    /// clear and rebuild the exposed rows. The cursor has its own lists
+    /// and does not move with the row contents.
+    pub fn shiftRows(self: *Contents, shift: isize) void {
+        const rows: usize = self.size.rows;
+        const columns: usize = self.size.columns;
+        const amount = @abs(shift);
+        assert(amount > 0 and amount < rows);
+
+        const fg = self.fg_rows[1..][0..rows];
+        const retained = rows - amount;
+        const src = if (shift < 0) amount else 0;
+        const dst = if (shift > 0) amount else 0;
+        fastmem.rotate(CellTextRow, fg, if (shift < 0) amount else retained);
+        for (fg[dst..][0..retained], dst..) |row, y| {
+            for (row.items) |*instance| instance.grid_pos[1] = @intCast(y);
+        }
+
+        fastmem.move(
+            shaderpkg.CellBg,
+            self.bg_cells[dst * columns ..][0 .. retained * columns],
+            self.bg_cells[src * columns ..][0 .. retained * columns],
+        );
+
+        // Both the background rows and packed foreground offsets moved.
+        self.revision += 1;
+        self.full_revision = self.revision;
+    }
+
     /// Set the cursor value. If the value is null then the cursor is hidden.
     pub fn setCursor(
         self: *Contents,
@@ -309,6 +339,65 @@ pub const Contents = struct {
         self.fg_rows[y + 1].clearRetainingCapacity();
     }
 };
+
+test "shifted GPU rows match a full rewrite in either direction" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const grid: renderer.GridSize = .{ .rows = 5, .columns = 3 };
+    const Scene = struct {
+        fn row(out: *Contents, y: usize, id: u8) void {
+            const old_len = out.fg_rows[y + 1].items.len;
+            out.clear(@intCast(y));
+            for (0..out.size.columns) |x| out.bgCell(y, x).* = .{ id, @intCast(x), 0, 255 };
+            for (0..id % 4) |x| {
+                var item = std.mem.zeroes(shaderpkg.CellText);
+                item.grid_pos = .{ @intCast(x), @intCast(y) };
+                item.color = .{ id, 1, 2, 255 };
+                item.glyph_pos = .{ id, @intCast(x) };
+                out.fg_rows[y + 1].appendAssumeCapacity(item);
+            }
+            out.rowRebuilt(@intCast(y), old_len);
+        }
+    };
+
+    const before = [_]u8{ 1, 2, 3, 4, 5 };
+    for ([_]isize{ -1, 2 }) |shift| {
+        var moved: Contents = .{};
+        defer moved.deinit(alloc);
+        try moved.resize(alloc, grid);
+        var fresh: Contents = .{};
+        defer fresh.deinit(alloc);
+        try fresh.resize(alloc, grid);
+
+        var cursor = std.mem.zeroes(shaderpkg.CellText);
+        cursor.grid_pos = .{ 2, 2 };
+        const cursor_style: renderer.CursorStyle = if (shift < 0) .bar else .block;
+        moved.setCursor(cursor, cursor_style);
+        fresh.setCursor(cursor, cursor_style);
+        for (before, 0..) |id, y| Scene.row(&moved, y, id);
+        const slot = moved.revision;
+        moved.shiftRows(shift);
+
+        var after = if (shift < 0) [_]u8{ 2, 3, 4, 5, 6 } else [_]u8{ 6, 7, 1, 2, 3 };
+        after[2] = 9; // A retained row can be edited in the same update.
+        for (after, 0..) |id, y| {
+            if (id >= 6) Scene.row(&moved, y, id);
+            Scene.row(&fresh, y, id);
+        }
+
+        try testing.expectEqualSlices(shaderpkg.CellBg, fresh.bg_cells, moved.bg_cells);
+        var total: usize = 0;
+        for (fresh.fg_rows, moved.fg_rows) |expected, actual| {
+            try testing.expectEqualSlices(shaderpkg.CellText, expected.items, actual.items);
+            total += expected.items.len;
+        }
+        try testing.expectEqual(Contents.Upload{
+            .bg = .{ .end = fresh.bg_cells.len },
+            .fg = .{ .end = fresh.fg_rows.len },
+            .fg_count = total,
+        }, moved.uploadSince(slot).?);
+    }
+}
 
 test "cell uploads are relative to each slot revision" {
     const testing = std.testing;

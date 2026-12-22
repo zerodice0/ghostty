@@ -62,15 +62,30 @@ fn invalidatePosition(
     }
 }
 
+fn shiftedPosition(
+    position: terminal.Coordinate,
+    shift: isize,
+    rows: usize,
+) ?terminal.Coordinate {
+    const y = @as(isize, @intCast(position.y)) + shift;
+    if (y < 0 or @as(usize, @intCast(y)) >= rows) return null;
+    return .{ .x = position.x, .y = @intCast(y) };
+}
+
 fn invalidateLinks(
     dirty: []bool,
     old: *const terminal.RenderState.CellSet,
     new: *const terminal.RenderState.CellSet,
+    shift: isize,
 ) void {
     for (old.keys()) |position| {
-        if (position.y < dirty.len and !dirty[position.y] and !new.contains(position)) {
-            dirty[position.y] = true;
-        }
+        const moved = shiftedPosition(position, shift, dirty.len) orelse continue;
+        if (!dirty[moved.y] and !new.contains(moved)) dirty[moved.y] = true;
+    }
+    for (new.keys()) |position| {
+        if (position.y >= dirty.len or dirty[position.y]) continue;
+        const before = shiftedPosition(position, -shift, dirty.len);
+        if (before == null or !old.contains(before.?)) dirty[position.y] = true;
     }
 }
 
@@ -115,9 +130,15 @@ test "link invalidation compares cells independently of traversal order" {
     for ([_]terminal.Coordinate{ c, b, d }) |p| try new.put(testing.allocator, p, {});
 
     var dirty = @as([4]bool, @splat(false));
-    invalidateLinks(&dirty, &old, &new);
-    invalidateLinks(&dirty, &new, &old);
+    invalidateLinks(&dirty, &old, &new, 0);
     try testing.expectEqual([_]bool{ true, false, false, true }, dirty);
+
+    new.clearRetainingCapacity();
+    try new.put(testing.allocator, .{ .x = b.x, .y = 0 }, {});
+    try new.put(testing.allocator, d, {});
+    dirty = @splat(false);
+    invalidateLinks(&dirty, &old, &new, -1);
+    try testing.expectEqual([_]bool{ false, true, false, true }, dirty);
 }
 
 /// Create a renderer type with the provided graphics API wrapper.
@@ -1572,6 +1593,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // terminal content. Their old and new footprints are diffed below.
                 state.terminal.flags.dirty.preedit = false;
                 state.terminal.screens.active.dirty.hyperlink_hover = false;
+                self.terminal_state.reuse_rows = true;
                 self.terminal_state.beginUpdate(self.alloc, state.terminal) catch |err| {
                     self.terminal_state.deinit(self.alloc);
                     self.terminal_state = .empty;
@@ -1674,23 +1696,26 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     log.warn("error searching for regex links err={}", .{err});
                 };
 
-                const dirty = self.terminal_state.row_data.items(.dirty);
-                invalidateLinks(dirty, &self.links, links);
-                invalidateLinks(dirty, links, &self.links);
+                const snapshot = &self.terminal_state;
+                const dirty = snapshot.row_data.items(.dirty)[snapshot.viewportStart()..][0..snapshot.rows];
+                invalidateLinks(dirty, &self.links, links, snapshot.row_shift);
                 std.mem.swap(terminal.RenderState.CellSet, &self.links, links);
             }
 
             // Clear our highlight state and update.
             if (self.search_matches_dirty or self.terminal_state.dirty != .false) {
+                const only_dirty = !self.search_matches_dirty and self.terminal_state.dirty == .partial;
                 self.search_matches_dirty = false;
 
-                // Clear the prior highlights
+                // Unchanged matches follow retained rows by their page pins.
                 const row_data = self.terminal_state.row_data.slice();
+                const range = self.terminal_state.rowDataRange();
                 var any_dirty: bool = false;
                 for (
-                    row_data.items(.highlights),
-                    row_data.items(.dirty),
+                    row_data.items(.highlights)[range.start..range.end],
+                    row_data.items(.dirty)[range.start..range.end],
                 ) |*highlights, *dirty| {
+                    if (only_dirty and !dirty.*) continue;
                     if (highlights.items.len > 0) {
                         highlights.clearRetainingCapacity();
                         dirty.* = true;
@@ -1701,27 +1726,33 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     self.terminal_state.dirty = .partial;
                 }
 
-                // NOTE: The order below matters. Highlights added earlier
-                // will take priority.
+                // Highlights added earlier take priority.
+                const appendHighlights: *const @TypeOf(terminal.RenderState.updateHighlightsFlattened) =
+                    if (only_dirty)
+                        &terminal.RenderState.updateDirtyHighlightsFlattened
+                    else
+                        &terminal.RenderState.updateHighlightsFlattened;
 
                 if (self.search_selected_match) |m| {
-                    self.terminal_state.updateHighlightsFlattened(
+                    appendHighlights(
+                        &self.terminal_state,
                         self.alloc,
                         @backingInt(HighlightTag.search_match_selected),
                         &.{m.match},
                     ) catch |err| {
-                        // Not a critical error, we just won't show highlights.
+                        self.search_matches_dirty = true;
                         log.warn("error updating search selected highlight err={}", .{err});
                     };
                 }
 
                 if (self.search_matches) |m| {
-                    self.terminal_state.updateHighlightsFlattened(
+                    appendHighlights(
+                        &self.terminal_state,
                         self.alloc,
                         @backingInt(HighlightTag.search_match),
                         m.matches,
                     ) catch |err| {
-                        // Not a critical error, we just won't show highlights.
+                        self.search_matches_dirty = true;
                         log.warn("error updating search highlights err={}", .{err});
                     };
                 }
@@ -2797,7 +2828,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             const state = &self.terminal_state;
             const vp = state.cursor.viewport.?;
-            const cell = state.row_data.items(.cells)[vp.y].get(vp.x);
+            const cell = state.row_data.items(.cells)[state.viewportStart() + vp.y].get(vp.x);
             const style: terminal.Style = if (cell.raw.hasStyling()) cell.style else .{};
             const foreground = (color == .@"cell-foreground") != style.flags.inverse;
 
@@ -2850,6 +2881,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
 
             const rebuild = state.dirty == .full or grid_size_diff;
+            const shift = if (rebuild) 0 else state.row_shift;
             if (rebuild) {
                 self.cells.reset();
                 self.frame_dirty = true;
@@ -2877,21 +2909,46 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // Get our row data from our state
             const row_data = state.row_data.slice();
-            const row_raws = row_data.items(.raw);
-            const row_cells = row_data.items(.cells);
-            const row_dirty = row_data.items(.dirty);
-            const row_selection = row_data.items(.selection);
-            const row_highlights = row_data.items(.highlights);
+            const start = state.viewportStart();
+            const row_raws = row_data.items(.raw)[start..][0..state.rows];
+            const row_cells = row_data.items(.cells)[start..][0..state.rows];
+            const row_dirty = row_data.items(.dirty)[start..][0..state.rows];
+            const row_selection = row_data.items(.selection)[start..][0..state.rows];
+            const row_highlights = row_data.items(.highlights)[start..][0..state.rows];
+
+            if (shift != 0) {
+                self.cells.shiftRows(shift);
+                self.frame_dirty = true;
+
+                // An entering viewport row may have been cached as overscan
+                // in the snapshot, but the GPU cell buffer only holds the viewport.
+                const amount = @abs(shift);
+                @memset(if (shift < 0) row_dirty[row_dirty.len - amount ..] else row_dirty[0..amount], true);
+            }
+
+            // A moved edge may not need glyphs rebuilt, but it still
+            // determines whether its background fills the vertical padding.
+            if (self.config.padding_color == .extend and row_cells.len != 0) {
+                if (rebuild or shift != 0 or row_dirty[0]) {
+                    self.uniforms.padding_extend.up = self.extendPadding(row_raws[0], row_cells[0]);
+                }
+                const last = row_cells.len - 1;
+                if (last != 0 and (rebuild or shift != 0 or row_dirty[last])) {
+                    self.uniforms.padding_extend.down = self.extendPadding(row_raws[last], row_cells[last]);
+                }
+            }
 
             // Cursor shaping and IME paint are tied to rows, not to a
             // full viewport rebuild. A hidden sprite does not affect shaping.
             if (self.config.font_shaping_break.cursor) {
-                invalidatePosition(row_dirty, self.cursor_position, position, false);
+                const before = if (self.cursor_position) |p| shiftedPosition(p, shift, row_dirty.len) else null;
+                invalidatePosition(row_dirty, before, position, false);
             }
             self.cursor_position = position;
 
             const preedit_position = if (preedit != null) position else null;
-            invalidatePosition(row_dirty, self.preedit_position, preedit_position, preedit_changed);
+            const preedit_before = if (self.preedit_position) |p| shiftedPosition(p, shift, row_dirty.len) else null;
+            invalidatePosition(row_dirty, preedit_before, preedit_position, preedit_changed);
             self.preedit_position = preedit_position;
 
             const descriptor: ?CursorDescriptor = cursor: {
@@ -2955,12 +3012,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             var preedit_old_fg_len: ?usize = null;
             for (
                 0..,
-                row_raws[0..row_len],
                 row_cells[0..row_len],
                 row_dirty[0..row_len],
                 row_selection[0..row_len],
                 row_highlights[0..row_len],
-            ) |y_usize, row, *cells, *dirty, selection, *highlights| {
+            ) |y_usize, *cells, *dirty, selection, *highlights| {
                 const y: terminal.size.CellCountInt = @intCast(y_usize);
 
                 const old_fg_len = if (!rebuild) old_len: {
@@ -2977,7 +3033,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                 self.rebuildRow(
                     y,
-                    row,
                     cells,
                     preedit_range,
                     selection,
@@ -3063,10 +3118,24 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
         }
 
+        fn extendPadding(
+            self: *const Self,
+            row: terminal.page.Row,
+            cells: std.MultiArrayList(terminal.RenderState.Cell),
+        ) bool {
+            const slice = cells.slice();
+            return !rowNeverExtendBg(
+                row,
+                slice.items(.raw),
+                slice.items(.style),
+                &self.terminal_state.colors.palette,
+                self.terminal_state.colors.background,
+            );
+        }
+
         fn rebuildRow(
             self: *Self,
             y: terminal.size.CellCountInt,
-            row: terminal.page.Row,
             cells: *std.MultiArrayList(terminal.RenderState.Cell),
             preedit_range: ?PreeditRange,
             selection: ?[2]terminal.size.CellCountInt,
@@ -3081,35 +3150,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const cells_len = @min(cells_slice.len, self.cells.size.columns);
             const cells_raw = cells_slice.items(.raw);
             const cells_style = cells_slice.items(.style);
-
-            // On primary screen, we still apply vertical padding
-            // extension under certain conditions we feel are safe.
-            //
-            // This helps make some scenarios look better while
-            // avoiding scenarios we know do NOT look good.
-            switch (self.config.padding_color) {
-                // These already have the correct values set above.
-                .background, .@"extend-always" => {},
-
-                // Apply heuristics for padding extension.
-                .extend => if (y == 0) {
-                    self.uniforms.padding_extend.up = !rowNeverExtendBg(
-                        row,
-                        cells_raw,
-                        cells_style,
-                        &state.colors.palette,
-                        state.colors.background,
-                    );
-                } else if (y == self.cells.size.rows - 1) {
-                    self.uniforms.padding_extend.down = !rowNeverExtendBg(
-                        row,
-                        cells_raw,
-                        cells_style,
-                        &state.colors.palette,
-                        state.colors.background,
-                    );
-                },
-            }
 
             // Iterator of runs for shaping.
             var run_iter_opts: font.shape.RunOptions = .{

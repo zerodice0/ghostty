@@ -325,6 +325,18 @@ pub const RenderState = struct {
     /// the dirty state.
     dirty: Dirty,
 
+    /// Opt in only when the consumer can move retained rows by `row_shift`.
+    /// Other consumers, including the C API, get a full redraw on scroll.
+    reuse_rows: bool = false,
+
+    /// Signed displacement from old to new viewport y during the last
+    /// update. A nonzero value accompanies `.partial`; after moving cached
+    /// rows, rebuild the dirty rows at their new positions.
+    row_shift: isize = 0,
+
+    /// The viewport start used by the previous row_data layout.
+    captured_above_request: size.CellCountInt = 0,
+
     /// The screen type that this state represents. This is used primarily
     /// to detect changes.
     screen: ScreenSet.Key,
@@ -978,10 +990,26 @@ pub const RenderState = struct {
             };
         };
 
-        // The index of top.pin in row_data.
         const first: usize = above_req - top.above;
+        const row_data_end: usize = first + top.above + s.pages.rows + below;
+        self.row_shift = 0;
+
+        const colors_changed = bg_fg: {
+            // Defaults may be unset, especially when used without a GUI.
+            var bg = t.colors.background.get() orelse break :bg_fg false;
+            var fg = t.colors.foreground.get() orelse break :bg_fg false;
+            if (t.modes.get(.reverse_colors)) std.mem.swap(color.RGB, &bg, &fg);
+
+            // Dynamic colors may change without a palette dirty flag.
+            const changed = self.reuse_rows and
+                (!bg.eql(self.colors.background) or !fg.eql(self.colors.foreground));
+            self.colors.background = bg;
+            self.colors.foreground = fg;
+            break :bg_fg changed;
+        };
 
         const redraw = redraw: {
+            if (colors_changed) break :redraw true;
             // If our screen key changed, we need to do a full rebuild
             // because our render state is viewport-specific.
             if (t.screens.active_key != self.screen) break :redraw true;
@@ -1011,7 +1039,10 @@ pub const RenderState = struct {
 
             // If our row_data layout changed (overscan request changed),
             // we do a full rebuild.
-            if (self.row_data.len != row_data_len) break :redraw true;
+            if (self.row_data.len != row_data_len or
+                ((above_req != 0 or below_req != 0) and
+                    self.captured_above_request != self.overscan_request.above))
+                break :redraw true;
 
             // If the captured overscan changed, rows may have entered
             // row_data that were never built. This only happens when the
@@ -1019,13 +1050,26 @@ pub const RenderState = struct {
             if (self.overscan.above != top.above or
                 self.overscan.below != below) break :redraw true;
 
-            // If our viewport pin changed, we do a full rebuild.
-            if (self.viewport_pin) |old| {
-                if (!old.eql(viewport_pin)) break :redraw true;
+            const old = self.viewport_pin orelse break :redraw true;
+            if (!old.eql(viewport_pin)) {
+                // The displacement is relative to an acknowledged frame,
+                // and any pending style runs still address their old rows.
+                if (!self.reuse_rows or self.dirty != .false or
+                    self.pending_styles.items.len != 0) break :redraw true;
+
+                const range: RowDataRange = .{ .start = first, .end = row_data_end };
+                self.row_shift = self.findRowShift(old, viewport_pin, top.pin, range) orelse
+                    break :redraw true;
+                self.prepareShiftedRows(top.pin, range);
             }
 
             break :redraw false;
         };
+
+        if (redraw) {
+            if (comptime build_options.kitty_graphics) self.invalidateDroppedPlaceholders(first, row_data_end);
+            self.captured_above_request = self.overscan_request.above;
+        }
 
         // Always set our cheap fields, its more expensive to compare
         self.rows = s.pages.rows;
@@ -1047,72 +1091,12 @@ pub const RenderState = struct {
         // Colors.
         self.colors.cursor = t.colors.cursor.get();
 
-        // The palette is a relatively large copy (768 bytes at the time
-        // of writing) so we only copy it when it could have changed. All
-        // palette modifications set a terminal-level dirty flag (see
-        // Terminal.Dirty.palette), and any terminal-level dirty flag
-        // forces a redraw, so checking redraw is sufficient.
+        // Palette changes always set a terminal-level dirty flag.
         if (redraw) self.colors.palette = t.colors.palette.current;
 
-        bg_fg: {
-            // Background/foreground can be unset initially which would
-            // depend on "default" background/foreground. The expected use
-            // case of Terminal is that the caller set their own configured
-            // defaults on load so this doesn't happen.
-            const bg = t.colors.background.get() orelse break :bg_fg;
-            const fg = t.colors.foreground.get() orelse break :bg_fg;
-            if (t.modes.get(.reverse_colors)) {
-                self.colors.background = fg;
-                self.colors.foreground = bg;
-            } else {
-                self.colors.background = bg;
-                self.colors.foreground = fg;
-            }
-        }
-
-        // Ensure our row length is exactly our height plus requested
-        // overscan, freeing or allocating data as necessary. In
-        // most cases we'll have a perfectly matching size.
         if (self.row_data.len != row_data_len) {
             @branchHint(.unlikely);
-
-            if (self.row_data.len < row_data_len) {
-                // Resize our rows to the desired length, marking any added
-                // values undefined.
-                const old_len = self.row_data.len;
-                try self.row_data.resize(alloc, row_data_len);
-
-                // Initialize all our values. Its faster to use slice() + set()
-                // because appendAssumeCapacity does this multiple times.
-                var row_data = self.row_data.slice();
-                for (old_len..row_data_len) |y| {
-                    row_data.set(y, .{
-                        .arena = .{},
-                        .pin = undefined,
-                        .serial = undefined,
-                        .raw = undefined,
-                        .cells = .empty,
-                        .dirty = true,
-                        .selection = null,
-                        .highlights = .empty,
-                        .placeholders = .empty,
-                        .applied_styles = .empty,
-                    });
-                }
-            } else {
-                const row_data = self.row_data.slice();
-                for (
-                    row_data.items(.arena)[row_data_len..],
-                    row_data.items(.cells)[row_data_len..],
-                    row_data.items(.applied_styles)[row_data_len..],
-                ) |state, *cell, *applied| {
-                    var arena: ArenaAllocator = state.promote(alloc);
-                    arena.deinit();
-                    cell.deinit(alloc);
-                    applied.deinit(alloc);
-                }
-                self.row_data.shrinkRetainingCapacity(row_data_len);
-            }
+            self.resizeRows(alloc, row_data_len) catch |err| return self.captureFailed(err);
         }
 
         // Break down our row data
@@ -1153,13 +1137,16 @@ pub const RenderState = struct {
             .pending_styles = &self.pending_styles,
             .applied_styles = row_applied,
         };
-        const row_data_end: usize = first + top.above + self.rows + below;
         var y: usize = first;
         var any_dirty: bool = false;
-        var page_it = top.pin.pageIterator(.right_down, null);
+        var next_node: ?*PageList.List.Node = top.pin.node;
+        var chunk_start: size.CellCountInt = top.pin.y;
         while (y < row_data_end) {
-            const chunk = page_it.next() orelse break;
-            const node = chunk.node;
+            const node = next_node orelse break;
+            defer {
+                next_node = node.next;
+                chunk_start = 0;
+            }
             const node_serial = node.serial;
             const p: *page.Page = node.page();
 
@@ -1167,7 +1154,7 @@ pub const RenderState = struct {
             // may extend beyond what we capture (the viewport is always
             // exactly `rows` tall, plus any overscan) so we clamp.
             const take: usize = @min(
-                @as(usize, chunk.end - chunk.start),
+                @as(usize, node.rows() - chunk_start),
                 row_data_end - y,
             );
 
@@ -1178,11 +1165,11 @@ pub const RenderState = struct {
                 node == s.cursor.page_pin.node)
             cursor: {
                 const cy = s.cursor.page_pin.y;
-                if (cy < chunk.start or cy >= chunk.start + take) break :cursor;
+                if (cy < chunk_start or cy >= chunk_start + take) break :cursor;
 
                 // The cursor may be in an overscan row, in which case it
                 // is not visible in the viewport.
-                const idx = y + (cy - chunk.start);
+                const idx = y + (cy - chunk_start);
                 const vp_start = self.viewportStart();
                 if (idx < vp_start or idx >= vp_start + self.rows) break :cursor;
                 self.cursor.viewport = .{
@@ -1201,11 +1188,11 @@ pub const RenderState = struct {
             // The page-level dirty flag applies to every row in the chunk.
             // We consume (clear) it now; each node appears at most once in
             // this iteration and we're the only consumer of dirty state.
-            const page_dirty = p.dirty;
+            var page_dirty = p.dirty;
             if (page_dirty) p.dirty = false;
 
             // Get our contiguous rows for this chunk.
-            const page_rows: []page.Row = p.rows.ptr(p.memory)[chunk.start..][0..take];
+            const page_rows: []page.Row = p.rows.ptr(p.memory)[chunk_start..][0..take];
             assert(p.size.cols == self.cols);
 
             // Store our pins and their node generations. We have to store
@@ -1223,16 +1210,19 @@ pub const RenderState = struct {
             // already match then every entry in between matches too.
             if (redraw or
                 row_pins[y].node != node or
-                row_pins[y].y != chunk.start or
+                row_pins[y].y != chunk_start or
                 row_serials[y] != node_serial or
                 row_pins[y + take - 1].node != node or
-                row_pins[y + take - 1].y != chunk.start + take - 1 or
+                row_pins[y + take - 1].y != chunk_start + take - 1 or
                 row_serials[y + take - 1] != node_serial)
             {
+                // A remapped chunk may include rows that have not been
+                // captured. On a shift we already marked the exposed rows.
+                if (!redraw and self.reuse_rows and self.row_shift == 0) page_dirty = true;
                 for (
                     row_pins[y..][0..take],
                     row_serials[y..][0..take],
-                    chunk.start..,
+                    chunk_start..,
                 ) |*pin, *serial, py| {
                     pin.* = .{ .node = node, .y = @intCast(py) };
                     serial.* = node_serial;
@@ -1253,7 +1243,7 @@ pub const RenderState = struct {
                     for (page_rows[i..][0..RowDirtyMask.group_len], i..) |*page_row, j| {
                         if (!page_row.dirty) continue;
                         any_dirty = true;
-                        try builder.row(p, page_row, y + j);
+                        builder.row(p, page_row, y + j) catch |err| return self.captureFailed(err);
                         page_row.dirty = false;
                     }
                 }
@@ -1261,7 +1251,7 @@ pub const RenderState = struct {
                     const page_row = &page_rows[i];
                     if (!page_row.dirty) continue;
                     any_dirty = true;
-                    try builder.row(p, page_row, y + i);
+                    builder.row(p, page_row, y + i) catch |err| return self.captureFailed(err);
                     page_row.dirty = false;
                 }
             } else {
@@ -1273,7 +1263,7 @@ pub const RenderState = struct {
                         // dirty so the next update cannot skip them and expose
                         // partially initialized managed cell data.
                         for (page_rows[i..]) |*remaining| remaining.dirty = true;
-                        return err;
+                        return self.captureFailed(err);
                     };
                     page_row.dirty = false;
                 }
@@ -1291,13 +1281,13 @@ pub const RenderState = struct {
         // Work out what the Kitty placeholder runs draw. This must come
         // after setting the overscan above, because it reads the
         // captured rows.
-        if (comptime build_options.kitty_graphics) try Kitty.update(
+        if (comptime build_options.kitty_graphics) Kitty.update(
             self,
             alloc,
             t,
             redraw,
             any_dirty,
-        );
+        ) catch |err| return self.captureFailed(err);
 
         // A selection operates on the captured rows, including overscan.
         if (s.selection) |*sel| selection: {
@@ -1390,7 +1380,12 @@ pub const RenderState = struct {
                 else
                     row_start.x;
 
-                sel_bounds.* = .{ start_x, row_end.x };
+                const bounds: [2]size.CellCountInt = .{ start_x, row_end.x };
+                if (!std.meta.eql(sel_bounds.*, @as(?[2]size.CellCountInt, bounds))) {
+                    sel_bounds.* = bounds;
+                    dirty.* = true;
+                    any_dirty = true;
+                }
             }
         }
 
@@ -1409,6 +1404,176 @@ pub const RenderState = struct {
         // Clear our dirty flags
         t.flags.dirty = .{};
         s.dirty = .{};
+    }
+
+    fn captureFailed(self: *RenderState, err: Allocator.Error) Allocator.Error {
+        // Never reuse a partially updated snapshot.
+        self.viewport_pin = null;
+        self.row_shift = 0;
+        return err;
+    }
+
+    noinline fn resizeRows(self: *RenderState, alloc: Allocator, len: usize) Allocator.Error!void {
+        const old_len = self.row_data.len;
+        if (old_len < len) {
+            try self.row_data.resize(alloc, len);
+            var rows = self.row_data.slice();
+            for (old_len..len) |y| {
+                rows.set(y, .{
+                    .arena = .{},
+                    .pin = undefined,
+                    .serial = undefined,
+                    .raw = undefined,
+                    .cells = .empty,
+                    .dirty = true,
+                    .selection = null,
+                    .highlights = .empty,
+                    .placeholders = .empty,
+                    .applied_styles = .empty,
+                });
+            }
+        } else {
+            const rows = self.row_data.slice();
+            for (
+                rows.items(.arena)[len..],
+                rows.items(.cells)[len..],
+                rows.items(.applied_styles)[len..],
+            ) |state, *cell, *applied| {
+                var arena: ArenaAllocator = state.promote(alloc);
+                arena.deinit();
+                cell.deinit(alloc);
+                applied.deinit(alloc);
+            }
+            self.row_data.shrinkRetainingCapacity(len);
+        }
+    }
+
+    // Prepare the shifted snapshot before the normal dirty-row scan. Rows
+    // newly in view must be copied even if their terminal cells did not change.
+    noinline fn prepareShiftedRows(self: *RenderState, top: PageList.Pin, captured: RowDataRange) void {
+        const shift = self.row_shift;
+        const amount = @abs(shift);
+        const left = if (shift < 0) amount else captured.end - captured.start - amount;
+        const row_data = self.row_data.slice();
+        inline for (@typeInfo(Row).@"struct".field_names) |name| {
+            const items = row_data.items(@field(std.meta.FieldEnum(Row), name));
+            fastmem.rotate(@FieldType(Row, name), items[captured.start..captured.end], left);
+        }
+
+        const retained_start = captured.start + if (shift > 0) amount else 0;
+        const retained_end = captured.end - if (shift < 0) amount else 0;
+        const raws = row_data.items(.raw);
+        const placeholders = row_data.items(.placeholders);
+
+        var y = captured.start;
+        var it = top.pageIterator(.right_down, null);
+        while (y < captured.end) {
+            const chunk = it.next().?;
+            const p = chunk.node.page();
+            const count = @min(captured.end - y, @as(usize, chunk.end - chunk.start));
+            for (p.rows.ptr(p.memory)[chunk.start..][0..count], y..) |*row, i| {
+                if (i < retained_start or i >= retained_end) {
+                    row.dirty = true;
+                } else if (!p.dirty and !row.dirty) {
+                    // Links and padding need current wrap and prompt flags
+                    // even when changes to those flags did not dirty cells.
+                    raws[i] = row.*;
+                    if (comptime build_options.kitty_graphics) {
+                        if (!self.kitty.stale and row.kitty_virtual_placeholder) {
+                            for (placeholders[i].items) |run| {
+                                if (run.state != .visible) continue;
+                                self.kitty.stale = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            y += count;
+        }
+    }
+
+    // A smaller capture can drop placeholder lists without recycling slots.
+    noinline fn invalidateDroppedPlaceholders(self: *RenderState, first: usize, end: usize) void {
+        if (self.viewport_pin == null) return;
+        const old_start = @as(usize, self.captured_above_request) - self.overscan.above;
+        const old_end = @as(usize, self.captured_above_request) + self.rows + self.overscan.below;
+        if (first <= old_start and end >= old_end) return;
+        for (self.row_data.items(.placeholders)[old_start..old_end], old_start..) |runs, i| {
+            if (i >= first and i < end) continue;
+            if (runs.items.len == 0) continue;
+            self.kitty.stale = true;
+            return;
+        }
+    }
+
+    /// Find a displacement with visible overlap, then prove it maps every
+    /// retained row (including overscan) to the same page generation and y.
+    /// Only dereference nodes from the current page list.
+    noinline fn findRowShift(
+        self: *const RenderState,
+        old: PageList.Pin,
+        viewport: PageList.Pin,
+        top: PageList.Pin,
+        captured: RowDataRange,
+    ) ?isize {
+        const pins = self.row_data.items(.pin);
+        const serials = self.row_data.items(.serial);
+        const start = self.viewportStart();
+        const old_serial = serials[start];
+        const shift: isize = shift: {
+            if (old.node == viewport.node and old_serial == viewport.node.serial) {
+                break :shift @as(isize, old.y) - @as(isize, viewport.y);
+            }
+
+            // The new top lies within the old viewport on forward scroll.
+            for (pins[start..][0..self.rows], serials[start..][0..self.rows], 0..) |pin, serial, i| {
+                if (pin.eql(viewport) and serial == viewport.node.serial)
+                    break :shift -@as(isize, @intCast(i));
+            }
+
+            // On backward scroll, look for the old top in the live viewport.
+            var it = viewport.pageIterator(.right_down, null);
+            var y: usize = 0;
+            while (y < self.rows) {
+                const chunk = it.next() orelse break;
+                if (chunk.node == old.node and chunk.node.serial == old_serial and
+                    old.y >= chunk.start and old.y < chunk.end)
+                    break :shift @intCast(y + old.y - chunk.start);
+
+                y += chunk.end - chunk.start;
+            }
+            return null;
+        };
+        const amount = @abs(shift);
+        if (amount == 0 or amount >= self.rows) return null;
+
+        const overlap = captured.end - captured.start - amount;
+        const source = captured.start + if (shift < 0) amount else 0;
+        const dest = if (shift > 0) top.down(amount) orelse return null else top;
+        var it = dest.pageIterator(.right_down, null);
+        var n: usize = 0;
+        while (n < overlap) {
+            const chunk = it.next() orelse return null;
+            const len = @min(overlap - n, @as(usize, chunk.end - chunk.start));
+            if (!rowsMatch(pins, serials, source + n, chunk.node, chunk.start, len)) return null;
+            n += len;
+        }
+        return shift;
+    }
+
+    // A captured page appears only once, and its y values are consecutive.
+    inline fn rowsMatch(
+        pins: []const PageList.Pin,
+        serials: []const u64,
+        first: usize,
+        node: *PageList.List.Node,
+        y: size.CellCountInt,
+        len: usize,
+    ) bool {
+        const last = first + len - 1;
+        return pins[first].node == node and pins[first].y == y and serials[first] == node.serial and
+            pins[last].node == node and pins[last].y == y + len - 1 and serials[last] == node.serial;
     }
 
     /// Complete a prior `beginUpdate` call by performing any deferred
@@ -1577,6 +1742,26 @@ pub const RenderState = struct {
         tag: u8,
         hls: []const highlight.Flattened,
     ) Allocator.Error!void {
+        try self.appendHighlightsFlattened(alloc, tag, hls, false);
+    }
+
+    /// Reapply unchanged search matches only to rows already being redrawn.
+    pub fn updateDirtyHighlightsFlattened(
+        self: *RenderState,
+        alloc: Allocator,
+        tag: u8,
+        hls: []const highlight.Flattened,
+    ) Allocator.Error!void {
+        try self.appendHighlightsFlattened(alloc, tag, hls, true);
+    }
+
+    fn appendHighlightsFlattened(
+        self: *RenderState,
+        alloc: Allocator,
+        tag: u8,
+        hls: []const highlight.Flattened,
+        only_dirty: bool,
+    ) Allocator.Error!void {
         // Fast path, we have no highlights!
         if (hls.len == 0) return;
 
@@ -1638,6 +1823,7 @@ pub const RenderState = struct {
 
                 for (start..end) |y| {
                     const row = interval.index + (y - interval.start);
+                    if (only_dirty and !row_dirties[row]) continue;
                     var arena = row_arenas[row].promote(alloc);
                     defer row_arenas[row] = arena.state;
                     try row_highlights[row].append(arena.allocator(), .{
@@ -1985,7 +2171,7 @@ const Kitty = struct {
         /// is built again from the same `roots`.
         dirty: u64 = 0,
 
-        /// True if the placeholder runs changed since the last update.
+        /// True if placeholder runs were added, removed, or moved.
         /// The row builder sets it in two cases:
         ///
         ///   - A row was rebuilt with runs. The new runs are `stale` and
@@ -2152,7 +2338,7 @@ const Kitty = struct {
             // are rebuilt.
             if (state.kitty.roots.items.len == 0) return;
             if (!redraw and state.kitty.dirty == storage.dirty and
-                !(any_dirty and state.kitty.virtual_anchors > 0)) return;
+                !(any_dirty and state.kitty.virtual_anchors > 0) and state.row_shift == 0) return;
         }
 
         try @call(
@@ -3072,6 +3258,8 @@ fn testCompareStates(
         const new_pin = new_data.items(.pin)[y];
         try testing.expectEqual(new_pin.node, inc_pin.node);
         try testing.expectEqual(new_pin.y, inc_pin.y);
+        try testing.expectEqual(new_data.items(.serial)[y], inc_data.items(.serial)[y]);
+        try testing.expectEqual(new_data.items(.selection)[y], inc_data.items(.selection)[y]);
 
         // Raw row data must match, except for non-visual metadata
         // fields which may legitimately be stale (see StaleOkMask).
@@ -3146,6 +3334,7 @@ fn testIncrementalMatchesFresh(request: RenderState.Overscan) !void {
     var inc: RenderState = .empty;
     defer inc.deinit(alloc);
     inc.overscan_request = request;
+    inc.reuse_rows = true;
 
     var buf: [64]u8 = undefined;
     for (0..300) |_| {
@@ -3248,6 +3437,17 @@ fn testIncrementalMatchesFresh(request: RenderState.Overscan) !void {
             else => {},
         }
 
+        const screen = t.screens.active;
+        switch (rand.uintLessThan(u8, 8)) {
+            0 => try screen.select(.init(
+                testRandomPin(&screen.pages, rand),
+                testRandomPin(&screen.pages, rand),
+                rand.boolean(),
+            )),
+            1 => screen.clearSelection(),
+            else => {},
+        }
+
         // Update our incremental state first: it must consume the dirty
         // state. The fresh state always fully rebuilds (its dimensions
         // start empty so it always redraws) and so does not depend on
@@ -3260,7 +3460,93 @@ fn testIncrementalMatchesFresh(request: RenderState.Overscan) !void {
         try fresh.update(alloc, &t);
 
         try testCompareStates(&inc, &fresh);
+        inc.clean();
     }
+}
+
+test "viewport shifts reuse rows across page boundaries with overscan and overlays" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var t = try Terminal.init(testing.io, alloc, .{
+        .cols = page.std_capacity.cols,
+        .rows = 6,
+        .max_scrollback_bytes = null,
+    });
+    defer t.deinit(alloc);
+    var stream = t.vtStream();
+    defer stream.deinit();
+
+    const screen = t.screens.active;
+    const boundary = screen.pages.pages.first.?.capacity().rows;
+    for (0..@as(usize, boundary) + 12) |i| {
+        stream.nextSlice(&.{@intCast('a' + i % 26)});
+        stream.nextSlice("\x1b[1m字\x1b[0m\r\n");
+    }
+
+    const initial = boundary - 1;
+    t.scrollViewport(.{ .row = initial });
+    const first = screen.pages.pin(.{ .screen = .{ .x = 1, .y = initial } }).?;
+    const last = screen.pages.pin(.{ .screen = .{ .x = 3, .y = initial + 6 } }).?;
+    try screen.select(.init(first, last, false));
+
+    var hl: highlight.Flattened = .empty;
+    defer hl.deinit(alloc);
+    hl.top_x = first.x;
+    hl.bot_x = last.x;
+    var chunks = first.pageIterator(.right_down, last);
+    while (chunks.next()) |chunk| try hl.chunks.append(alloc, .{
+        .node = chunk.node,
+        .serial = chunk.node.serial,
+        .start = chunk.start,
+        .end = chunk.end,
+    });
+
+    var state: RenderState = .empty;
+    defer state.deinit(alloc);
+    state.overscan_request = .{ .above = 1, .below = 1 };
+    state.reuse_rows = true;
+    try state.update(alloc, &t);
+    try state.updateHighlightsFlattened(alloc, 7, &.{hl});
+    state.clean();
+
+    for ([_]isize{ 1, -2 }) |delta| {
+        t.scrollViewport(.{ .delta = delta });
+        try state.update(alloc, &t);
+        try testing.expectEqual(.partial, state.dirty);
+        try testing.expectEqual(-delta, state.row_shift);
+        const range = state.rowDataRange();
+        for (state.row_data.items(.dirty)[range.start..range.end], range.start..) |dirty, y| {
+            const exposed = if (delta > 0) y >= range.end - @abs(delta) else y < range.start + @abs(delta);
+            try testing.expectEqual(exposed, dirty);
+        }
+        try state.updateDirtyHighlightsFlattened(alloc, 7, &.{hl});
+
+        var fresh: RenderState = .empty;
+        defer fresh.deinit(alloc);
+        fresh.overscan_request = state.overscan_request;
+        try fresh.update(alloc, &t);
+        try fresh.updateHighlightsFlattened(alloc, 7, &.{hl});
+        try testCompareStates(&state, &fresh);
+        for (range.start..range.end) |y| try testing.expectEqualSlices(
+            RenderState.Highlight,
+            fresh.row_data.items(.highlights)[y].items,
+            state.row_data.items(.highlights)[y].items,
+        );
+        state.clean();
+    }
+
+    stream.nextSlice("\x1b]10;#12AB34\x07\x1b]11;#321234\x07");
+    t.scrollViewport(.{ .delta = 1 });
+    try state.update(alloc, &t);
+    try testing.expectEqual(.full, state.dirty);
+    try testing.expectEqual(0, state.row_shift);
+    try testing.expectEqual(color.RGB{ .r = 0x12, .g = 0xab, .b = 0x34 }, state.colors.foreground);
+    state.clean();
+
+    t.scrollViewport(.bottom);
+    try state.update(alloc, &t);
+    try testing.expectEqual(.full, state.dirty);
+    try testing.expectEqual(0, state.row_shift);
 }
 
 test "begin and end update" {
@@ -6406,6 +6692,38 @@ test "placements_generation: changes on viewport scroll with a fixed placement" 
     // Stable on a second update with no changes.
     try state.update(alloc, &t);
     try testing.expectEqual(scrolled, state.imagePlacementsGeneration());
+}
+
+test "viewport shifts reposition retained Kitty placeholder runs" {
+    if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var t = try Terminal.init(testing.io, alloc, .{ .rows = 5, .cols = 10 });
+    defer t.deinit(alloc);
+    try testImagesGenerationScene(&t);
+    t.setCursorPos(5, 1);
+    try t.index();
+
+    var state: RenderState = .empty;
+    defer state.deinit(alloc);
+    state.reuse_rows = true;
+    try state.update(alloc, &t);
+    const generation = state.imagePlacementsGeneration();
+    state.clean();
+
+    t.scrollViewport(.{ .delta = -1 });
+    try state.update(alloc, &t);
+    try testing.expectEqual(1, state.row_shift);
+    try testing.expect(!state.row_data.items(.dirty)[1]);
+    var it = state.imagePlacementIterator();
+    const virtual = it.next().?;
+    try testing.expectEqual(.virtual, virtual.protocol.kitty.kind);
+    try testing.expectEqual(1, virtual.y);
+    const fixed = it.next().?;
+    try testing.expectEqual(.fixed, fixed.protocol.kitty.kind);
+    try testing.expectEqual(4, fixed.y);
+    try testing.expectEqual(null, it.next());
+    try testing.expect(generation != state.imagePlacementsGeneration());
 }
 
 test "placements_generation: changes on a storage mutation" {
