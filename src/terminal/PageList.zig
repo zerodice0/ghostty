@@ -425,10 +425,14 @@ page_serial: u64,
 /// operations can put a fresh generation before older live pages.
 ///
 /// A generation below this epoch is definitely invalid, allowing O(1)
-/// rejection in `nodeIsValid` and bulk removal of pre-reset search results.
+/// rejection in `nodeIsValid`.
 /// A generation at or above it is only potentially valid and must still be
 /// checked against the live list before its coordinates are used.
 page_serial_epoch: u64,
+
+/// Advances whenever a published (node, serial) pair stops being valid.
+/// Adding a page without invalidating existing coordinates does not advance it.
+node_revision: u64 = 0,
 
 /// Byte size of the raw backing mappings owned by active page nodes. This is
 /// logical scrollback accounting and does not change while a mapping is
@@ -1007,6 +1011,7 @@ pub fn reset(self: *PageList) void {
     // Every old reference now has a serial below the epoch and can be rejected
     // in O(1), even if the node pool later reuses its pointer address.
     self.page_serial_epoch = self.page_serial;
+    self.node_revision += 1;
 
     // We need enough pages/nodes to keep our active area. This should
     // never fail since we by definition have allocated a page already
@@ -1546,6 +1551,7 @@ fn resizeCols(
 
     // Set our new page as the only page. This orphans the existing pages
     // in the list, but that's fine since we're gonna delete them anyway.
+    self.node_revision += 1;
     self.pages.first = first_rewritten_node;
     self.pages.last = first_rewritten_node;
 
@@ -2863,7 +2869,7 @@ const ReflowCursor = struct {
         // If that was the last row in that page
         // then we should remove it from the list.
         if (old_page.size.rows == 0) {
-            list.pages.remove(old_node);
+            list.unlinkNode(old_node);
             list.destroyNode(old_node);
         }
     }
@@ -3429,7 +3435,7 @@ fn resizeWithoutReflowGrowCols(
 
     // Remove the old page.
     // Deallocate the old page.
-    self.pages.remove(chunk.node);
+    self.unlinkNode(chunk.node);
     self.destroyNode(chunk.node);
 }
 
@@ -3896,11 +3902,10 @@ pub fn scrollClear(self: *PageList) Allocator.Error!void {
 /// the meaning of page coordinates do not require a new generation solely for
 /// that reason.
 ///
-/// The only state changed here is `node.serial` and the next-generation counter
-/// `page_serial`. Consequently, every previously captured pointer-plus-serial
-/// pair for this node becomes invalid while new references can capture the new
-/// generation. This does not advance `page_serial_epoch`: only `reset` starts a
-/// new whole-list validity epoch.
+/// Every previously captured pointer-plus-serial pair for this node becomes
+/// invalid while new references can capture the new generation. This advances
+/// `node_revision` but not `page_serial_epoch`: only `reset` starts a new
+/// whole-list validity epoch.
 ///
 /// This also does not mutate the page, update tracked pins or viewport state,
 /// adjust row or memory accounting, mark cells dirty, or notify incremental
@@ -3909,6 +3914,12 @@ pub fn scrollClear(self: *PageList) Allocator.Error!void {
 pub fn invalidateNodeLayout(self: *PageList, node: *List.Node) void {
     node.serial = self.page_serial;
     self.page_serial += 1;
+    self.node_revision += 1;
+}
+
+fn unlinkNode(self: *PageList, node: *List.Node) void {
+    self.pages.remove(node);
+    self.node_revision += 1;
 }
 
 /// Compact a page to use the minimum required memory for the contents
@@ -3980,7 +3991,7 @@ pub fn compact(self: *PageList, node: *List.Node) Allocator.Error!?*List.Node {
 
     // Insert the new page and destroy the old one
     self.pages.insertBefore(node, new_node);
-    self.pages.remove(node);
+    self.unlinkNode(node);
     self.destroyNode(node);
     self.page_compression.markActivity();
 
@@ -4348,6 +4359,7 @@ pub fn grow(self: *PageList) Allocator.Error!?*List.Node {
             self.total_rows += first.rows();
             break :prune;
         }
+        self.node_revision += 1;
 
         // If we have a pin viewport cache then we need to update it.
         if (self.viewport == .pin) viewport: {
@@ -5017,7 +5029,7 @@ pub fn increaseCapacity(
 
     // Insert this page and destroy the old page
     self.pages.insertBefore(node, new_node);
-    self.pages.remove(node);
+    self.unlinkNode(node);
     self.destroyNode(node);
     self.page_compression.markActivity();
 
@@ -6620,7 +6632,7 @@ fn erasePage(self: *PageList, node: *List.Node, mode: DestroyMode) void {
     }
 
     // Remove the page from the linked list
-    self.pages.remove(node);
+    self.unlinkNode(node);
     destroyNodeExt(&self.pool, node, &self.page_size, mode);
 }
 

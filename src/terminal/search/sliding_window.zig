@@ -66,6 +66,13 @@ pub const SlidingWindow = struct {
     /// The needle we're searching for. Does own the memory.
     needle: []const u8,
 
+    skip_table: ?*[256]usize,
+    encoded: std.Io.Writer.Allocating,
+    spare_cell_map: std.ArrayList(point.Coordinate) = .empty,
+
+    /// Oldest liveness revision among the chunks of the last match.
+    match_revision: u64 = 0,
+
     /// The search direction. If the direction is forward then pages should
     /// be appended in forward linked list order from the PageList. If the
     /// direction is reverse then pages should be appended in reverse order.
@@ -89,6 +96,7 @@ pub const SlidingWindow = struct {
     const Meta = struct {
         node: *PageList.List.Node,
         serial: u64,
+        revision: u64,
         rows: size.CellCountInt,
         /// Always in forward order, regardless of the byte buffer's direction.
         cell_map: std.ArrayList(point.Coordinate),
@@ -137,6 +145,10 @@ pub const SlidingWindow = struct {
             .reverse => std.mem.reverse(u8, needle),
         }
 
+        const skip_table = if (needle.len > 4) try alloc.create([256]usize) else null;
+        errdefer if (skip_table) |table| alloc.destroy(table);
+        if (skip_table) |table| prepareSkipTable(needle, table);
+
         const overlap_buf = try alloc.alloc(u8, needle.len * 2);
         errdefer alloc.free(overlap_buf);
 
@@ -146,6 +158,8 @@ pub const SlidingWindow = struct {
             .meta = meta,
             .chunk_buf = .empty,
             .needle = needle,
+            .skip_table = skip_table,
+            .encoded = .init(alloc),
             .direction = direction,
             .overlap_buf = overlap_buf,
         };
@@ -154,6 +168,9 @@ pub const SlidingWindow = struct {
     pub fn deinit(self: *SlidingWindow) void {
         self.alloc.free(self.overlap_buf);
         self.alloc.free(self.needle);
+        if (self.skip_table) |table| self.alloc.destroy(table);
+        self.encoded.deinit();
+        self.spare_cell_map.deinit(self.alloc);
         self.chunk_buf.deinit(self.alloc);
         self.data.deinit(self.alloc);
 
@@ -165,10 +182,43 @@ pub const SlidingWindow = struct {
     /// Clear all data but retain allocated capacity.
     pub fn clearAndRetainCapacity(self: *SlidingWindow) void {
         var meta_it = self.meta.iterator(.forward);
-        while (meta_it.next()) |meta| meta.deinit(self.alloc);
+        while (meta_it.next()) |meta| self.recycleMeta(meta);
         self.meta.clear();
         self.data.clear();
         self.data_offset = 0;
+    }
+
+    fn recycleMeta(self: *SlidingWindow, meta: *Meta) void {
+        if (meta.cell_map.capacity > self.spare_cell_map.capacity) {
+            std.mem.swap(std.ArrayList(point.Coordinate), &self.spare_cell_map, &meta.cell_map);
+            self.spare_cell_map.clearRetainingCapacity();
+        }
+        meta.deinit(self.alloc);
+    }
+
+    // The rightmost occurrence before the final byte determines the skip.
+    fn prepareSkipTable(needle: []const u8, table: *[256]usize) void {
+        table.* = @splat(needle.len);
+        for (needle[0 .. needle.len - 1], 1..) |byte, i| {
+            table[std.ascii.toLower(byte)] = needle.len - i;
+        }
+    }
+
+    fn find(self: *const SlidingWindow, haystack: []const u8) ?usize {
+        const needle = self.needle;
+        if (needle.len > haystack.len) return null;
+        const table = if (haystack.len >= 52) self.skip_table else null;
+        const skip = table orelse return std.ascii.findIgnoreCasePosLinear(haystack, 0, needle);
+
+        const last = needle.len - 1;
+        const last_byte = std.ascii.toLower(needle[last]);
+        var i: usize = 0;
+        while (i <= haystack.len - needle.len) {
+            const byte = std.ascii.toLower(haystack[i + last]);
+            if (byte == last_byte and std.ascii.eqlIgnoreCase(haystack[i..][0..last], needle[0..last])) return i;
+            i += skip[byte];
+        }
+        return null;
     }
 
     /// Search the window for the next occurrence of the needle. As
@@ -176,11 +226,8 @@ pub const SlidingWindow = struct {
     /// the invariant that the window is always big enough to contain
     /// the needle.
     ///
-    /// This returns a flattened highlight on a match. The
-    /// flattened highlight requires allocation and is therefore more expensive
-    /// than a normal selection, but it is more efficient to render since it
-    /// has all the information without having to dereference pointers into
-    /// the terminal state.
+    /// The flattened highlight contains all the information needed to render
+    /// without dereferencing pointers into the terminal state.
     ///
     /// The flattened highlight chunks reference internal memory for this
     /// sliding window and are only valid until the next call to `next()`
@@ -204,7 +251,7 @@ pub const SlidingWindow = struct {
         };
 
         // Search the first slice for the needle.
-        if (std.ascii.findIgnoreCase(slices[0], self.needle)) |idx| {
+        if (self.find(slices[0])) |idx| {
             return self.highlight(
                 idx,
                 self.needle.len,
@@ -230,10 +277,7 @@ pub const SlidingWindow = struct {
             @memcpy(self.overlap_buf[prefix.len..overlap_len], suffix);
 
             // Search the overlap
-            const idx = std.ascii.findIgnoreCase(
-                self.overlap_buf[0..overlap_len],
-                self.needle,
-            ) orelse break :overlap;
+            const idx = self.find(self.overlap_buf[0..overlap_len]) orelse break :overlap;
 
             // We found a match in the overlap buffer. We need to map the
             // index back to the data buffer in order to get our selection.
@@ -244,7 +288,7 @@ pub const SlidingWindow = struct {
         }
 
         // Search the last slice for the needle.
-        if (std.ascii.findIgnoreCase(slices[1], self.needle)) |idx| {
+        if (self.find(slices[1])) |idx| {
             return self.highlight(
                 slices[0].len + idx,
                 self.needle.len,
@@ -296,7 +340,7 @@ pub const SlidingWindow = struct {
             for (0..prune_count) |_| {
                 const meta = meta_it.next().?;
                 prune_data_len += meta.cell_map.items.len;
-                meta.deinit(self.alloc);
+                self.recycleMeta(meta);
             }
             self.meta.deleteOldest(prune_count);
             self.data.deleteOldest(prune_data_len);
@@ -373,6 +417,7 @@ pub const SlidingWindow = struct {
                 // can also prune this set of data because we only look
                 // forward.
                 if (meta_i >= meta.cell_map.items.len) continue;
+                self.match_revision = meta.revision;
 
                 // Now we look for the end. In MOST cases it is the same as
                 // our starting chunk because highlights are usually small and
@@ -482,7 +527,7 @@ pub const SlidingWindow = struct {
             for (0..tl.prune.meta) |_| {
                 const meta: *Meta = meta_it.next().?;
                 meta_consumed += meta.cell_map.items.len;
-                meta.deinit(self.alloc);
+                self.recycleMeta(meta);
             }
             if (comptime std.debug.runtime_safety) {
                 assert(meta_it.idx == tl.prune.meta);
@@ -564,12 +609,20 @@ pub const SlidingWindow = struct {
         self: *SlidingWindow,
         node: *PageList.List.Node,
     ) Allocator.Error!AppendResult {
+        return self.appendAtRevision(node, 0);
+    }
+
+    pub fn appendAtRevision(
+        self: *SlidingWindow,
+        node: *PageList.List.Node,
+        revision: u64,
+    ) Allocator.Error!AppendResult {
         var preserved = try node.pagePreservingState(self.alloc);
         defer preserved.deinit();
 
         const page = preserved.page();
         const last_row_wrapped = page.getRow(page.size.rows - 1).wrap;
-        return self.appendPage(node, page, last_row_wrapped);
+        return self.appendPage(node, page, last_row_wrapped, revision);
     }
 
     /// Append a node only when its last row is soft wrapped.
@@ -587,7 +640,7 @@ pub const SlidingWindow = struct {
         const page = preserved.page();
         const last_row_wrapped = page.getRow(page.size.rows - 1).wrap;
         if (!last_row_wrapped) return null;
-        return try self.appendPage(node, page, last_row_wrapped);
+        return try self.appendPage(node, page, last_row_wrapped, 0);
     }
 
     /// Copy one preserved page into the window's owned search buffers.
@@ -600,20 +653,20 @@ pub const SlidingWindow = struct {
         node: *PageList.List.Node,
         page: *const terminal.Page,
         last_row_wrapped: bool,
+        revision: u64,
     ) Allocator.Error!AppendResult {
-        // Initialize our metadata for the node.
         var meta: Meta = .{
             .node = node,
             .serial = node.serial,
+            .revision = revision,
             .rows = page.size.rows,
-            .cell_map = .empty,
+            .cell_map = self.spare_cell_map,
         };
-        errdefer meta.deinit(self.alloc);
+        self.spare_cell_map = .empty;
+        errdefer self.recycleMeta(&meta);
 
-        // Formatting can fail, so stage the bytes before publishing them
-        // alongside the metadata.
-        var encoded: std.Io.Writer.Allocating = .init(self.alloc);
-        defer encoded.deinit();
+        const encoded = &self.encoded;
+        encoded.clearRetainingCapacity();
 
         // Encode the page into the buffer.
         const formatter: PageFormatter = formatter: {
@@ -651,6 +704,7 @@ pub const SlidingWindow = struct {
         // add to our data set.
         const written = encoded.written();
         if (written.len == 0) {
+            self.recycleMeta(&meta);
             self.assertIntegrity();
             return .{
                 .content_len = 0,
@@ -689,6 +743,7 @@ pub const SlidingWindow = struct {
         assert(new.len == self.needle.len);
         self.alloc.free(self.needle);
         self.needle = self.alloc.dupe(u8, new) catch unreachable;
+        if (self.skip_table) |table| prepareSkipTable(new, table);
     }
 
     fn assertIntegrity(self: *const SlidingWindow) void {
@@ -709,6 +764,49 @@ pub const SlidingWindow = struct {
         assert(self.data.len() == 0 or self.data_offset < self.data.len());
     }
 };
+
+test "prepared ASCII search agrees with std for both directions and all bytes" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xc67d_2f0b);
+    const random = prng.random();
+    var text: [320]u8 = undefined;
+    var pattern: [48]u8 = undefined;
+
+    for (0..512) |trial| {
+        const text_len = if (trial < 256) text.len else random.uintLessThan(usize, text.len + 1);
+        const needle_len = if (trial < 256) 5 + trial % 44 else random.uintLessThan(usize, pattern.len + 1);
+        const needle = pattern[0..needle_len];
+        random.bytes(text[0..text_len]);
+        random.bytes(needle);
+        if (trial < 256) {
+            needle[0] = @truncate(trial);
+            needle[needle.len - 1] = @truncate(trial);
+        } else if (trial % 4 == 0) {
+            @memset(text[0..text_len], 'A');
+            @memset(needle, 'a');
+        }
+        if (needle.len <= text_len and (trial < 256 or trial % 3 != 0)) {
+            const pos = random.uintLessThan(usize, text_len - needle.len + 1);
+            for (text[pos..][0..needle.len], needle) |*dst, byte| dst.* = std.ascii.toUpper(byte);
+        }
+
+        inline for (.{ SlidingWindow.Direction.forward, SlidingWindow.Direction.reverse }) |direction| {
+            var search = try SlidingWindow.init(alloc, direction, needle);
+            defer search.deinit();
+            const haystack = text[0..text_len];
+            if (direction == .reverse) std.mem.reverse(u8, haystack);
+            defer if (direction == .reverse) std.mem.reverse(u8, haystack);
+
+            var offset: usize = 0;
+            while (offset <= haystack.len) {
+                const want = std.ascii.findIgnoreCase(haystack[offset..], search.needle);
+                const got = search.find(haystack[offset..]);
+                try std.testing.expectEqual(want, got);
+                offset += (want orelse break) + 1;
+            }
+        }
+    }
+}
 
 test "SlidingWindow empty on init" {
     const testing = std.testing;

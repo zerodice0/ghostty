@@ -20,7 +20,6 @@ const log = std.log.scoped(.search_screen);
 
 const reloadActive_tw = tripwire.module(enum {
     history_append_new,
-    history_append_existing,
 }, ScreenSearch.reloadActive);
 
 /// Searches for a needle within a Screen, handling active area updates,
@@ -38,6 +37,60 @@ const reloadActive_tw = tripwire.module(enum {
 /// nasty UX where going to alt screen (e.g. neovim) and then back would
 /// restart the full scrollback search.
 pub const ScreenSearch = struct {
+    const LiveNodes = std.AutoHashMapUnmanaged(*PageList.List.Node, u64);
+
+    const StoredHighlight = struct {
+        const Chunks = std.MultiArrayList(FlattenedHighlight.Chunk);
+        const InlineChunk = struct {
+            bytes: [Chunks.capacityInBytes(1)]u8 align(@alignOf(FlattenedHighlight.Chunk)),
+        };
+
+        top_x: size.CellCountInt,
+        bot_x: size.CellCountInt,
+        chunks: union(enum) {
+            one: InlineChunk,
+            many: Chunks,
+        },
+
+        fn init(alloc: Allocator, hl: FlattenedHighlight) Allocator.Error!StoredHighlight {
+            var result: StoredHighlight = .{
+                .top_x = hl.top_x,
+                .bot_x = hl.bot_x,
+                .chunks = if (hl.chunks.len == 1) .{ .one = undefined } else .{
+                    .many = try hl.chunks.clone(alloc),
+                },
+            };
+            if (result.chunks == .one) {
+                var chunks = singleView(&result.chunks.one.bytes);
+                chunks.set(0, hl.chunks.get(0));
+            }
+            return result;
+        }
+
+        fn singleView(bytes: *[Chunks.capacityInBytes(1)]u8) Chunks {
+            return .{ .bytes = bytes, .len = 1, .capacity = 1 };
+        }
+
+        /// The returned chunks borrow storage from this result.
+        fn view(self: *const StoredHighlight) FlattenedHighlight {
+            return .{
+                .top_x = self.top_x,
+                .bot_x = self.bot_x,
+                .chunks = switch (self.chunks) {
+                    .one => |*one| singleView(@constCast(&one.bytes)),
+                    .many => |many| many,
+                },
+            };
+        }
+
+        fn deinit(self: *StoredHighlight, alloc: Allocator) void {
+            switch (self.chunks) {
+                .one => {},
+                .many => |*many| many.deinit(alloc),
+            }
+        }
+    };
+
     /// The screen being searched.
     screen: *Screen,
 
@@ -60,8 +113,14 @@ pub const ScreenSearch = struct {
     /// is mostly immutable once found, while active area results may
     /// change. This lets us easily reset the active area results for a
     /// re-search scenario.
-    history_results: std.ArrayList(FlattenedHighlight),
-    active_results: std.ArrayList(FlattenedHighlight),
+    history_results: std.Deque(StoredHighlight),
+    active_results: std.ArrayList(StoredHighlight),
+
+    /// The revision at which the cached history was last validated.
+    history_revision: u64,
+    /// A buffered history page can yield a stale match after validation.
+    /// Only this suffix needs checking if the live list is still unchanged.
+    history_unvalidated_from: ?usize = null,
 
     /// The dimensions of the screen. When this changes we need to
     /// restart the whole search, currently.
@@ -149,6 +208,7 @@ pub const ScreenSearch = struct {
             .state = .active,
             .active_results = .empty,
             .history_results = .empty,
+            .history_revision = screen.pages.node_revision,
         };
         errdefer result.deinit();
 
@@ -171,7 +231,6 @@ pub const ScreenSearch = struct {
 
     fn deinitInternal(self: *ScreenSearch, screen_valid: bool) void {
         const alloc = self.allocator();
-        self.active.deinit();
         if (self.history) |*h| {
             if (screen_valid) {
                 h.deinit(self.screen);
@@ -184,8 +243,9 @@ pub const ScreenSearch = struct {
         }
         for (self.active_results.items) |*hl| hl.deinit(alloc);
         self.active_results.deinit(alloc);
-        for (self.history_results.items) |*hl| hl.deinit(alloc);
+        self.clearHistoryResults();
         self.history_results.deinit(alloc);
+        self.active.deinit();
     }
 
     fn allocator(self: *ScreenSearch) Allocator {
@@ -200,7 +260,7 @@ pub const ScreenSearch = struct {
 
     /// Returns the total number of matches found so far.
     pub fn matchesLen(self: *const ScreenSearch) usize {
-        return self.active_results.items.len + self.history_results.items.len;
+        return self.active_results.items.len + self.history_results.len;
     }
 
     /// Reinitialize cached search state after a screen resize. Reflow can
@@ -231,37 +291,23 @@ pub const ScreenSearch = struct {
     }
 
     /// Returns all matches as an owned slice (caller must free).
-    /// The matches are ordered from most recent to oldest (e.g. bottom
-    /// of the screen to top of the screen).
+    /// The chunks borrow storage from the search and are invalidated by
+    /// mutations to its results. Matches are ordered newest to oldest.
     pub fn matches(
         self: *ScreenSearch,
         alloc: Allocator,
     ) Allocator.Error![]FlattenedHighlight {
-        const active_results = self.active_results.items;
-        const history_results = self.history_results.items;
-        const results = try alloc.alloc(
-            FlattenedHighlight,
-            active_results.len + history_results.len,
-        );
-        errdefer alloc.free(results);
+        const active = self.active_results.items;
+        const history = &self.history_results;
+        const results = try alloc.alloc(FlattenedHighlight, self.matchesLen());
 
-        // Active does a forward search, so we add the active results then
-        // reverse them. There are usually not many active results so this
-        // is fast enough compared to adding them in reverse order.
         assert(self.active.window.direction == .forward);
-        @memcpy(
-            results[0..active_results.len],
-            active_results,
-        );
-        std.mem.reverse(FlattenedHighlight, results[0..active_results.len]);
-
-        // History does a backward search, so we can just append them
-        // after.
-        @memcpy(
-            results[active_results.len..],
-            history_results,
-        );
-
+        for (results[0..active.len], 0..) |*dst, i| {
+            dst.* = active[active.len - 1 - i].view();
+        }
+        for (results[active.len..], 0..) |*dst, i| {
+            dst.* = history.atPtr(i).view();
+        }
         return results;
     }
 
@@ -356,32 +402,34 @@ pub const ScreenSearch = struct {
     }
 
     fn historyResultIsValid(
-        self: *const ScreenSearch,
-        hl: *const FlattenedHighlight,
+        list: *const PageList,
+        live: ?*const LiveNodes,
+        hl: FlattenedHighlight,
     ) bool {
         const chunks = hl.chunks.slice();
-        const nodes = chunks.items(.node);
-        const serials = chunks.items(.serial);
-        for (nodes, serials) |node, serial| {
-            if (!self.screen.pages.nodeIsValid(node, serial)) return false;
+        for (chunks.items(.node), chunks.items(.serial)) |node, serial| {
+            if (live) |map| {
+                if (map.get(node) != serial) return false;
+            } else if (!list.nodeIsValid(node, serial)) return false;
         }
-
         return true;
     }
 
-    /// Clear a selected history match if its flattened page coordinates are
-    /// stale. reloadActive only inspects the selected history result, so this
-    /// avoids validating every cached result on each active-area refresh.
+    /// Clear a stale selected history match without inspecting other results.
     fn validateSelectedHistory(self: *ScreenSearch) void {
         const m = if (self.selected) |*m| m else return;
         const active_len = self.active_results.items.len;
         if (m.idx < active_len) return;
 
+        const list = &self.screen.pages;
         const history_idx = m.idx - active_len;
-        if (history_idx < self.history_results.items.len and
-            self.historyResultIsValid(&self.history_results.items[history_idx]))
-        {
-            return;
+        if (history_idx < self.history_results.len) {
+            if (list.node_revision == self.history_revision and
+                history_idx < (self.history_unvalidated_from orelse self.history_results.len))
+            {
+                return;
+            }
+            if (historyResultIsValid(list, null, self.history_results.atPtr(history_idx).view())) return;
         }
 
         m.deinit(self.screen);
@@ -389,55 +437,67 @@ pub const ScreenSearch = struct {
     }
 
     fn pruneHistory(self: *ScreenSearch) void {
-        // Go through our history results in order (newest to oldest) to find
-        // any result that contains an invalid serial.
-        var i: usize = 0;
-        while (i < self.history_results.items.len) {
-            const hl = &self.history_results.items[i];
-            const chunks = hl.chunks.slice();
-            const serials = chunks.items(.serial);
-            const first_serial = serials[0];
-            if (first_serial < self.screen.pages.page_serial_epoch) {
-                // Only a whole-list reset advances the epoch. Results are
-                // newest to oldest, so this result and the entire remaining
-                // suffix predate that reset. Drop them without scanning the
-                // live page list for every captured chunk.
-                const alloc = self.allocator();
-                if (self.selected) |*m| {
-                    const first_pruned = self.active_results.items.len + i;
-                    if (m.idx >= first_pruned) {
+        const list = &self.screen.pages;
+        const first = if (list.node_revision != self.history_revision)
+            0
+        else
+            self.history_unvalidated_from orelse return;
+        self.history_revision = list.node_revision;
+        self.history_unvalidated_from = null;
+
+        const history = &self.history_results;
+        if (first == history.len) return;
+
+        const alloc = self.allocator();
+        var live: LiveNodes = .empty;
+        defer live.deinit(alloc);
+        const lookup: ?*const LiveNodes = lookup: {
+            var node_ = list.pages.first;
+            while (node_) |node| : (node_ = node.next) {
+                // Even on OOM all stale results must be removed before their
+                // coordinates can be tracked.
+                live.put(alloc, node, node.serial) catch break :lookup null;
+            }
+            break :lookup &live;
+        };
+
+        const active_len = self.active_results.items.len;
+        var write_idx = first;
+        for (first..history.len) |read_idx| {
+            const hl = history.atPtr(read_idx);
+            const valid = historyResultIsValid(list, lookup, hl.view());
+            if (self.selected) |*m| {
+                if (m.idx == active_len + read_idx) {
+                    if (valid) {
+                        m.idx = active_len + write_idx;
+                    } else {
                         m.deinit(self.screen);
                         self.selected = null;
                     }
                 }
-                for (self.history_results.items[i..]) |*prune_hl| prune_hl.deinit(alloc);
-                self.history_results.shrinkAndFree(alloc, i);
-                return;
             }
-
-            // Ordinary pruning, layout changes, and replacements do not
-            // advance the epoch. Validate their pointer-plus-generation pairs
-            // against the live list.
-            if (self.historyResultIsValid(hl)) {
-                i += 1;
-                continue;
+            if (valid) {
+                if (write_idx != read_idx) history.atPtr(write_idx).* = hl.*;
+                write_idx += 1;
+            } else {
+                hl.deinit(alloc);
             }
-
-            // Only this result is known to be invalid. Older results may live
-            // on unrelated pages and remain usable, so remove it individually.
-            const result_idx = self.active_results.items.len + i;
-            if (self.selected) |*m| {
-                if (m.idx == result_idx) {
-                    m.deinit(self.screen);
-                    self.selected = null;
-                } else if (m.idx > result_idx) {
-                    m.idx -= 1;
-                }
-            }
-
-            var removed = self.history_results.orderedRemove(i);
-            removed.deinit(self.allocator());
         }
+        if (write_idx == 0) {
+            history.deinit(alloc);
+            history.* = .empty;
+        } else {
+            history.len = write_idx;
+        }
+    }
+
+    fn clearHistoryResults(self: *ScreenSearch) void {
+        const history = &self.history_results;
+        const alloc = self.allocator();
+        for (0..history.len) |i| history.atPtr(i).deinit(alloc);
+        history.len = 0;
+        history.head = 0;
+        self.history_unvalidated_from = null;
     }
 
     fn tickActive(self: *ScreenSearch) Allocator.Error!void {
@@ -450,9 +510,9 @@ pub const ScreenSearch = struct {
             // to have some more robust error handling but the only
             // scenario this would fail is OOM and we're probably in
             // deeper trouble at that point anyways.
-            var hl_cloned = try hl.clone(alloc);
-            errdefer hl_cloned.deinit(alloc);
-            try self.active_results.append(alloc, hl_cloned);
+            var stored = try StoredHighlight.init(alloc, hl);
+            errdefer stored.deinit(alloc);
+            try self.active_results.append(alloc, stored);
         }
 
         // We've consumed the entire active area, move to history.
@@ -475,9 +535,15 @@ pub const ScreenSearch = struct {
             if (hl.chunks.items(.node)[0] == history.start_pin.node) continue;
 
             // Same note as tickActive for error handling.
-            var hl_cloned = try hl.clone(alloc);
-            errdefer hl_cloned.deinit(alloc);
-            try self.history_results.append(alloc, hl_cloned);
+            var stored = try StoredHighlight.init(alloc, hl);
+            errdefer stored.deinit(alloc);
+            const idx = self.history_results.len;
+            try self.history_results.pushBack(alloc, stored);
+            if (self.history_unvalidated_from == null and
+                history.searcher.window.match_revision < self.history_revision)
+            {
+                self.history_unvalidated_from = idx;
+            }
 
             // Since history only appends to our results in reverse order,
             // we don't need to update any selected match state. The index
@@ -545,8 +611,7 @@ pub const ScreenSearch = struct {
                 if (h.start_pin.garbage) {
                     h.deinit(self.screen);
                     self.history = null;
-                    for (self.history_results.items) |*hl| hl.deinit(alloc);
-                    self.history_results.clearRetainingCapacity();
+                    self.clearHistoryResults();
                     break :state null;
                 }
 
@@ -583,10 +648,8 @@ pub const ScreenSearch = struct {
                 break :history;
             }
 
-            // Do a forward search from our prior node to this one. We
-            // collect all the results into a new list. We ASSUME that
-            // reloadActive is being called frequently enough that there isn't
-            // a massive amount of history to search here.
+            // Search forward from the prior boundary. Prepending each hit
+            // puts the new history results in newest-first order.
             var window: SlidingWindow = try .init(
                 alloc,
                 .forward,
@@ -601,38 +664,22 @@ pub const ScreenSearch = struct {
             }
             assert(history.start_pin.node == history_node);
 
-            var results: std.ArrayList(FlattenedHighlight) = try .initCapacity(
-                alloc,
-                self.history_results.items.len,
-            );
-            errdefer {
-                for (results.items) |*hl| hl.deinit(alloc);
-                results.deinit(alloc);
-            }
+            var added_len: usize = 0;
+            errdefer for (0..added_len) |_| {
+                var removed = self.history_results.popFront().?;
+                removed.deinit(alloc);
+            };
             while (window.next()) |hl| {
                 if (hl.chunks.items(.node)[0] == history_node) continue;
 
-                var hl_cloned = try hl.clone(alloc);
-                errdefer hl_cloned.deinit(alloc);
+                var stored = try StoredHighlight.init(alloc, hl);
+                errdefer stored.deinit(alloc);
                 try tw.check(.history_append_new);
-                try results.append(alloc, hl_cloned);
+                try self.history_results.pushFront(alloc, stored);
+                added_len += 1;
             }
-
-            // If we have no matches then there is nothing to change
-            // in our history (fast path)
-            if (results.items.len == 0) break :history;
-
-            // The number added to our history. Needed for updating
-            // our selection if we have one.
-            const added_len = results.items.len;
-
-            // Matches! Reverse our list then append all the remaining
-            // history items that didn't start on our original node.
-            std.mem.reverse(FlattenedHighlight, results.items);
-            try tw.check(.history_append_existing);
-            try results.appendSlice(alloc, self.history_results.items);
-            self.history_results.deinit(alloc);
-            self.history_results = results;
+            if (added_len == 0) break :history;
+            if (self.history_unvalidated_from) |*first| first.* += added_len;
 
             // If our prior selection was in the history area, update
             // the offset.
@@ -644,7 +691,7 @@ pub const ScreenSearch = struct {
                 // Moving the idx should not change our targeted result
                 // since the history is immutable.
                 if (comptime std.debug.runtime_safety) {
-                    const hl = self.history_results.items[m.idx - active_len];
+                    const hl = self.history_results.atPtr(m.idx - active_len).view();
                     assert(m.highlight.start.eql(hl.startPin()));
                 }
             }
@@ -653,8 +700,7 @@ pub const ScreenSearch = struct {
             if (self.history) |*h| {
                 h.deinit(self.screen);
                 self.history = null;
-                for (self.history_results.items) |*hl| hl.deinit(alloc);
-                self.history_results.clearRetainingCapacity();
+                self.clearHistoryResults();
             }
 
             // If we have a selection in the history area, we need to
@@ -719,7 +765,7 @@ pub const ScreenSearch = struct {
             const items = self.active_results.items;
             const tl = self.screen.pages.getTopLeft(.active);
             for (0.., items) |i, *hl| {
-                if (!tl.before(hl.endPin())) {
+                if (!tl.before(hl.view().endPin())) {
                     // Deinit because its going to be pruned no matter
                     // what at some point for not being in the active area.
                     hl.deinit(alloc);
@@ -756,8 +802,8 @@ pub const ScreenSearch = struct {
             }
 
             // We search for the matching highlight in the new active results.
-            for (0.., self.active_results.items) |i, hl| {
-                const untracked = hl.untracked();
+            for (0.., self.active_results.items) |i, *hl| {
+                const untracked = hl.view().untracked();
                 if (m.highlight.start.eql(untracked.start) and
                     m.highlight.end.eql(untracked.end))
                 {
@@ -780,19 +826,15 @@ pub const ScreenSearch = struct {
     /// (0 = most recent match). Returns null if the index is out of
     /// range.
     ///
+    /// The chunks are borrowed until the next mutation of the results.
     /// This does not require read/write access to the underlying screen.
     pub fn matchAt(self: *const ScreenSearch, idx: usize) ?FlattenedHighlight {
-        const active_len = self.active_results.items.len;
-        if (idx < active_len) {
-            return self.active_results.items[active_len - 1 - idx];
-        }
+        const active = self.active_results.items;
+        if (idx < active.len) return active[active.len - 1 - idx].view();
 
-        const history_len = self.history_results.items.len;
-        if (idx < active_len + history_len) {
-            return self.history_results.items[idx - active_len];
-        }
-
-        return null;
+        const history_idx = idx - active.len;
+        const history = &self.history_results;
+        return if (history_idx < history.len) history.atPtr(history_idx).view() else null;
     }
 
     /// Return the selected match.
@@ -804,12 +846,10 @@ pub const ScreenSearch = struct {
     }
 
     pub const Select = enum {
-        /// Next selection, in reverse order (newest to oldest),
-        /// non-wrapping.
+        /// Next selection, in reverse order (newest to oldest), wrapping.
         next,
 
-        /// Prev selection, in forward order (oldest to newest),
-        /// non-wrapping.
+        /// Prev selection, in forward order (oldest to newest), wrapping.
         prev,
     };
 
@@ -828,120 +868,20 @@ pub const ScreenSearch = struct {
         try self.reloadActive();
         self.pruneHistory();
 
-        return switch (to) {
-            .next => try self.selectNext(),
-            .prev => try self.selectPrev(),
+        const len = self.matchesLen();
+        if (len == 0) return false;
+
+        const idx = if (self.selected) |m| switch (to) {
+            .next => if (m.idx + 1 >= len) 0 else m.idx + 1,
+            .prev => if (m.idx == 0) len - 1 else m.idx - 1,
+        } else switch (to) {
+            .next => 0,
+            .prev => len - 1,
         };
-    }
-
-    fn selectNext(self: *ScreenSearch) Allocator.Error!bool {
-        // Get our previous match so we can change it. If we have no
-        // prior match, we have the easy task of getting the first.
-        var prev = if (self.selected) |*m| m else {
-            // Get our highlight
-            const hl: FlattenedHighlight = hl: {
-                if (self.active_results.items.len > 0) {
-                    // Active is in forward order
-                    const len = self.active_results.items.len;
-                    break :hl self.active_results.items[len - 1];
-                } else if (self.history_results.items.len > 0) {
-                    // History is in reverse order
-                    break :hl self.history_results.items[0];
-                } else {
-                    // No matches at all. Can't select anything.
-                    return false;
-                }
-            };
-
-            // Pin it so we can track any movement
-            const tracked = try hl.untracked().track(self.screen);
-            errdefer tracked.deinit(self.screen);
-
-            // Our selection is index zero since we just started and
-            // we store our selection.
-            self.selected = .{
-                .idx = 0,
-                .highlight = tracked,
-            };
-            return true;
-        };
-
-        const active_len = self.active_results.items.len;
-        const history_len = self.history_results.items.len;
-        const next_idx = if (prev.idx + 1 >= active_len + history_len) 0 else prev.idx + 1;
-        const hl: FlattenedHighlight = if (next_idx < active_len)
-            self.active_results.items[active_len - 1 - next_idx]
-        else
-            self.history_results.items[next_idx - active_len];
-
-        // Pin it so we can track any movement
+        const hl = self.matchAt(idx).?;
         const tracked = try hl.untracked().track(self.screen);
-        errdefer tracked.deinit(self.screen);
-
-        // Free our previous match and setup our new selection
-        prev.deinit(self.screen);
-        self.selected = .{
-            .idx = next_idx,
-            .highlight = tracked,
-        };
-
-        return true;
-    }
-
-    fn selectPrev(self: *ScreenSearch) Allocator.Error!bool {
-        // Get our previous match so we can change it. If we have no
-        // prior match, we have the easy task of getting the last.
-        var prev = if (self.selected) |*m| m else {
-            // Get our highlight (oldest match)
-            const hl: FlattenedHighlight = hl: {
-                if (self.history_results.items.len > 0) {
-                    // History is in reverse order, so last item is oldest
-                    const len = self.history_results.items.len;
-                    break :hl self.history_results.items[len - 1];
-                } else if (self.active_results.items.len > 0) {
-                    // Active is in forward order, so first item is oldest
-                    break :hl self.active_results.items[0];
-                } else {
-                    // No matches at all. Can't select anything.
-                    return false;
-                }
-            };
-
-            // Pin it so we can track any movement
-            const tracked = try hl.untracked().track(self.screen);
-            errdefer tracked.deinit(self.screen);
-
-            // Our selection is the last index since we just started
-            // and we store our selection.
-            const active_len = self.active_results.items.len;
-            const history_len = self.history_results.items.len;
-            self.selected = .{
-                .idx = active_len + history_len - 1,
-                .highlight = tracked,
-            };
-            return true;
-        };
-
-        const active_len = self.active_results.items.len;
-        const history_len = self.history_results.items.len;
-        const next_idx = if (prev.idx != 0) prev.idx - 1 else active_len + history_len - 1;
-
-        const hl: FlattenedHighlight = if (next_idx < active_len)
-            self.active_results.items[active_len - 1 - next_idx]
-        else
-            self.history_results.items[next_idx - active_len];
-
-        // Pin it so we can track any movement
-        const tracked = try hl.untracked().track(self.screen);
-        errdefer tracked.deinit(self.screen);
-
-        // Free our previous match and setup our new selection
-        prev.deinit(self.screen);
-        self.selected = .{
-            .idx = next_idx,
-            .highlight = tracked,
-        };
-
+        if (self.selected) |*m| m.deinit(self.screen);
+        self.selected = .{ .idx = idx, .highlight = tracked };
         return true;
     }
 };
@@ -1616,7 +1556,7 @@ test "select after all matches disappear drops the selection" {
     _ = try search.select(.prev);
     try testing.expect(search.selectedMatch() == null);
     try testing.expectEqual(0, search.active_results.items.len);
-    try testing.expectEqual(0, search.history_results.items.len);
+    try testing.expectEqual(0, search.history_results.len);
 }
 
 test "select after partial history erase drops a pruned selection" {
@@ -1642,7 +1582,7 @@ test "select after partial history erase drops a pruned selection" {
     defer search.deinit();
     try search.searchAll();
     try testing.expectEqual(0, search.active_results.items.len);
-    try testing.expectEqual(1, search.history_results.items.len);
+    try testing.expectEqual(1, search.history_results.len);
     try testing.expect(try search.select(.next));
 
     list.eraseHistory(.{ .history = .{ .y = first_rows - 1 } });
@@ -1678,7 +1618,7 @@ test "select after history compaction ignores replaced results" {
     var search: ScreenSearch = try .init(alloc, t.screens.active, "error");
     defer search.deinit();
     try search.searchAll();
-    try testing.expectEqual(1, search.history_results.items.len);
+    try testing.expectEqual(1, search.history_results.len);
 
     const replacement = (try list.compact(first)).?;
     try testing.expect(replacement != first);
@@ -1711,7 +1651,7 @@ test "select after partial history page erase ignores shifted results" {
     defer search.deinit();
     try search.searchAll();
     try testing.expectEqual(0, search.active_results.items.len);
-    try testing.expectEqual(1, search.history_results.items.len);
+    try testing.expectEqual(1, search.history_results.len);
 
     const old_rows = first.rows();
     list.eraseHistory(.{ .history = .{ .y = 0 } });
@@ -1719,6 +1659,154 @@ test "select after partial history page erase ignores shifted results" {
 
     try testing.expect(!try search.select(.next));
     try testing.expect(search.selected == null);
+}
+
+test "history compaction agrees with per-match validation" {
+    const alloc = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x7b12_e7a3);
+    const random = prng.random();
+
+    for (0..24) |trial| {
+        var t: Terminal = try .init(testing.io, alloc, .{
+            .cols = 10,
+            .rows = 2,
+            .max_scrollback_bytes = std.math.maxInt(usize),
+        });
+        defer t.deinit(alloc);
+        const screen = t.screens.active;
+        const list = &screen.pages;
+        for (0..4) |_| {
+            var allocation = try list.allocatePage(.{ .cols = 10, .rows = 3 });
+            defer allocation.deinit();
+            const page = allocation.page();
+            page.size.rows = 3;
+            for ("baba", 0..) |c, x| {
+                page.getRowAndCell(x, 0).cell.* = .init(if (random.boolean()) c else std.ascii.toUpper(c));
+            }
+            for ("xxxxxxxxxa", 0..) |c, x| page.getRowAndCell(x, 2).cell.* = .init(c);
+            page.getRow(2).wrap = true;
+            list.pages.first.?.page().getRow(0).wrap_continuation = true;
+            try allocation.finalize(.prepend, .{});
+        }
+
+        var failing: testing.FailingAllocator = .init(alloc, .{});
+        var search: ScreenSearch = try .init(failing.allocator(), screen, "ab");
+        defer search.deinit();
+        try search.searchAll();
+
+        // Stage older entries at the back before prepending newer ones.
+        // This preserves the match order and wraps the deque's storage.
+        {
+            const history = &search.history_results;
+            var wrapped = try @TypeOf(search.history_results).initCapacity(failing.allocator(), history.len);
+            const middle = history.len / 2;
+            for (middle..history.len) |i| wrapped.pushBackAssumeCapacity(history.at(i));
+            for (0..middle) |i| wrapped.pushFrontAssumeCapacity(history.at(middle - 1 - i));
+            history.deinit(failing.allocator());
+            history.* = wrapped;
+        }
+
+        var expected: std.ArrayList(FlattenedHighlight) = .empty;
+        defer {
+            for (expected.items) |*hl| hl.deinit(alloc);
+            expected.deinit(alloc);
+        }
+        try expected.ensureTotalCapacity(alloc, search.history_results.len);
+        for (0..search.history_results.len) |i| {
+            expected.appendAssumeCapacity(try search.history_results.atPtr(i).view().clone(alloc));
+        }
+
+        const active_len = search.active_results.items.len;
+        const selected_idx = active_len + random.uintLessThan(usize, expected.items.len);
+        search.selected = .{
+            .idx = selected_idx,
+            .highlight = try search.matchAt(selected_idx).?.untracked().track(screen),
+        };
+        var expected_idx: ?usize = selected_idx;
+
+        const oldest = list.pages.first.?;
+        const interior = oldest.next.?;
+        switch (trial % 6) {
+            0 => list.eraseHistory(.{ .history = .{ .y = 0 } }),
+            1 => list.eraseHistory(.{ .history = .{ .y = 3 } }),
+            2 => try list.split(.{ .node = interior, .x = 0, .y = 0 }),
+            3 => _ = try list.compact(interior),
+            4 => try list.resize(.{ .cols = 8, .rows = 2 }),
+            5 => list.reset(),
+            else => unreachable,
+        }
+
+        // The oracle checks every captured chunk against the linked list
+        // and removes stale results individually.
+        var i: usize = 0;
+        while (i < expected.items.len) {
+            const chunks = expected.items[i].chunks.slice();
+            const valid = valid: {
+                for (chunks.items(.node), chunks.items(.serial)) |node, serial| {
+                    if (!list.nodeIsValid(node, serial)) break :valid false;
+                }
+                break :valid true;
+            };
+            if (valid) {
+                i += 1;
+                continue;
+            }
+            var removed = expected.orderedRemove(i);
+            removed.deinit(alloc);
+            if (expected_idx) |idx| {
+                if (idx == active_len + i) {
+                    expected_idx = null;
+                } else if (idx > active_len + i) {
+                    expected_idx = idx - 1;
+                }
+            }
+        }
+
+        // Also exercise per-chunk validation when the table cannot allocate.
+        if (trial % 2 == 0) failing.fail_index = failing.alloc_index;
+        search.pruneHistory();
+        try testing.expectEqual(expected_idx, if (search.selected) |m| m.idx else null);
+        try testing.expectEqual(expected.items.len, search.history_results.len);
+        for (expected.items, 0..) |want, idx| {
+            const got = search.matchAt(active_len + idx).?;
+            try testing.expect(want.untracked().eql(got.untracked()));
+            try testing.expectEqual(want.chunks.len, got.chunks.len);
+            for (0..want.chunks.len) |j| try testing.expectEqual(want.chunks.get(j), got.chunks.get(j));
+        }
+    }
+}
+
+test "prune catches stale matches emitted from a previously fed page" {
+    const alloc = testing.allocator;
+    var t: Terminal = try .init(testing.io, alloc, .{
+        .cols = 10,
+        .rows = 2,
+        .max_scrollback_bytes = std.math.maxInt(usize),
+    });
+    defer t.deinit(alloc);
+    const list = &t.screens.active.pages;
+    {
+        var allocation = try list.allocatePage(.{ .cols = 10, .rows = 1 });
+        defer allocation.deinit();
+        const page = allocation.page();
+        page.size.rows = 1;
+        for ("Fizz", 0..) |c, x| page.getRowAndCell(x, 0).cell.* = .init(c);
+        try allocation.finalize(.prepend, .{});
+    }
+
+    var search: ScreenSearch = try .init(alloc, t.screens.active, "Fizz");
+    defer search.deinit();
+    try search.tick();
+    try search.feed();
+
+    list.invalidateNodeLayout(list.pages.first.?);
+    search.pruneHistory();
+    try search.tick();
+    try testing.expectEqual(1, search.matchesLen());
+
+    // The match was found after the last prune, not after another mutation.
+    try search.feed();
+    try testing.expectEqual(0, search.matchesLen());
 }
 
 test "reload defers pruning unselected history results" {
@@ -1743,17 +1831,17 @@ test "reload defers pruning unselected history results" {
     var search: ScreenSearch = try .init(alloc, t.screens.active, "error");
     defer search.deinit();
     try search.searchAll();
-    try testing.expectEqual(1, search.history_results.items.len);
+    try testing.expectEqual(1, search.history_results.len);
 
     list.eraseHistory(.{ .history = .{ .y = 0 } });
 
     // Routine active refreshes don't inspect unselected history results.
     try search.reloadActive();
-    try testing.expectEqual(1, search.history_results.items.len);
+    try testing.expectEqual(1, search.history_results.len);
 
     // Selection prunes every candidate before attempting to track it.
     try testing.expect(!try search.select(.next));
-    try testing.expectEqual(0, search.history_results.items.len);
+    try testing.expectEqual(0, search.history_results.len);
 }
 
 test "reload after partial history page erase drops shifted selection first" {
@@ -1817,7 +1905,7 @@ test "select after history page split ignores moved results" {
     var search: ScreenSearch = try .init(alloc, t.screens.active, "error");
     defer search.deinit();
     try search.searchAll();
-    try testing.expectEqual(1, search.history_results.items.len);
+    try testing.expectEqual(1, search.history_results.len);
 
     try list.split(.{
         .node = first,
@@ -1864,54 +1952,7 @@ test "screen search no scrollback has no history" {
     try testing.expectEqual(0, matches.len);
 }
 
-test "reloadActive partial history cleanup on appendSlice error" {
-    // This test verifies that when reloadActive fails at appendSlice (after
-    // the loop), all FlattenedHighlight items are properly cleaned up.
-    const alloc = testing.allocator;
-    const io = testing.io;
-    var t: Terminal = try .init(io, alloc, .{
-        .cols = 10,
-        .rows = 2,
-        .max_scrollback_bytes = std.math.maxInt(usize),
-    });
-    defer t.deinit(alloc);
-    const list: *PageList = &t.screens.active.pages;
-
-    var s = t.vtStream();
-    defer s.deinit();
-
-    // Write multiple "Fizz" matches that will end up in history.
-    // We need enough content to push "Fizz" entries into scrollback.
-    s.nextSlice("Fizz\r\nFizz\r\n");
-    while (list.totalPages() < 3) s.nextSlice("\r\n");
-    for (0..list.rows) |_| s.nextSlice("\r\n");
-    s.nextSlice("Fizz.");
-
-    // Complete initial search
-    var search: ScreenSearch = try .init(alloc, t.screens.active, "Fizz");
-    defer search.deinit();
-    try search.searchAll();
-
-    // Now trigger reloadActive by adding more content that changes the
-    // active/history boundary. First add more "Fizz" entries to history.
-    s.nextSlice("\r\nFizz\r\nFizz\r\n");
-    while (list.totalPages() < 4) s.nextSlice("\r\n");
-    for (0..list.rows) |_| s.nextSlice("\r\n");
-
-    // Arm the tripwire to fail at appendSlice (after the loop completes).
-    // At this point, there are FlattenedHighlight items in the results list
-    // that need cleanup.
-    const tw = reloadActive_tw;
-    defer tw.end(.reset) catch unreachable;
-    tw.errorAlways(.history_append_existing, error.OutOfMemory);
-
-    // reloadActive is called by select(), which should trigger the error path.
-    // If the bug exists, testing.allocator will report a memory leak
-    // because FlattenedHighlight items weren't cleaned up.
-    try testing.expectError(error.OutOfMemory, search.select(.next));
-}
-
-test "reloadActive partial history cleanup on loop append error" {
+test "reloadActive rolls back partial history promotion" {
     // This test verifies that when reloadActive fails inside the loop
     // (after some items have been appended), all FlattenedHighlight items
     // are properly cleaned up.
@@ -1946,17 +1987,12 @@ test "reloadActive partial history cleanup on loop append error" {
     while (list.totalPages() < 4) s.nextSlice("\r\n");
     for (0..list.rows) |_| s.nextSlice("\r\n");
 
-    // Arm the tripwire to fail after the first loop append succeeds.
-    // This leaves at least one FlattenedHighlight in the results list
-    // that needs cleanup.
+    const prior_len = search.history_results.len;
     const tw = reloadActive_tw;
     defer tw.end(.reset) catch unreachable;
     tw.errorAfter(.history_append_new, error.OutOfMemory, 1);
-
-    // reloadActive is called by select(), which should trigger the error path.
-    // If the bug exists, testing.allocator will report a memory leak
-    // because FlattenedHighlight items weren't cleaned up.
     try testing.expectError(error.OutOfMemory, search.select(.next));
+    try testing.expectEqual(prior_len, search.history_results.len);
 }
 
 test "select after clearing scrollback" {
@@ -1987,7 +2023,7 @@ test "select after clearing scrollback" {
     try search.searchAll();
 
     // Should have matches in both history and active areas.
-    try testing.expect(search.history_results.items.len > 0);
+    try testing.expect(search.history_results.len > 0);
     try testing.expect(search.active_results.items.len > 0);
 
     // Select a match first (so we have a selection).
@@ -2033,7 +2069,7 @@ test "feed after complete discovers prepended history pages" {
     try search.searchAll();
     try testing.expect(search.state.isComplete());
     try testing.expectEqual(1, search.active_results.items.len);
-    try testing.expectEqual(1, search.history_results.items.len);
+    try testing.expectEqual(1, search.history_results.len);
     try testing.expect(try search.select(.prev));
     const selected_idx = search.selected.?.idx;
     try testing.expectEqual(1, selected_idx);
@@ -2061,12 +2097,12 @@ test "feed after complete discovers prepended history pages" {
     try testing.expect(!search.state.isComplete());
     try search.searchAll();
     try testing.expectEqual(1, search.active_results.items.len);
-    try testing.expectEqual(3, search.history_results.items.len);
+    try testing.expectEqual(3, search.history_results.len);
 
     // New results are older than everything cached, so they append in
     // newest-to-oldest order: the boundary match first, then the row above.
     {
-        const boundary = search.history_results.items[1].untracked();
+        const boundary = search.history_results.atPtr(1).view().untracked();
         try testing.expectEqual(newest, boundary.start.node);
         try testing.expectEqual(old_first, boundary.end.node);
         try testing.expectEqual(@as(size.CellCountInt, 1), boundary.start.y);
@@ -2080,7 +2116,7 @@ test "feed after complete discovers prepended history pages" {
         try testing.expectEqualStrings("Test", str);
     }
     {
-        const oldest = search.history_results.items[2].untracked();
+        const oldest = search.history_results.atPtr(2).view().untracked();
         try testing.expectEqual(newest, oldest.start.node);
         try testing.expectEqual(@as(size.CellCountInt, 0), oldest.start.y);
         try testing.expectEqual(@as(size.CellCountInt, 0), oldest.start.x);
@@ -2107,10 +2143,10 @@ test "feed after complete discovers prepended history pages" {
     const oldest_node = list.pages.first.?;
     try search.feed();
     try search.searchAll();
-    try testing.expectEqual(4, search.history_results.items.len);
+    try testing.expectEqual(4, search.history_results.len);
     try testing.expectEqual(
         oldest_node,
-        search.history_results.items[3].untracked().start.node,
+        search.history_results.atPtr(3).view().untracked().start.node,
     );
     try testing.expectEqual(selected_idx, search.selected.?.idx);
     {

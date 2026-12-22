@@ -69,7 +69,7 @@ pub const PageListSearch = struct {
         // We always feed our initial page data into the window, because
         // we have the lock anyways and this lets our `pin` point to our
         // current node and feed to work properly.
-        _ = try window.append(start);
+        _ = try window.appendAtRevision(start, list.node_revision);
 
         return .{
             .list = list,
@@ -129,7 +129,7 @@ pub const PageListSearch = struct {
         // get our desired amount of data.
         var node_: ?*PageList.List.Node = self.pin.node.prev;
         while (node_) |node| : (node_ = node.prev) {
-            rem -|= (try self.window.append(node)).content_len;
+            rem -|= (try self.window.appendAtRevision(node, self.list.node_revision)).content_len;
 
             // Move our tracked pin to the new node.
             self.pin.node = node;
