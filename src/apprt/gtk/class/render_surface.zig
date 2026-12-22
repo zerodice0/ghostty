@@ -203,6 +203,15 @@ pub const RenderSurface = extern struct {
 
                 signals.present.impl.emit(self, null, .{}, null);
             }
+
+            // GTK commits this snapshot once it is complete, and doesn't
+            // take another one until the display refreshed.
+            if (self.as(gtk.Widget).getFrameClock()) |clock| {
+                var interval_us: i64 = 0;
+                var presentation_us: i64 = 0;
+                clock.getRefreshInfo(clock.getFrameTime(), &interval_us, &presentation_us);
+                core.renderer.frameCommitted(@intCast(interval_us * std.time.ns_per_us));
+            }
         }
 
         // If we have a texture, draw it.

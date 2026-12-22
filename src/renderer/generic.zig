@@ -13,6 +13,7 @@ const renderer = @import("../renderer.zig");
 const math = @import("../math.zig");
 const Surface = @import("../Surface.zig");
 const link = @import("link.zig");
+const FramePacer = @import("FramePacer.zig");
 const cellpkg = @import("cell.zig");
 const noMinContrast = cellpkg.noMinContrast;
 const constraintWidth = cellpkg.constraintWidth;
@@ -222,6 +223,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Unused if the renderer does not need to export frames to
         /// present its rendered frame.
         latest_frame: LatestFrame = .{},
+
+        /// Decides when the render thread draws.
+        pacer: FramePacer = .{},
 
         /// Current font metrics defining our grid.
         grid_metrics: font.Metrics,
@@ -1179,6 +1183,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Has no effect for renderers that do not export frames
         /// (i.e. `ExportedFrame == void`).
         pub fn pushFrame(self: *Self, frame: ExportedFrame) void {
+            self.pacer.end(monotonicNow());
             return self.latest_frame.push(global.io(), frame);
         }
 
@@ -1190,6 +1195,17 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// (i.e. `ExportedFrame == void`).
         pub fn takeFrame(self: *Self) ?ExportedFrame {
             return self.latest_frame.take(global.io());
+        }
+
+        /// The apprt commits its latest frame to a display with the given
+        /// refresh interval. Called on the main thread.
+        pub fn frameCommitted(self: *Self, interval_ns: u64) void {
+            self.pacer.tick(monotonicNow(), interval_ns);
+        }
+
+        /// The clock for `pacer`.
+        pub fn monotonicNow() u64 {
+            return @intCast(std.Io.Timestamp.now(global.io(), .awake).nanoseconds);
         }
 
         /// The display link output callback. CoreVideo invokes this on

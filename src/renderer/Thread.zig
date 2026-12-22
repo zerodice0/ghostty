@@ -49,6 +49,10 @@ render_h: xev.Timer,
 render_c: xev.Completion = .{},
 render_c_cancel: xev.Completion = .{},
 
+/// The timer which delays rendering of continuous output, see `FramePacer`.
+pace_h: xev.Timer,
+pace_c: xev.Completion = .{},
+
 /// The kind of work the currently scheduled animation wake needs,
 /// stored when the timer is armed.
 animation_wake: rendererpkg.Renderer.AnimationWake.Kind = .draw,
@@ -137,6 +141,10 @@ pub fn init(
     var render_h = try xev.Timer.init();
     errdefer render_h.deinit();
 
+    // Delays rendering of continuous output.
+    var pace_h = try xev.Timer.init();
+    errdefer pace_h.deinit();
+
     // Draw now async, see comments.
     var draw_now = try xev.Async.init();
     errdefer draw_now.deinit();
@@ -156,6 +164,7 @@ pub fn init(
         .wakeup = wakeup_h,
         .stop = stop_h,
         .render_h = render_h,
+        .pace_h = pace_h,
         .draw_now = draw_now,
         .cursor_h = cursor_timer,
         .surface = surface,
@@ -179,6 +188,7 @@ pub fn deinit(self: *Thread) void {
     self.stop.deinit();
     self.wakeup.deinit();
     self.render_h.deinit();
+    self.pace_h.deinit();
     self.draw_now.deinit();
     self.cursor_h.deinit();
     if (comptime terminalpkg.compression_enabled)
@@ -421,6 +431,49 @@ fn wakeupCallback(
 
     const t = self_.?;
 
+    // The timer renders everything published until then.
+    if (t.pace_c.state() == .active or t.delayRender()) {
+        t.drainMailbox() catch |err|
+            log.err("error draining mailbox err={}", .{err});
+
+        // Resources of an unrealized display must be released right away.
+        if (t.renderer.display_realized) return .rearm;
+    }
+
+    t.render();
+    return .rearm;
+}
+
+/// Start the timer for the next render if it should not happen yet.
+fn delayRender(self: *Thread) bool {
+    if (!self.renderer.display_realized) return false;
+    const delay = self.renderer.pacer.delay(rendererpkg.Renderer.monotonicNow());
+    const delay_ms = delay / std.time.ns_per_ms;
+    if (delay_ms == 0) return false;
+    self.pace_h.run(
+        &self.loop,
+        &self.pace_c,
+        delay_ms,
+        Thread,
+        self,
+        paceTimerCallback,
+    );
+    return true;
+}
+
+fn paceTimerCallback(
+    self_: ?*Thread,
+    _: *xev.Loop,
+    _: *xev.Completion,
+    r: xev.Timer.RunError!void,
+) xev.CallbackAction {
+    // Nothing cancels this timer, and output waits for it regardless.
+    _ = r catch |err| log.warn("error in pace timer err={}", .{err});
+    self_.?.render();
+    return .disarm;
+}
+
+fn render(t: *Thread) void {
     // Clear before draining so a publication either precedes this snapshot
     // or requests another wake, including when a forced wake got here first.
     t.state.render_wake.begin();
@@ -436,25 +489,6 @@ fn wakeupCallback(
     // PageList mutations maintain their own compression dirty state. Checking
     // it here covers output, resize, and viewport scrolling uniformly.
     t.compression.wake(t);
-
-    // The below is not used anymore but if we ever want to introduce
-    // a configuration to introduce a delay to coalesce renders, we can
-    // use this.
-    //
-    // // If the timer is already active then we don't have to do anything.
-    // if (t.render_c.state() == .active) return .rearm;
-    //
-    // // Timer is not active, let's start it
-    // t.render_h.run(
-    //     &t.loop,
-    //     &t.render_c,
-    //     10,
-    //     Thread,
-    //     t,
-    //     renderCallback,
-    // );
-
-    return .rearm;
 }
 
 fn drawNowCallback(
@@ -515,6 +549,7 @@ fn renderCallback(
     }
 
     // Update our frame data
+    t.renderer.pacer.begin(rendererpkg.Renderer.monotonicNow());
     t.renderer.updateFrame(
         t.state,
         t.flags.cursor_blink_visible,
@@ -604,6 +639,7 @@ fn animationTimerCallback(
         // Draw calls don't update from the terminal state so they
         // are much cheaper than a frame update.
         .draw => {
+            t.renderer.pacer.begin(rendererpkg.Renderer.monotonicNow());
             t.drawFrame(false);
             t.armAnimationTimer();
             return .disarm;
