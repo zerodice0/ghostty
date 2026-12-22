@@ -1,5 +1,6 @@
 const std = @import("std");
 const args = @import("args.zig");
+const Diagnostic = @import("diagnostics.zig").Diagnostic;
 const Action = @import("ghostty.zig").Action;
 const Config = @import("../config/Config.zig");
 const configpkg = @import("../config.zig");
@@ -17,6 +18,27 @@ const zf = @import("zf");
 const SMALL_LIST_THRESHOLD = 10;
 
 const ColorScheme = enum { all, dark, light };
+const ThemeColor = enum { dark, light };
+
+const ThemeFile = struct {
+    inode: std.Io.File.INode,
+    size: u64,
+    permissions: std.Io.File.Permissions,
+    mtime: std.Io.Timestamp,
+    ctime: std.Io.Timestamp,
+
+    fn stat(path: []const u8) ?ThemeFile {
+        const s = std.Io.Dir.cwd().statFile(global.io(), path, .{}) catch return null;
+        if (s.kind != .file) return null;
+        return .{
+            .inode = s.inode,
+            .size = s.size,
+            .permissions = s.permissions,
+            .mtime = s.mtime,
+            .ctime = s.ctime,
+        };
+    }
+};
 
 pub const Options = struct {
     /// If true, print the full path to the theme.
@@ -43,7 +65,28 @@ const ThemeListElement = struct {
     location: themepkg.Location,
     path: []const u8,
     theme: []const u8,
-    rank: ?f64 = null,
+    classification_file: ?ThemeFile = null,
+    classification: ThemeColor = undefined,
+    preview_data: ?*ThemePreview = null,
+
+    fn refreshPreview(self: *@This(), alloc: std.mem.Allocator) !?anyerror {
+        const file = ThemeFile.stat(self.path);
+        if (self.preview_data) |data| {
+            if (file != null and std.meta.eql(file, data.file)) return null;
+        }
+
+        // A preview starts from defaults, unlike the classification pass.
+        var config = try Config.default(alloc);
+        defer config.deinit();
+        config.loadFile(config._arena.?.allocator(), self.path) catch |err| {
+            return @as(?anyerror, err);
+        };
+
+        const data = try ThemePreview.init(alloc, &config, file);
+        if (self.preview_data) |old| old.arena.deinit();
+        self.preview_data = data;
+        return null;
+    }
 
     fn lessThan(_: void, lhs: @This(), rhs: @This()) bool {
         // TODO: use Unicode-aware comparison
@@ -65,6 +108,80 @@ const ThemeListElement = struct {
         return buf.toOwnedSlice();
     }
 };
+
+const ThemePreview = struct {
+    arena: std.heap.ArenaAllocator,
+    file: ?ThemeFile,
+    foreground: Config.Color,
+    background: Config.Color,
+    palette: @FieldType(Config.Palette, "value"),
+    @"cursor-text": ?Config.TerminalColor,
+    @"cursor-color": ?Config.TerminalColor,
+    @"selection-foreground": ?Config.TerminalColor,
+    @"selection-background": ?Config.TerminalColor,
+    diagnostics: []const Diagnostic,
+
+    fn init(gpa: std.mem.Allocator, config: *const Config, file: ?ThemeFile) !*ThemePreview {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const alloc = arena.allocator();
+        const source = config._diagnostics.items();
+        const diagnostics = try alloc.alloc(Diagnostic, source.len);
+        for (diagnostics, source) |*dest, *diag| dest.* = try diag.clone(alloc);
+        const result = try alloc.create(ThemePreview);
+        result.* = .{
+            .arena = arena,
+            .file = file,
+            .foreground = config.foreground,
+            .background = config.background,
+            .palette = config.palette.value,
+            .@"cursor-text" = config.@"cursor-text",
+            .@"cursor-color" = config.@"cursor-color",
+            .@"selection-foreground" = config.@"selection-foreground",
+            .@"selection-background" = config.@"selection-background",
+            .diagnostics = diagnostics,
+        };
+        return result;
+    }
+};
+
+fn refreshClassifications(alloc: std.mem.Allocator, themes: []ThemeListElement) !void {
+    for (themes) |*theme| {
+        const file = ThemeFile.stat(theme.path);
+        if (file == null or !std.meta.eql(file, theme.classification_file)) break;
+    } else return;
+
+    // A theme can inherit its classification from any preceding theme.
+    var config = try Config.default(alloc);
+    defer config.deinit();
+    errdefer for (themes) |*theme| {
+        theme.classification_file = null;
+    };
+    for (themes) |*theme| {
+        theme.classification_file = ThemeFile.stat(theme.path);
+        try config.loadFile(config._arena.?.allocator(), theme.path);
+        theme.classification = classifyColor(config.background);
+    }
+}
+
+fn collectMatches(
+    alloc: std.mem.Allocator,
+    themes: []const ThemeListElement,
+    filter: ColorScheme,
+    tokens: ?[]const []const u8,
+    matches: *std.ArrayList(usize),
+) !void {
+    for (themes, 0..) |*theme, i| {
+        if (!shouldIncludeTheme(filter, theme.classification)) continue;
+        if (tokens) |t| {
+            if (zf.rank(theme.theme, t, .{
+                .case_sensitive = false,
+                .plain = true,
+            }) == null) continue;
+        }
+        try matches.append(alloc, i);
+    }
+}
 
 /// The `list-themes` command is used to preview or list all the available
 /// themes for Ghostty.
@@ -114,6 +231,7 @@ pub fn run(gpa_alloc: std.mem.Allocator) !u8 {
     }
 
     var arena = std.heap.ArenaAllocator.init(gpa_alloc);
+    defer arena.deinit();
     const alloc = arena.allocator();
 
     var stdout_buf: [4096]u8 = undefined;
@@ -187,7 +305,7 @@ pub fn run(gpa_alloc: std.mem.Allocator) !u8 {
     defer theme_config.deinit();
     for (themes.items) |theme| {
         try theme_config.loadFile(theme_config._arena.?.allocator(), theme.path);
-        if (!shouldIncludeTheme(opts.color, theme_config)) {
+        if (opts.color != .all and !shouldIncludeTheme(opts.color, classifyColor(theme_config.background))) {
             continue;
         }
         if (opts.path)
@@ -268,11 +386,16 @@ const Preview = struct {
         const self = try allocator.create(Preview);
         errdefer allocator.destroy(self);
 
+        self.tty = try vaxis.Tty.init(global.io(), buf);
+        errdefer self.tty.deinit();
+        self.env_map = try global.environMap();
+        errdefer self.env_map.deinit();
+
         self.* = .{
             .allocator = allocator,
             .should_quit = false,
-            .tty = try .init(global.io(), buf),
-            .env_map = try global.environMap(),
+            .tty = self.tty,
+            .env_map = self.env_map,
             .vx = undefined,
             .mouse = null,
             .themes = themes,
@@ -285,7 +408,10 @@ const Preview = struct {
             .text_input = .init(allocator),
             .theme_filter = theme_filter,
         };
+        errdefer self.filtered.deinit(allocator);
+        errdefer self.text_input.deinit();
         self.vx = try vaxis.init(global.io(), allocator, &self.env_map, .{});
+        errdefer self.vx.deinit(allocator, self.tty.writer());
 
         try self.updateFiltered();
 
@@ -333,10 +459,10 @@ const Preview = struct {
 
     fn updateFiltered(self: *Preview) !void {
         const relative = self.current -| self.window;
-        var selected: []const u8 = undefined;
-        if (self.filtered.items.len > 0) {
-            selected = self.themes[self.filtered.items[self.current]].theme;
-        }
+        const selected = if (self.filtered.items.len > 0)
+            self.themes[self.filtered.items[self.current]].theme
+        else
+            null;
 
         const hash_algorithm = std.hash.Wyhash;
 
@@ -347,10 +473,9 @@ const Preview = struct {
             break :d hash.final();
         };
 
+        try refreshClassifications(self.allocator, self.themes);
         self.filtered.clearRetainingCapacity();
 
-        var theme_config = try Config.default(self.allocator);
-        defer theme_config.deinit();
         if (self.text_input.buf.realLength() > 0) {
             const first_half = self.text_input.buf.firstHalf();
             const second_half = self.text_input.buf.secondHalf();
@@ -361,38 +486,17 @@ const Preview = struct {
             @memcpy(buffer[0..first_half.len], first_half);
             @memcpy(buffer[first_half.len..], second_half);
 
-            const string = try std.ascii.allocLowerString(self.allocator, buffer);
-            defer self.allocator.free(string);
+            for (buffer) |*byte| byte.* = std.ascii.toLower(byte.*);
 
             var tokens: std.ArrayList([]const u8) = .empty;
             defer tokens.deinit(self.allocator);
 
-            var it = std.mem.tokenizeScalar(u8, string, ' ');
+            var it = std.mem.tokenizeScalar(u8, buffer, ' ');
             while (it.next()) |token| try tokens.append(self.allocator, token);
 
-            for (self.themes, 0..) |*theme, i| {
-                try theme_config.loadFile(theme_config._arena.?.allocator(), theme.path);
-                if (!shouldIncludeTheme(self.theme_filter, theme_config)) continue;
-
-                theme.rank = zf.rank(theme.theme, tokens.items, .{
-                    // NOTE: Changed from ".to_lower = true" (the option was
-                    // renamed). I think this is the correct analog for case
-                    // insensitive ranking (which is what I'm guessing
-                    // ".to_lower = true" implies, but this comment serves as a
-                    // hint if there's a regression.
-                    .case_sensitive = false,
-                    .plain = true,
-                });
-                if (theme.rank != null) try self.filtered.append(self.allocator, i);
-            }
+            try collectMatches(self.allocator, self.themes, self.theme_filter, tokens.items, &self.filtered);
         } else {
-            for (self.themes, 0..) |*theme, i| {
-                try theme_config.loadFile(theme_config._arena.?.allocator(), theme.path);
-                if (shouldIncludeTheme(self.theme_filter, theme_config)) {
-                    try self.filtered.append(self.allocator, i);
-                    theme.rank = null;
-                }
-            }
+            try collectMatches(self.allocator, self.themes, self.theme_filter, null, &self.filtered);
         }
 
         const new_digest = d: {
@@ -411,10 +515,11 @@ const Preview = struct {
         }
 
         self.current, self.window = current: {
-            if (selected.len == 0) break :current .{ 0, 0 };
+            const selected_name = selected orelse break :current .{ 0, 0 };
+            if (selected_name.len == 0) break :current .{ 0, 0 };
 
             for (self.filtered.items, 0..) |index, i| {
-                if (std.mem.eql(u8, self.themes[index].theme, selected)) {
+                if (std.mem.eql(u8, self.themes[index].theme, selected_name)) {
                     // Keep the relative position but ensure all search results are visible
                     const new_window = i -| relative;
                     // If the new window would hide some results at the top, adjust it
@@ -903,12 +1008,9 @@ const Preview = struct {
         const width: u16 = win.width - x_off;
 
         if (self.filtered.items.len > 0) {
-            const theme = self.themes[self.filtered.items[self.current]];
+            const theme = &self.themes[self.filtered.items[self.current]];
 
-            var config = try Config.default(alloc);
-            defer config.deinit();
-
-            config.loadFile(config._arena.?.allocator(), theme.path) catch |err| {
+            if (try theme.refreshPreview(self.allocator)) |err| {
                 const theme_path_len: u16 = @intCast(theme.path.len);
 
                 const child = win.child(
@@ -965,8 +1067,9 @@ const Preview = struct {
                     );
                 }
                 return;
-            };
+            }
 
+            const config = theme.preview_data.?;
             var next_start: u16 = 0;
 
             const fg: vaxis.Color = .{
@@ -1107,14 +1210,14 @@ const Preview = struct {
                 next_start += child.height;
             }
 
-            if (config._diagnostics.items().len > 0) {
-                const diagnostic_items_len: u16 = @intCast(config._diagnostics.items().len);
+            if (config.diagnostics.len > 0) {
+                const diagnostic_items_len: u16 = @intCast(config.diagnostics.len);
                 const child = win.child(
                     .{
                         .x_off = x_off,
                         .y_off = next_start,
                         .width = width,
-                        .height = if (config._diagnostics.items().len == 0) 0 else 2 + diagnostic_items_len,
+                        .height = 2 + diagnostic_items_len,
                     },
                 );
                 {
@@ -1134,7 +1237,7 @@ const Preview = struct {
 
                 var buf: std.Io.Writer.Allocating = .init(alloc);
                 defer buf.deinit();
-                for (config._diagnostics.items(), 0..) |diag, captured_i| {
+                for (config.diagnostics, 0..) |diag, captured_i| {
                     const i: u16 = @intCast(captured_i);
                     try diag.format(&buf.writer);
                     _ = child.printSegment(
@@ -1787,12 +1890,12 @@ const Preview = struct {
     }
 };
 
-fn color(config: Config, palette: usize) vaxis.Color {
+fn color(config: *const ThemePreview, palette: usize) vaxis.Color {
     return .{
         .rgb = [_]u8{
-            config.palette.value[palette].r,
-            config.palette.value[palette].g,
-            config.palette.value[palette].b,
+            config.palette[palette].r,
+            config.palette[palette].g,
+            config.palette[palette].b,
         },
     };
 }
@@ -1800,6 +1903,10 @@ fn color(config: Config, palette: usize) vaxis.Color {
 const lorem_ipsum = @embedFile("lorem_ipsum.txt");
 
 fn preview(allocator: std.mem.Allocator, themes: []ThemeListElement, theme_filter: ColorScheme) !void {
+    defer for (themes) |*theme| {
+        if (theme.preview_data) |data| data.arena.deinit();
+        theme.preview_data = null;
+    };
     var buf: [4096]u8 = undefined;
     var app = try Preview.init(
         allocator,
@@ -1811,11 +1918,91 @@ fn preview(allocator: std.mem.Allocator, themes: []ThemeListElement, theme_filte
     try app.run();
 }
 
-fn shouldIncludeTheme(theme_filter: ColorScheme, theme_config: Config) bool {
-    const rf = @as(f32, @floatFromInt(theme_config.background.r)) / 255.0;
-    const gf = @as(f32, @floatFromInt(theme_config.background.g)) / 255.0;
-    const bf = @as(f32, @floatFromInt(theme_config.background.b)) / 255.0;
+fn classifyColor(background: Config.Color) ThemeColor {
+    const rf = @as(f32, @floatFromInt(background.r)) / 255.0;
+    const gf = @as(f32, @floatFromInt(background.g)) / 255.0;
+    const bf = @as(f32, @floatFromInt(background.b)) / 255.0;
     const luminance = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf;
-    const is_dark = luminance < 0.5;
-    return (theme_filter == .all) or (theme_filter == .dark and is_dark) or (theme_filter == .light and !is_dark);
+    return if (luminance < 0.5) .dark else .light;
+}
+
+fn shouldIncludeTheme(filter: ColorScheme, classification: ThemeColor) bool {
+    return switch (filter) {
+        .all => true,
+        .dark => classification == .dark,
+        .light => classification == .light,
+    };
+}
+
+test "cached themes preserve cumulative filtering and independent preview colors" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const fixture = [_]struct { name: []const u8, data: []const u8 }{
+        .{ .name = "Bright", .data = "background = #f0f0f0\n" },
+        .{ .name = "Bright Palette", .data = "palette = 1=#ff00ff\nunknown-key = value\n" },
+        .{ .name = "Dusk", .data = "background = #101010\n" },
+        .{ .name = "Dusk Palette", .data = "foreground = #e0e0e0\n" },
+    };
+    var themes: [fixture.len]ThemeListElement = undefined;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    for (fixture, &themes) |theme, *element| {
+        try tmp.dir.writeFile(io, .{ .sub_path = theme.name, .data = theme.data });
+        element.* = .{
+            .theme = theme.name,
+            .path = try tmp.dir.realPathFileAlloc(io, theme.name, arena.allocator()),
+            .location = .user,
+        };
+    }
+    defer for (&themes) |*theme| {
+        if (theme.preview_data) |data| data.arena.deinit();
+    };
+
+    var actual: std.ArrayList(usize) = .empty;
+    defer actual.deinit(alloc);
+    var expected: std.ArrayList(usize) = .empty;
+    defer expected.deinit(alloc);
+    for ([_]ColorScheme{ .all, .light, .dark }) |filter| {
+        for ([_]?[]const []const u8{ null, &.{"palette"}, &.{ "bright", "palette" }, &.{"nomatch"} }) |tokens| {
+            actual.clearRetainingCapacity();
+            expected.clearRetainingCapacity();
+
+            var config = try Config.default(alloc);
+            defer config.deinit();
+            for (&themes, 0..) |*theme, i| {
+                try config.loadFile(config._arena.?.allocator(), theme.path);
+                if (!shouldIncludeTheme(filter, classifyColor(config.background))) continue;
+                if (tokens) |t| {
+                    if (zf.rank(theme.theme, t, .{ .case_sensitive = false, .plain = true }) == null) continue;
+                }
+                try expected.append(alloc, i);
+            }
+
+            try refreshClassifications(alloc, &themes);
+            try collectMatches(alloc, &themes, filter, tokens, &actual);
+            try testing.expectEqualSlices(usize, expected.items, actual.items);
+        }
+    }
+
+    const inherited = &themes[1];
+    try testing.expectEqual(ThemeColor.light, inherited.classification);
+    try testing.expect((try inherited.refreshPreview(alloc)) == null);
+    const data = inherited.preview_data.?;
+    try testing.expectEqual(ThemeColor.dark, classifyColor(data.background));
+    try testing.expectEqual(@as(u8, 255), data.palette[1].r);
+    try testing.expectEqualStrings("unknown-key", data.diagnostics[0].key);
+    try testing.expect((try inherited.refreshPreview(alloc)) == null);
+    try testing.expectEqual(data, inherited.preview_data.?);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = fixture[0].name, .data = "background = #000\n" });
+    try refreshClassifications(alloc, &themes);
+    try testing.expectEqual(ThemeColor.dark, inherited.classification);
+
+    try tmp.dir.deleteFile(io, fixture[1].name);
+    try testing.expectEqual(@as(?anyerror, error.FileNotFound), try inherited.refreshPreview(alloc));
+    try testing.expectError(error.FileNotFound, refreshClassifications(alloc, &themes));
 }

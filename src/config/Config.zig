@@ -4223,6 +4223,105 @@ test "handle bom in config files" {
     }
 }
 
+test "recursive config paths keep their source directory across resets and replay" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena = ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    const root_config = try std.fs.path.join(alloc, &.{ root, "main.conf" });
+    const absolute_shader = try std.fs.path.join(alloc, &.{ root, "absolute.glsl" });
+    try tmp.dir.createDirPath(io, "a");
+    try tmp.dir.createDirPath(io, "b");
+
+    const child_count = 24;
+    const reset_index = 12;
+    var expected: std.ArrayList(Path) = .empty;
+    var main: std.Io.Writer.Allocating = .init(alloc);
+    try main.writer.writeAll("config-file = ?optional-missing.conf\nconfig-file = required-missing.conf\n");
+    for (0..child_count) |i| {
+        const dir = if (i % 2 == 0) "a" else "b";
+        const name = try std.fmt.allocPrint(alloc, "{d}.conf", .{i});
+        const rel = try std.fs.path.join(alloc, &.{ dir, name });
+        const path_in_main = if (i == 1) try std.fs.path.join(alloc, &.{ root, rel }) else rel;
+        try main.writer.print("config-file = {s}\n", .{path_in_main});
+
+        const shader = try std.fmt.allocPrint(alloc, "shader-{d}.glsl", .{i});
+        const optional = i % 2 == 1;
+        try tmp.dir.writeFile(io, .{
+            .sub_path = rel,
+            .data = try std.fmt.allocPrint(
+                alloc,
+                "{s}custom-shader = {s}{s}\n{s}",
+                .{
+                    if (i == reset_index) "custom-shader =\n" else "",
+                    if (optional) "?" else "",
+                    shader,
+                    if (i == child_count - 1) "config-file = final.conf\n" else "",
+                },
+            ),
+        });
+        if (i >= reset_index) {
+            const expanded = try std.fs.path.resolve(alloc, &.{ root, dir, shader });
+            const value = try alloc.dupeSentinel(u8, expanded, 0);
+            try expected.append(alloc, if (optional) .{ .optional = value } else .{ .required = value });
+        }
+    }
+    const first = try std.fs.path.join(alloc, &.{ "a", "0.conf" });
+    try main.writer.print("config-file = {s}\n", .{first});
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.conf", .data = main.written() });
+    const final = try std.fs.path.join(alloc, &.{ "b", "final.conf" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = final,
+        .data = try std.fmt.allocPrint(
+            alloc,
+            "config-file =\nconfig-file = ?after-reset.conf\ncustom-shader = {s}\n",
+            .{absolute_shader},
+        ),
+    });
+    try expected.append(alloc, .{ .required = try alloc.dupeSentinel(u8, absolute_shader, 0) });
+
+    var cfg = try Config.default(gpa);
+    defer cfg.deinit();
+    try cfg.loadFile(gpa, root_config);
+    try cfg.loadRecursiveFiles(gpa);
+
+    var replayed = try Config.default(gpa);
+    defer replayed.deinit();
+    var replay = Replay.iterator(cfg._replay_steps.items, &replayed);
+    try replayed.loadIter(gpa, &replay);
+
+    const reset_path = try std.fs.path.resolve(alloc, &.{ root, "b", "after-reset.conf" });
+    const required_missing = try std.fs.path.resolve(alloc, &.{ root, "required-missing.conf" });
+    const first_path = try tmp.dir.realPathFileAlloc(io, first, alloc);
+    const missing_diag = try std.fmt.allocPrint(alloc, "error opening config-file {s}: error.FileNotFound", .{required_missing});
+    const cycle_diag = try std.fmt.allocPrint(alloc, "config-file {s}: cycle detected", .{first_path});
+    for ([_]*const Config{ &cfg, &replayed }) |config| {
+        const includes = config.@"config-file".value.items;
+        try testing.expectEqual(1, includes.len);
+        try testing.expectEqualStrings(reset_path, includes[0].optional);
+
+        const shaders = config.@"custom-shader".value.items;
+        try testing.expectEqual(expected.items.len, shaders.len);
+        for (expected.items, shaders) |path, shader| {
+            switch (path) {
+                .optional => |p| try testing.expectEqualStrings(p, shader.optional),
+                .required => |p| try testing.expectEqualStrings(p, shader.required),
+            }
+        }
+
+        const diagnostics = config._diagnostics.items();
+        try testing.expectEqual(2, diagnostics.len);
+        try testing.expectEqualStrings(missing_diag, diagnostics[0].message);
+        try testing.expectEqualStrings(cycle_diag, diagnostics[1].message);
+    }
+}
+
 test "window-close-tab-focus" {
     const testing = std.testing;
     const alloc = testing.allocator;
@@ -4667,7 +4766,7 @@ fn expandPaths(self: *Config, base: []const u8) !void {
         .{ .expand = try arena_alloc.dupe(u8, base) },
     );
 
-    // Expand all of our paths
+    // Expand scalar paths and any pending entries in path lists.
     inline for (@typeInfo(Config).@"struct".field_names, @typeInfo(Config).@"struct".field_types) |field, field_type| {
         switch (field_type) {
             RepeatablePath, Path => {

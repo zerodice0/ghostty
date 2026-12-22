@@ -367,9 +367,13 @@ pub const Path = union(enum) {
 pub const RepeatablePath = struct {
     value: std.ArrayList(Path) = .empty,
 
+    /// Entries before this index are absolute or blank.
+    expanded: usize = 0,
+
     pub fn parseCLI(self: *RepeatablePath, alloc: Allocator, input: ?[]const u8) ParseError!void {
         const item = try Path.parse(alloc, input) orelse {
             self.value.clearRetainingCapacity();
+            self.expanded = 0;
             return;
         };
 
@@ -392,6 +396,7 @@ pub const RepeatablePath = struct {
 
         return .{
             .value = value,
+            .expanded = self.expanded,
         };
     }
 
@@ -431,15 +436,23 @@ pub const RepeatablePath = struct {
         }
     }
 
-    /// Expand all the paths relative to the base directory.
+    /// Expand paths that have not yet been resolved against a base directory.
     pub fn expand(
         self: *RepeatablePath,
         alloc: Allocator,
         base: []const u8,
         diags: *cli.DiagnosticList,
     ) !void {
-        for (self.value.items) |*path| {
+        for (self.value.items[self.expanded..], self.expanded..) |*path, i| {
             try path.expand(alloc, base, diags);
+            if (self.expanded == i) {
+                // Tilde expansion can leave a relative path, e.g. with a
+                // relative HOME. It still needs the next expansion pass.
+                const value = switch (path.*) {
+                    .optional, .required => |p| p,
+                };
+                if (value.len == 0 or std.fs.path.isAbsolute(value)) self.expanded += 1;
+            }
         }
     }
     test "parseCLI" {
