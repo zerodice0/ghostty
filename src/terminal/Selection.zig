@@ -150,7 +150,11 @@ pub fn track(self: *const Selection, s: *Screen) Allocator.Error!Selection {
 
 /// Returns the top left point of the selection.
 pub fn topLeft(self: Selection, s: *const Screen) Pin {
-    return switch (self.order(s)) {
+    return self.topLeftInOrder(self.order(s));
+}
+
+pub fn topLeftInOrder(self: Selection, orientation: Order) Pin {
+    return switch (orientation) {
         .forward => self.start(),
         .reverse => self.end(),
         .mirrored_forward => pin: {
@@ -168,7 +172,11 @@ pub fn topLeft(self: Selection, s: *const Screen) Pin {
 
 /// Returns the bottom right point of the selection.
 pub fn bottomRight(self: Selection, s: *const Screen) Pin {
-    return switch (self.order(s)) {
+    return self.bottomRightInOrder(self.order(s));
+}
+
+pub fn bottomRightInOrder(self: Selection, orientation: Order) Pin {
+    return switch (orientation) {
         .forward => self.end(),
         .reverse => self.start(),
         .mirrored_forward => pin: {
@@ -206,7 +214,11 @@ pub const Order = lib.Enum(lib.target, &.{
 pub fn order(self: Selection, s: *const Screen) Order {
     const start_pt = s.pages.pointFromPin(.screen, self.start()).?.screen;
     const end_pt = s.pages.pointFromPin(.screen, self.end()).?.screen;
+    return self.orderFromPoints(start_pt, end_pt);
+}
 
+/// Determine the order from already resolved screen coordinates.
+pub fn orderFromPoints(self: Selection, start_pt: point.Coordinate, end_pt: point.Coordinate) Order {
     if (self.rectangle) {
         // Reverse (also handles single-column)
         if (start_pt.y > end_pt.y and start_pt.x >= end_pt.x) return .reverse;
@@ -299,55 +311,44 @@ pub fn containedRow(self: Selection, s: *const Screen, pin: Pin) ?Selection {
     // This is definitely not very efficient. Low-hanging fruit to
     // improve this. Callers should prefer containedRowCached if they
     // can swing it.
-    const tl = s.pages.pointFromPin(.screen, tl_pin).?.screen;
-    const br = s.pages.pointFromPin(.screen, br_pin).?.screen;
-    const p = s.pages.pointFromPin(.screen, pin).?.screen;
+    const tl_y = s.pages.pointFromPin(.screen, tl_pin).?.screen.y;
+    const br_y = s.pages.pointFromPin(.screen, br_pin).?.screen.y;
+    const y = s.pages.pointFromPin(.screen, pin).?.screen.y;
 
-    return self.containedRowCached(
-        s,
-        tl_pin,
-        br_pin,
-        pin,
-        tl,
-        br,
-        p,
-    );
+    return self.containedRowCached(tl_pin, br_pin, pin, tl_y, br_y, y);
 }
 
-/// Same as containedRow but useful if you're calling it repeatedly
-/// so that the pins can be cached across calls. Advanced.
+/// Same as containedRow, with the corners and screen rows already resolved.
 pub fn containedRowCached(
     self: Selection,
-    s: *const Screen,
     tl_pin: Pin,
     br_pin: Pin,
     pin: Pin,
-    tl: point.Coordinate,
-    br: point.Coordinate,
-    p: point.Coordinate,
+    tl_y: u32,
+    br_y: u32,
+    y: u32,
 ) ?Selection {
-    _ = s;
-    if (p.y < tl.y or p.y > br.y) return null;
+    if (y < tl_y or y > br_y) return null;
 
     // Rectangle case: we can return early as the x range will always be the
     // same. We've already validated that the row is in the selection.
     if (self.rectangle) return init(
         start: {
             var copy: Pin = pin;
-            copy.x = @min(tl.x, copy.node.cols() - 1);
+            copy.x = @min(tl_pin.x, copy.node.cols() - 1);
             break :start copy;
         },
         end: {
             var copy: Pin = pin;
-            copy.x = @min(br.x, copy.node.cols() - 1);
+            copy.x = @min(br_pin.x, copy.node.cols() - 1);
             break :end copy;
         },
         true,
     );
 
-    if (p.y == tl.y) {
+    if (y == tl_y) {
         // If the selection is JUST this line, return it as-is.
-        if (p.y == br.y) {
+        if (y == br_y) {
             return init(tl_pin, br_pin, false);
         }
 
@@ -366,8 +367,7 @@ pub fn containedRowCached(
     // Row is our bottom selection, so we return the selection from the
     // beginning of the line to the br. We know our selection is more than
     // one line (due to conditionals above)
-    if (p.y == br.y) {
-        assert(p.y != tl.y);
+    if (y == br_y) {
         return init(
             start: {
                 var copy: Pin = pin;

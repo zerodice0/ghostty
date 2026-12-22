@@ -8,6 +8,7 @@ const lib = @import("lib.zig");
 const color = @import("color.zig");
 const cursor = @import("cursor.zig");
 const highlight = @import("highlight.zig");
+const hyperlink = @import("hyperlink.zig");
 const point = @import("point.zig");
 const size = @import("size.zig");
 const page = @import("page.zig");
@@ -1298,80 +1299,77 @@ pub const RenderState = struct {
             any_dirty,
         );
 
-        // If our screen has a selection, then mark the rows with the
-        // selection. We do this outside of the loop above because its unlikely
-        // a selection exists and because the way our selections are structured
-        // today is very inefficient.
-        //
-        // NOTE: To improve the performance of the block below, we'll need
-        // to rethink how we model selections in general.
-        //
-        // There are performance improvements that can be made here, though.
-        // For example, `containedRow` recalculates a bunch of information
-        // we can cache.
+        // A selection operates on the captured rows, including overscan.
         if (s.selection) |*sel| selection: {
             @branchHint(.unlikely);
 
-            // Populate our selection cache to avoid some expensive
-            // recalculation.
-            const cache: *const SelectionCache = cache: {
-                if (self.selection_cache) |*c| cache_check: {
-                    // If we're redrawing, we recalculate the cache just to
-                    // be safe.
-                    if (redraw) break :cache_check;
+            const cached: ?SelectionCache = if (!redraw) cached: {
+                const cache = self.selection_cache orelse break :cached null;
+                if (!cache.selection.eql(sel.*)) break :cached null;
+                if (!any_dirty) break :selection;
+                break :cached cache;
+            } else null;
 
-                    // If our selection isn't equal, we aren't cached!
-                    if (!c.selection.eql(sel.*)) break :cache_check;
+            const top_y = if (s.pages.viewportRowOffsetCached()) |offset|
+                std.math.cast(u32, offset - top.above).?
+            else
+                s.pages.pointFromPin(.screen, top.pin).?.screen.y;
+            const top_page_y = top_y - top.pin.y;
 
-                    // If we have no dirty rows, we can not recalculate.
-                    if (!any_dirty) break :selection;
+            const start_pin = if (cached) |c| c.tl_pin else sel.start();
+            const end_pin = if (cached) |c| c.br_pin else sel.end();
+            const start: point.Coordinate = if (start_pin.node == top.pin.node)
+                .{ .x = start_pin.x, .y = top_page_y + start_pin.y }
+            else
+                s.pages.pointFromPin(.screen, start_pin).?.screen;
+            const end: point.Coordinate = if (start_pin.node == end_pin.node)
+                .{ .x = end_pin.x, .y = start.y - start_pin.y + end_pin.y }
+            else if (end_pin.node == top.pin.node)
+                .{ .x = end_pin.x, .y = top_page_y + end_pin.y }
+            else
+                s.pages.pointFromPin(.screen, end_pin).?.screen;
 
-                    // We have dirty rows, we can utilize the cache.
-                    break :cache c;
-                }
-
-                // Create a new cache
-                const tl_pin = sel.topLeft(s);
-                const br_pin = sel.bottomRight(s);
-                self.selection_cache = .{
-                    .selection = .init(tl_pin, br_pin, sel.rectangle),
-                    .tl_pin = tl_pin,
-                    .br_pin = br_pin,
-                };
-                break :cache &self.selection_cache.?;
+            const orientation: Selection.Order = if (cached != null)
+                .forward
+            else
+                sel.orderFromPoints(start, end);
+            const tl_pin = if (cached) |c| c.tl_pin else sel.topLeftInOrder(orientation);
+            const original_br = if (cached) |c| c.br_pin else sel.bottomRightInOrder(orientation);
+            if (cached == null) self.selection_cache = .{
+                .selection = .init(tl_pin, original_br, sel.rectangle),
+                .tl_pin = tl_pin,
+                .br_pin = original_br,
             };
 
-            // Grab the inefficient data we need from the selection. At
-            // least we can cache it.
-            const tl = s.pages.pointFromPin(.screen, cache.tl_pin).?.screen;
+            const reversed = switch (orientation) {
+                .forward, .mirrored_forward => false,
+                .reverse, .mirrored_reverse => true,
+            };
+            const tl_y = if (reversed) end.y else start.y;
+            const original_br_y = if (reversed) start.y else end.y;
 
-            // Not cached since the cell contents may change.
-            const br_pin: PageList.Pin = if (!sel.rectangle and
-                cache.br_pin.rowAndCell().cell.wide == .spacer_head)
-                cache.br_pin.rightWrap(1) orelse cache.br_pin
+            // A wrapped spacer can extend the selection by one row.
+            const br_pin = if (!sel.rectangle and original_br.rowAndCell().cell.wide == .spacer_head)
+                original_br.rightWrap(1) orelse original_br
             else
-                cache.br_pin;
-            const br = s.pages.pointFromPin(.screen, br_pin).?.screen;
+                original_br;
+            const br_y = original_br_y + @intFromBool(
+                br_pin.node != original_br.node or br_pin.y != original_br.y,
+            );
 
-            // We need to determine if our selection is within the viewport.
-            // The viewport is generally very small so the efficient way to
-            // do this is to traverse the viewport pages and check for the
-            // matching selection pages. Unused entries are skipped.
-            const range = self.rowDataRange();
             for (
-                row_pins[range.start..range.end],
-                row_sels[range.start..range.end],
-                row_dirties[range.start..range.end],
-            ) |pin, *sel_bounds, *dirty| {
-                const p = s.pages.pointFromPin(.screen, pin).?.screen;
+                row_pins[first..row_data_end],
+                row_sels[first..row_data_end],
+                row_dirties[first..row_data_end],
+                0..,
+            ) |pin, *sel_bounds, *dirty, index| {
                 const row_sel = sel.containedRowCached(
-                    s,
-                    cache.tl_pin,
+                    tl_pin,
                     br_pin,
                     pin,
-                    tl,
-                    br,
-                    p,
+                    tl_y,
+                    br_y,
+                    top_y + @as(u32, @intCast(index)),
                 ) orelse {
                     if (sel_bounds.* != null) {
                         sel_bounds.* = null;
@@ -1380,19 +1378,19 @@ pub const RenderState = struct {
                     }
                     continue;
                 };
-                const start = row_sel.start();
-                const end = row_sel.end();
-                assert(start.node == end.node);
-                assert(start.x <= end.x);
-                assert(start.y == end.y);
+                const row_start = row_sel.start();
+                const row_end = row_sel.end();
+                assert(row_start.node == row_end.node);
+                assert(row_start.x <= row_end.x);
+                assert(row_start.y == row_end.y);
 
-                const start_x = if (start.x > 0 and
-                    start.rowAndCell().cell.wide == .spacer_tail)
-                    start.x - 1
+                const start_x = if (row_start.x > 0 and
+                    row_start.rowAndCell().cell.wide == .spacer_tail)
+                    row_start.x - 1
                 else
-                    start.x;
+                    row_start.x;
 
-                sel_bounds.* = .{ start_x, end.x };
+                sel_bounds.* = .{ start_x, row_end.x };
             }
         }
 
@@ -1582,76 +1580,79 @@ pub const RenderState = struct {
         // Fast path, we have no highlights!
         if (hls.len == 0) return;
 
-        // This is, admittedly, horrendous. This is some low hanging fruit
-        // to optimize. In my defense, screens are usually small, the number
-        // of highlights is usually small, and this only happens on the
-        // viewport outside of a locked area. Still, I'd love to see this
-        // improved someday.
-
-        // We need to track whether any row had a match so we can mark
-        // the dirty state.
-        var any_dirty: bool = false;
-
+        const Key = struct { node: *PageList.List.Node, serial: u64 };
+        const Interval = struct { index: usize, start: usize, end: usize };
         const row_data = self.row_data.slice();
         const row_arenas = row_data.items(.arena);
         const row_dirties = row_data.items(.dirty);
         const row_pins = row_data.items(.pin);
         const row_serials = row_data.items(.serial);
-        const row_highlights_slice = row_data.items(.highlights);
+        const row_highlights = row_data.items(.highlights);
         const range = self.rowDataRange();
-        for (
-            row_arenas[range.start..range.end],
-            row_pins[range.start..range.end],
-            row_serials[range.start..range.end],
-            row_highlights_slice[range.start..range.end],
-            row_dirties[range.start..range.end],
-        ) |*row_arena, row_pin, row_serial, *row_highlights, *dirty| {
-            for (hls) |hl| {
-                const chunks_slice = hl.chunks.slice();
-                const nodes = chunks_slice.items(.node);
-                const serials = chunks_slice.items(.serial);
-                const starts = chunks_slice.items(.start);
-                const ends = chunks_slice.items(.end);
-                for (0.., nodes) |i, node| {
-                    // If this node generation doesn't match or we're not
-                    // within the row range, skip it. Both serials are copied
-                    // values, so this never dereferences a node outside the
-                    // terminal lock.
-                    if (node != row_pin.node or
-                        serials[i] != row_serial or
-                        row_pin.y < starts[i] or
-                        row_pin.y >= ends[i]) continue;
+        if (range.start == range.end) return;
 
-                    // We're a match!
-                    var arena = row_arena.promote(alloc);
-                    defer row_arena.* = arena.state;
-                    const arena_alloc = arena.allocator();
-                    try row_highlights.append(
-                        arena_alloc,
-                        .{
-                            .tag = tag,
-                            .range = .{
-                                if (i == 0 and
-                                    row_pin.y == starts[0])
-                                    hl.top_x
-                                else
-                                    0,
-                                if (i == nodes.len - 1 and
-                                    row_pin.y == ends[nodes.len - 1] - 1)
-                                    hl.bot_x
-                                else
-                                    self.cols - 1,
-                            },
+        // Captured rows on a page form one contiguous interval. Only use
+        // copied page identities; neither set of pointers is safe to follow.
+        var intervals: std.AutoHashMapUnmanaged(Key, Interval) = .empty;
+        defer intervals.deinit(alloc);
+        const first_key: Key = .{
+            .node = row_pins[range.start].node,
+            .serial = row_serials[range.start],
+        };
+        var first_interval: Interval = undefined;
+        var index = range.start;
+        while (index < range.end) {
+            const key: Key = .{ .node = row_pins[index].node, .serial = row_serials[index] };
+            var end = index + 1;
+            const start_y: usize = row_pins[index].y;
+            while (end < range.end and
+                row_pins[end].node == key.node and row_serials[end] == key.serial) : (end += 1)
+            {}
+            const interval: Interval = .{
+                .index = index,
+                .start = start_y,
+                .end = start_y + (end - index),
+            };
+            if (index == range.start) first_interval = interval else try intervals.put(alloc, key, interval);
+            index = end;
+        }
+
+        // Preserve input order for overlapping ranges on each row.
+        var any_dirty: bool = false;
+        for (hls) |hl| {
+            const chunks = hl.chunks.slice();
+            for (
+                0..,
+                chunks.items(.node),
+                chunks.items(.serial),
+                chunks.items(.start),
+                chunks.items(.end),
+            ) |i, node, serial, start_y, end_y| {
+                const interval = if (node == first_key.node and serial == first_key.serial)
+                    first_interval
+                else
+                    intervals.get(.{ .node = node, .serial = serial }) orelse continue;
+                const start = @max(interval.start, start_y);
+                const end = @min(interval.end, end_y);
+                if (start >= end) continue;
+
+                for (start..end) |y| {
+                    const row = interval.index + (y - interval.start);
+                    var arena = row_arenas[row].promote(alloc);
+                    defer row_arenas[row] = arena.state;
+                    try row_highlights[row].append(arena.allocator(), .{
+                        .tag = tag,
+                        .range = .{
+                            if (i == 0 and y == start_y) hl.top_x else 0,
+                            if (i + 1 == chunks.len and y + 1 == end_y) hl.bot_x else self.cols - 1,
                         },
-                    );
-
-                    dirty.* = true;
+                    });
+                    row_dirties[row] = true;
                     any_dirty = true;
                 }
             }
         }
 
-        // Mark our dirty state.
         if (any_dirty and self.dirty == .false) self.dirty = .partial;
     }
 
@@ -1750,6 +1751,7 @@ pub const RenderState = struct {
         const row_slice = self.row_data.slice();
         const vp_start = self.viewportStart();
         const row_pins = row_slice.items(.pin)[vp_start..][0..self.rows];
+        const row_raws = row_slice.items(.raw)[vp_start..][0..self.rows];
         const row_cells = row_slice.items(.cells)[vp_start..][0..self.rows];
 
         // Our viewport point is sent in by the caller and can't be trusted.
@@ -1761,49 +1763,49 @@ pub const RenderState = struct {
         // Grab our link ID
         const link_pin: PageList.Pin = row_pins[viewport_point.y];
         const link_page: *page.Page = link_pin.node.page();
-        const link = link: {
-            const rac = link_page.getRowAndCell(
-                viewport_point.x,
-                link_pin.y,
-            );
+        const link_cell = link_page.getRowAndCell(viewport_point.x, link_pin.y).cell;
+        if (!link_cell.hyperlink) {
+            @branchHint(.likely);
+            return result;
+        }
+        const link_id = link_page.lookupHyperlink(link_cell) orelse return result;
 
-            // The likely scenario is that our mouse isn't even over a link.
-            if (!rac.cell.hyperlink) {
-                @branchHint(.likely);
-                return result;
+        // Link sets intern exact identities within a page. IDs on a
+        // different page are independent, so remember the full comparison
+        // for each ID until we move to another page.
+        var matches: std.AutoHashMapUnmanaged(hyperlink.Id, bool) = .empty;
+        defer matches.deinit(alloc);
+        var first_match: ?struct { id: hyperlink.Id, equal: bool } = null;
+        var current_node: ?*PageList.List.Node = null;
+        var link: ?*const hyperlink.PageEntry = null;
+        for (0.., row_pins, row_raws, row_cells) |y, pin, row, cells| {
+            if (!row.hyperlink) continue;
+            if (current_node != pin.node) {
+                current_node = pin.node;
+                first_match = null;
+                matches.clearRetainingCapacity();
             }
-
-            const link_id = link_page.lookupHyperlink(rac.cell) orelse
-                return result;
-            break :link link_page.hyperlink_set.get(
-                link_page.memory,
-                link_id,
-            );
-        };
-
-        for (
-            0..,
-            row_pins,
-            row_cells,
-        ) |y, pin, cells| {
-            for (0.., cells.items(.raw)) |x, cell| {
+            const other_page = pin.node.page();
+            const live_cells = other_page.getCells(other_page.getRow(pin.y));
+            for (0.., cells.items(.raw), live_cells) |x, cell, *live_cell| {
                 if (!cell.hyperlink) continue;
+                const other_id = other_page.lookupHyperlink(live_cell) orelse continue;
+                const equal = if (pin.node == link_pin.node) other_id == link_id else equal: {
+                    if (first_match) |first| {
+                        if (other_id == first.id) break :equal first.equal;
+                        if (matches.get(other_id)) |value| break :equal value;
+                    }
 
-                const other_page: *page.Page = pin.node.page();
-                const other = link: {
-                    const rac = other_page.getRowAndCell(x, pin.y);
-                    const link_id = other_page.lookupHyperlink(rac.cell) orelse continue;
-                    break :link other_page.hyperlink_set.get(
-                        other_page.memory,
-                        link_id,
-                    );
+                    if (link == null) link = link_page.hyperlink_set.get(link_page.memory, link_id);
+                    const other = other_page.hyperlink_set.get(other_page.memory, other_id);
+                    const value = link.?.eql(link_page.memory, other, other_page.memory);
+                    if (first_match == null) {
+                        first_match = .{ .id = other_id, .equal = value };
+                    } else try matches.put(alloc, other_id, value);
+                    break :equal value;
                 };
 
-                if (link.eql(
-                    link_page.memory,
-                    other,
-                    other_page.memory,
-                )) try result.put(alloc, .{
+                if (equal) try result.put(alloc, .{
                     .y = @intCast(y),
                     .x = @intCast(x),
                 }, {});
@@ -2008,6 +2010,10 @@ const Kitty = struct {
         /// is zero, rebuilt rows can't move anything in `placed`.
         virtual_anchors: u32 = 0,
 
+        /// The independent minimum column and row of the captured runs
+        /// for each virtual anchor referenced by a root.
+        virtual_origins: std.AutoHashMapUnmanaged(PlacementKey, ?Origin) = .empty,
+
         /// The captured rows grouped by the page they are on, top to
         /// bottom. This lets `rowIndexOfPin` find the row of a pin
         /// without walking the page list. It is built from the captured
@@ -2033,11 +2039,14 @@ const Kitty = struct {
 
         fn deinit(self: *Data, alloc: Allocator) void {
             self.roots.deinit(alloc);
+            self.virtual_origins.deinit(alloc);
             self.chunks.deinit(alloc);
             self.placed.deinit(alloc);
             self.placed_prev.deinit(alloc);
         }
     };
+
+    const Origin = struct { x: i64, y: i64 };
 
     /// A placement that isn't a placeholder run, with everything except
     /// its position worked out. Its position is its anchor's position
@@ -2202,7 +2211,11 @@ const Kitty = struct {
             }
         }
 
-        try placeRoots(state, alloc);
+        placeRoots(state, alloc) catch |err| {
+            // Rows may already have consumed their dirty flags.
+            state.kitty.stale = true;
+            return err;
+        };
         state.kitty.dirty = storage.dirty;
 
         // Tell consumers to read the iterator again if anything it
@@ -2234,6 +2247,26 @@ const Kitty = struct {
         state: *RenderState,
         alloc: Allocator,
     ) Allocator.Error!void {
+        const range = state.rowDataRange();
+        const origins = &state.kitty.virtual_origins;
+        if (state.kitty.virtual_anchors > 0) {
+            origins.clearRetainingCapacity();
+            for (state.kitty.roots.items) |root| {
+                if (root.anchor == .virtual) try origins.put(alloc, root.anchor.virtual, null);
+            }
+
+            const captured = state.row_data.items(.placeholders)[range.start..range.end];
+            for (captured, 0..) |runs, y| {
+                for (runs.items) |run| {
+                    const target = run.target orelse continue;
+                    const origin = origins.getPtr(target) orelse continue;
+                    if (origin.*) |*o| {
+                        o.x = @min(o.x, run.x);
+                    } else origin.* = .{ .x = run.x, .y = @intCast(y) };
+                }
+            }
+        }
+
         std.mem.swap(
             std.ArrayList(RenderState.ImagePlacement),
             &state.kitty.placed,
@@ -2242,9 +2275,7 @@ const Kitty = struct {
         state.kitty.placed.clearRetainingCapacity();
         if (state.kitty.roots.items.len == 0) return;
 
-        const range = state.rowDataRange();
         const captured_len: isize = @intCast(range.end - range.start);
-        const captured_placeholders = state.row_data.items(.placeholders)[range.start..range.end];
         const viewport_y_base = state.viewportY(range.start);
 
         // Group the captured rows by page, for `rowIndexOfPin`. Only
@@ -2268,28 +2299,9 @@ const Kitty = struct {
 
             // Where the anchor is. `y` counts captured rows, where 0 is
             // the first captured row.
-            const origin: struct { x: i64, y: i64 } = switch (root.anchor) {
-                // The top-left corner of the virtual placement's cells:
-                // the smallest column and the smallest row of those
-                // cells. Without any of those cells in the captured rows,
-                // the placement isn't drawn, which matches Kitty. There
-                // are rarely more than a few of these, so a simple scan of
-                // the runs for each one is fine.
-                .virtual => |key| origin: {
-                    var origin: ?struct { x: i64, y: i64 } = null;
-                    for (captured_placeholders, 0..) |runs, y| {
-                        for (runs.items) |run| {
-                            const target = run.target orelse continue;
-                            if (!target.eql(key)) continue;
-                            if (origin) |*o| {
-                                o.x = @min(o.x, run.x);
-                                o.y = @min(o.y, @as(i64, @intCast(y)));
-                            } else origin = .{ .x = run.x, .y = @intCast(y) };
-                        }
-                    }
-                    const o = origin orelse continue;
-                    break :origin .{ .x = o.x, .y = o.y };
-                },
+            const origin: Origin = switch (root.anchor) {
+                // A virtual anchor without any captured runs isn't drawn.
+                .virtual => |key| origins.get(key).? orelse continue,
 
                 // The pin's cell. A pin is marked garbage when its row
                 // is removed from the scrollback. It has no position
@@ -4051,6 +4063,414 @@ test "flattened highlights require matching page serial" {
         try testing.expect(row_data.items(.dirty)[0]);
         try testing.expectEqual(.partial, state.dirty);
     }
+}
+
+/// Writes one line of output: plain text, wide characters, a wide
+/// character that leaves a spacer head, or nothing.
+fn testWriteMixedLine(s: anytype, kind: u8) void {
+    const xs: [page.std_capacity.cols - 1]u8 = @splat('x');
+    switch (kind % 4) {
+        0 => s.nextSlice("plain"),
+        1 => {
+            s.nextSlice(&xs);
+            s.nextSlice("字");
+        },
+        2 => s.nextSlice("a字b字字c"),
+        else => {},
+    }
+    s.nextSlice("\r\n");
+}
+
+/// The screen point of a pin, found by walking from the first page.
+fn testScreenPoint(pages: *const PageList, pin: PageList.Pin) point.Coordinate {
+    var y: u32 = 0;
+    var node = pages.pages.first.?;
+    while (node != pin.node) : (node = node.next.?) y += node.rows();
+    return .{ .x = pin.x, .y = y + pin.y };
+}
+
+/// The selection range of one row, looking every point up on its own.
+fn testRowSelection(screen: *const Screen, pin: PageList.Pin) ?[2]size.CellCountInt {
+    const sel = screen.selection orelse return null;
+    const pages = &screen.pages;
+    const orientation = sel.orderFromPoints(
+        testScreenPoint(pages, sel.start()),
+        testScreenPoint(pages, sel.end()),
+    );
+    const tl_pin = sel.topLeftInOrder(orientation);
+    var br_pin = sel.bottomRightInOrder(orientation);
+    if (!sel.rectangle and br_pin.rowAndCell().cell.wide == .spacer_head) {
+        br_pin = br_pin.rightWrap(1) orelse br_pin;
+    }
+
+    const row = sel.containedRowCached(
+        tl_pin,
+        br_pin,
+        pin,
+        testScreenPoint(pages, tl_pin).y,
+        testScreenPoint(pages, br_pin).y,
+        testScreenPoint(pages, pin).y,
+    ) orelse return null;
+    var start_x = row.start().x;
+    if (start_x > 0 and row.start().rowAndCell().cell.wide == .spacer_tail) start_x -= 1;
+    return .{ start_x, row.end().x };
+}
+
+/// A random pin, biased towards the rows around the viewport and the
+/// last column, where spacer heads are.
+fn testRandomPin(pages: *PageList, rand: std.Random) PageList.Pin {
+    const top_y = testScreenPoint(pages, pages.getTopLeft(.viewport)).y;
+    const y: usize = if (rand.boolean())
+        rand.uintLessThan(usize, pages.total_rows)
+    else
+        @min(pages.total_rows - 1, (top_y + rand.uintLessThan(usize, 16)) -| 4);
+    const x: size.CellCountInt = switch (rand.uintLessThan(u8, 3)) {
+        0 => pages.cols - 1,
+        1 => pages.cols - 2,
+        else => rand.uintLessThan(size.CellCountInt, 10),
+    };
+    return pages.pin(.{ .screen = .{ .x = x, .y = @intCast(y) } }).?;
+}
+
+test "selection matches per-row screen lookups" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var t = try Terminal.init(io, alloc, .{
+        .cols = page.std_capacity.cols,
+        .rows = 8,
+        .max_scrollback_bytes = null,
+    });
+    defer t.deinit(alloc);
+    var s = t.vtStream();
+    defer s.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0x5E1EC7);
+    const rand = prng.random();
+
+    var state: RenderState = .empty;
+    defer state.deinit(alloc);
+    state.overscan_request = .{ .above = 2, .below = 3 };
+
+    const screen: *Screen = t.screens.active;
+    const pages = &screen.pages;
+    const first_page_rows: u32 = pages.pages.first.?.capacity().rows;
+    for (0..first_page_rows - 1) |_| s.nextSlice("\r\n");
+    testWriteMixedLine(&s, 1);
+    for (0..2 * first_page_rows) |_| testWriteMixedLine(&s, rand.int(u8));
+
+    // The selection ends at a spacer head at the page boundary.
+    t.scrollViewport(.{ .row = first_page_rows - 4 });
+    try screen.select(.init(
+        pages.pin(.{ .screen = .{ .x = t.cols - 1, .y = first_page_rows - 1 } }).?,
+        pages.pin(.{ .screen = .{ .x = 2, .y = first_page_rows - 2 } }).?,
+        false,
+    ));
+
+    for (0..120) |step| {
+        switch (if (step == 0) 8 else if (step == 1) 9 else rand.uintLessThan(u8, 9)) {
+            0 => for (0..rand.intRangeAtMost(usize, 1, 12)) |_| {
+                testWriteMixedLine(&s, rand.int(u8));
+            },
+
+            // Rewrite a row in place so only dirty rows are rebuilt.
+            1, 2 => {
+                var buf: [32]u8 = undefined;
+                s.nextSlice(try std.mem.print(&buf, "\x1b[{};{}HZ字", .{
+                    rand.intRangeAtMost(u16, 1, 8),
+                    rand.intRangeAtMost(u16, 1, page.std_capacity.cols),
+                }));
+            },
+
+            3 => t.scrollViewport(switch (rand.uintLessThan(u8, 4)) {
+                0 => .top,
+                1 => .bottom,
+                2 => .{ .delta = rand.intRangeAtMost(isize, -20, 20) },
+                else => .{ .row = rand.uintLessThan(usize, pages.total_rows) },
+            }),
+
+            // Fill the viewport row offset cache.
+            4 => _ = pages.scrollbar(),
+            5 => try screen.select(null),
+            6, 7 => try screen.select(.init(
+                testRandomPin(pages, rand),
+                testRandomPin(pages, rand),
+                rand.boolean(),
+            )),
+            9 => {
+                const before = pages.total_rows;
+                t.setScrollbackMaxLines(before - t.rows - first_page_rows);
+                try testing.expectEqual(before - first_page_rows, pages.total_rows);
+            },
+            else => {},
+        }
+
+        try state.update(alloc, &t);
+
+        const row_data = state.row_data.slice();
+        const range = state.rowDataRange();
+        for (
+            row_data.items(.pin)[range.start..range.end],
+            row_data.items(.selection)[range.start..range.end],
+        ) |pin, actual| {
+            try testing.expectEqual(
+                testScreenPoint(pages, pin),
+                pages.pointFromPin(.screen, pin).?.screen,
+            );
+            try testing.expectEqual(testRowSelection(screen, pin), actual);
+        }
+    }
+}
+
+test "flattened highlights match per-row matching" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var t = try Terminal.init(io, alloc, .{
+        .cols = page.std_capacity.cols,
+        .rows = 8,
+        .max_scrollback_bytes = null,
+    });
+    defer t.deinit(alloc);
+    var s = t.vtStream();
+    defer s.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0x41611647);
+    const rand = prng.random();
+
+    const pages = &t.screens.active.pages;
+    for (0..3 * page.std_capacity.rows) |_| testWriteMixedLine(&s, rand.int(u8));
+    const page_rows: usize = pages.pages.first.?.rows();
+
+    var state: RenderState = .empty;
+    defer state.deinit(alloc);
+    state.overscan_request = .{ .above = 2, .below = 3 };
+
+    for (0..100) |_| {
+        // Stay near a page boundary so most frames span two pages.
+        t.scrollViewport(.{ .row = page_rows - rand.uintLessThan(usize, 14) });
+        try state.update(alloc, &t);
+
+        const row_data = state.row_data.slice();
+        const pins = row_data.items(.pin);
+        const serials = row_data.items(.serial);
+        const row_highlights = row_data.items(.highlights);
+        const range = state.rowDataRange();
+        for (row_highlights) |*list| list.clearRetainingCapacity();
+        state.clean();
+
+        var hls: [8]highlight.Flattened = @splat(.empty);
+        defer for (&hls) |*hl| hl.deinit(alloc);
+        for (&hls) |*hl| {
+            hl.top_x = rand.uintLessThan(size.CellCountInt, state.cols);
+            hl.bot_x = rand.uintLessThan(size.CellCountInt, state.cols);
+            for (0..rand.intRangeAtMost(usize, 1, 3)) |_| {
+                const row = rand.intRangeLessThan(usize, range.start, range.end);
+                const node = pins[row].node;
+                const stale = rand.uintLessThan(u8, 5) == 0;
+                try hl.chunks.append(alloc, .{
+                    .node = node,
+                    .serial = serials[row] ^ @intFromBool(stale),
+                    .start = pins[row].y -| rand.uintLessThan(size.CellCountInt, 4),
+                    .end = @min(node.rows(), pins[row].y + rand.intRangeAtMost(size.CellCountInt, 1, 5)),
+                });
+            }
+        }
+
+        try state.updateHighlightsFlattened(alloc, 7, &hls);
+
+        var any = false;
+        for (row_highlights, 0..) |actual, y| {
+            const captured = y >= range.start and y < range.end;
+            var n: usize = 0;
+            for (hls) |hl| {
+                if (!captured) break;
+                const chunks = hl.chunks.slice();
+                for (0..chunks.len) |i| {
+                    const chunk = chunks.get(i);
+                    if (chunk.node != pins[y].node or
+                        chunk.serial != serials[y] or
+                        pins[y].y < chunk.start or
+                        pins[y].y >= chunk.end) continue;
+
+                    try testing.expect(n < actual.items.len);
+                    try testing.expectEqual(RenderState.Highlight{
+                        .tag = 7,
+                        .range = .{
+                            if (i == 0 and pins[y].y == chunk.start) hl.top_x else 0,
+                            if (i == chunks.len - 1 and pins[y].y == chunk.end - 1)
+                                hl.bot_x
+                            else
+                                state.cols - 1,
+                        },
+                    }, actual.items[n]);
+                    n += 1;
+                }
+            }
+            try testing.expectEqual(n, actual.items.len);
+            if (captured) try testing.expectEqual(n > 0, row_data.items(.dirty)[y]);
+            any = any or n > 0;
+        }
+        try testing.expectEqual(
+            @as(@TypeOf(state.dirty), if (any) .partial else .false),
+            state.dirty,
+        );
+    }
+}
+
+/// The cells that link to the same target as the cell at the viewport
+/// point, comparing every linked cell in full.
+fn testLinkCells(
+    alloc: Allocator,
+    state: *const RenderState,
+    viewport_point: point.Coordinate,
+) !RenderState.CellSet {
+    var result: RenderState.CellSet = .empty;
+    errdefer result.deinit(alloc);
+
+    const row_data = state.row_data.slice();
+    const pins = row_data.items(.pin)[state.viewportStart()..][0..state.rows];
+    const link_pin = pins[viewport_point.y];
+    const link_page = link_pin.node.page();
+    const link_id = link_page.lookupHyperlink(
+        link_page.getRowAndCell(viewport_point.x, link_pin.y).cell,
+    ) orelse return result;
+    const link = link_page.hyperlink_set.get(link_page.memory, link_id);
+
+    for (pins, 0..) |pin, y| {
+        const other_page = pin.node.page();
+        for (0..state.cols) |x| {
+            const other_id = other_page.lookupHyperlink(
+                other_page.getRowAndCell(x, pin.y).cell,
+            ) orelse continue;
+            const other = other_page.hyperlink_set.get(other_page.memory, other_id);
+            if (!link.eql(link_page.memory, other, other_page.memory)) continue;
+            try result.put(alloc, .{ .x = @intCast(x), .y = @intCast(y) }, {});
+        }
+    }
+
+    return result;
+}
+
+test "linkCells matches full comparisons across pages" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var t = try Terminal.init(io, alloc, .{
+        .cols = page.std_capacity.cols,
+        .rows = 8,
+        .max_scrollback_bytes = null,
+    });
+    defer t.deinit(alloc);
+    var s = t.vtStream();
+    defer s.deinit();
+
+    // Put links on both sides of the first page boundary.
+    const page_rows: usize = t.screens.active.pages.pages.first.?.capacity().rows;
+    for (0..page_rows - 4) |_| s.nextSlice("\r\n");
+    const links = "\x1b]8;id=a;http://example.com/x\x1b\\AA\x1b]8;;\x1b\\ " ++
+        "\x1b]8;id=b;http://example.com/x\x1b\\BB\x1b]8;;\x1b\\ " ++
+        "\x1b]8;id=a;http://example.com/y\x1b\\CC\x1b]8;;\x1b\\ " ++
+        "\x1b]8;;http://example.com/x\x1b\\DD\x1b]8;;\x1b\\\r\n";
+    for (0..3) |_| s.nextSlice(links);
+
+    // One implicit link spanning the boundary.
+    s.nextSlice("\x1b]8;;http://example.com/x\x1b\\EE\r\nEE\x1b]8;;\x1b\\\r\n");
+    for (0..3) |_| s.nextSlice(links);
+    t.scrollViewport(.{ .delta = -2 });
+
+    var state: RenderState = .empty;
+    defer state.deinit(alloc);
+    state.overscan_request = .{ .above = 1, .below = 1 };
+    try state.update(alloc, &t);
+    const pins = state.row_data.items(.pin)[state.viewportStart()..][0..state.rows];
+    try testing.expect(pins[0].node != pins[state.rows - 1].node);
+
+    for (0..state.rows) |y| {
+        for (0..16) |x| {
+            const vp: point.Coordinate = .{ .x = @intCast(x), .y = @intCast(y) };
+            var expected = try testLinkCells(alloc, &state, vp);
+            defer expected.deinit(alloc);
+            var actual = try state.linkCells(alloc, vp);
+            defer actual.deinit(alloc);
+            try testing.expectEqualSlices(point.Coordinate, expected.keys(), actual.keys());
+        }
+    }
+}
+
+test "placeholders: relative placements share virtual origins" {
+    if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var t = try Terminal.init(io, alloc, .{ .rows = 5, .cols = 10 });
+    defer t.deinit(alloc);
+    t.width_px = 100;
+    t.height_px = 50;
+    t.modes.set(.grapheme_cluster, true);
+
+    try testFixedImage(&t, 1);
+    const storage = &t.screens.active.kitty_images;
+    for ([_]u32{ 1, 2 }) |id| try storage.addPlacement(io, alloc, t.screens.active, 1, id, .{
+        .location = .{ .virtual = {} },
+        .columns = 2,
+        .rows = 2,
+    });
+    const Child = struct { id: u32, parent: u32, x: i32, y: i32 };
+    const children = [_]Child{
+        .{ .id = 3, .parent = 1, .x = 1, .y = 2 },
+        .{ .id = 4, .parent = 1, .x = 0, .y = 0 },
+        .{ .id = 5, .parent = 2, .x = 1, .y = 1 },
+    };
+    for (children) |child| try storage.addPlacement(io, alloc, t.screens.active, 1, child.id, .{
+        .location = .{ .relative = .{
+            .parent = .{
+                .image_id = 1,
+                .placement_id = .{ .tag = .external, .id = child.parent },
+            },
+            .horizontal_offset = child.x,
+            .vertical_offset = child.y,
+        } },
+        .columns = 1,
+        .rows = 1,
+    });
+
+    // The smallest column and row of each parent come from different
+    // cells: (1, 1) for placement 1 and (6, 0) for placement 2.
+    try t.setAttribute(.{ .@"256_fg" = 1 });
+    try t.setAttribute(.{ .@"256_underline_color" = 1 });
+    t.screens.active.cursorAbsolute(3, 1);
+    try t.printString("\u{10EEEE}\u{0305}\u{0305}");
+    t.screens.active.cursorAbsolute(1, 2);
+    try t.printString("\u{10EEEE}\u{030D}\u{0305}");
+    try t.setAttribute(.{ .@"256_underline_color" = 2 });
+    t.screens.active.cursorAbsolute(8, 0);
+    try t.printString("\u{10EEEE}\u{0305}\u{0305}");
+    t.screens.active.cursorAbsolute(6, 3);
+    try t.printString("\u{10EEEE}\u{030D}\u{0305}");
+
+    var state: RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    var found: usize = 0;
+    var it = state.imagePlacementIterator();
+    while (it.next()) |p| {
+        if (p.protocol.kitty.kind != .relative) continue;
+        const expected: [2]i32 = switch (p.protocol.kitty.placement_id) {
+            3 => .{ 2, 3 },
+            4 => .{ 1, 1 },
+            5 => .{ 7, 1 },
+            else => return error.TestUnexpectedPlacement,
+        };
+        try testing.expectEqual(expected, [2]i32{ p.x, p.y });
+        found += 1;
+    }
+    try testing.expectEqual(children.len, found);
 }
 
 test "dirty row resets highlights" {

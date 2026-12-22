@@ -4169,6 +4169,15 @@ pub fn scrollbar(self: *PageList) Scrollbar {
     };
 }
 
+/// The viewport's screen row, if known without walking pages.
+pub fn viewportRowOffsetCached(self: *const PageList) ?usize {
+    return switch (self.viewport) {
+        .top => 0,
+        .active => self.total_rows - self.rows,
+        .pin => self.viewport_pin_row_offset,
+    };
+}
+
 /// Returns the offset of the current viewport from the top of the
 /// screen.
 ///
@@ -6778,6 +6787,17 @@ fn pinIsTop(self: *const PageList, p: Pin) bool {
 ///
 /// Therefore, this is recommended only very rarely.
 pub fn pointFromPin(self: *const PageList, tag: point.Tag, p: Pin) ?point.Point {
+    switch (tag) {
+        .screen, .history => {
+            const coord: point.Coordinate = .{
+                .x = p.x,
+                .y = self.screenRowFromPin(p) orelse return null,
+            };
+            return if (tag == .screen) .{ .screen = coord } else .{ .history = coord };
+        },
+        else => {},
+    }
+
     const tl = self.getTopLeft(tag);
 
     // Count our first page which is special because it may be partial.
@@ -6817,6 +6837,30 @@ pub fn pointFromPin(self: *const PageList, tag: point.Tag, p: Pin) ?point.Point 
             coord,
         ),
     };
+}
+
+/// The row counts at both ends are known, so stop at the first end to
+/// reach the pin's page. Only compare the target pointer; it may no longer
+/// belong to the list.
+fn screenRowFromPin(self: *const PageList, p: Pin) ?u32 {
+    var front = self.pages.first.?;
+    var back = self.pages.last.?;
+    var front_y: usize = 0;
+    var back_end = self.total_rows;
+    const start = while (true) {
+        if (front == p.node) break front_y;
+        if (back == p.node) break back_end - back.rows();
+        if (front == back) return null;
+        const next = front.next.?;
+        if (next == back) return null;
+
+        front_y += front.rows();
+        back_end -= back.rows();
+        front = next;
+        back = back.prev.?;
+    };
+    const y = std.math.cast(u32, start) orelse return null;
+    return std.math.add(u32, y, p.y) catch null;
 }
 
 /// Get the cell at the given point, or null if the cell does not
@@ -10914,6 +10958,7 @@ test "PageList pointFromPin traverse pages" {
 }
 
 test "PageList pointFromPin rejects overflowing screen coordinate" {
+    if (comptime @bitSizeOf(usize) <= @bitSizeOf(u32)) return error.SkipZigTest;
     const testing = std.testing;
 
     // Use maximum-height metadata-only pages to model a valid scrollback just
@@ -10942,6 +10987,7 @@ test "PageList pointFromPin rejects overflowing screen coordinate" {
         .first = &nodes[0],
         .last = &nodes[nodes.len - 1],
     };
+    s.total_rows = @as(usize, page_count) * rows_per_page;
 
     try testing.expect(s.pointFromPin(.screen, .{
         .node = &nodes[nodes.len - 1],
