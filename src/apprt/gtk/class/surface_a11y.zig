@@ -11,7 +11,6 @@ const gtk = @import("gtk");
 const a11y = @import("../../../a11y/main.zig");
 const global = @import("../../../global.zig");
 const terminal = @import("../../../terminal/main.zig");
-const unicode = @import("../../../unicode/main.zig");
 const scale_util = @import("../scale.zig");
 const Application = @import("application.zig").Application;
 const Surface = @import("surface.zig").Surface;
@@ -129,13 +128,13 @@ fn getExtents(
     const self = surface.a11y();
     const core_surface = surface.core() orelse return 0;
 
-    const text = self.refreshCache(surface) orelse return 0;
+    const snap = self.refreshCache(surface) orelse return 0;
 
     const cell_w: f32 = @floatFromInt(core_surface.size.cell.width);
     const cell_h: f32 = @floatFromInt(core_surface.size.cell.height);
     if (cell_w <= 0 or cell_h <= 0) return 0;
 
-    const rect = a11y.offsets.extentsCells(text, self.cellWidths(), start, end);
+    const rect = snap.indexed().extentsCells(start, end);
     const scale = deviceScale(surface);
 
     const pad_left: f32 = @floatFromInt(core_surface.size.padding.left);
@@ -175,7 +174,7 @@ fn getOffset(
         return 0;
     };
 
-    const text = self.refreshCache(surface) orelse {
+    const snap = self.refreshCache(surface) orelse {
         out_offset.* = 0;
         return 0;
     };
@@ -196,30 +195,20 @@ fn getOffset(
         cell_w,
         cell_h,
     );
-    out_offset.* = @intCast(a11y.offsets.offsetAtGrid(
-        text,
-        self.cellWidths(),
-        grid.row,
-        grid.col,
-    ));
+    out_offset.* = @intCast(snap.indexed().offsetAtGrid(grid.row, grid.col));
     return 1;
-}
-
-/// Only valid after `refreshCache` returned text.
-fn cellWidths(self: *A11y) a11y.offsets.CellWidths {
-    return self.cache.cellWidths();
 }
 
 fn caret(self: *A11y) c_uint {
     return @intCast(self.cache.caret);
 }
 
-/// The cached text, built first if needed.
-fn refreshCache(self: *A11y, surface: *Surface) ?[]const u8 {
+/// The cached snapshot, built first if needed.
+fn refreshCache(self: *A11y, surface: *Surface) ?*const a11y.text.Snapshot {
     self.active = true;
 
-    // While events are sent, GTK reads the old text from the cache.
-    if (self.emitting) return self.cache.text.items;
+    // While events are sent, GTK reads the snapshot being announced.
+    if (self.emitting) return &self.cache;
 
     // Rebuild when no frame check will keep the cache current. On a
     // surface GTK does not paint, every read rebuilds, and no events
@@ -233,7 +222,7 @@ fn refreshCache(self: *A11y, surface: *Surface) ?[]const u8 {
         if (!self.cached) return null;
     }
 
-    return self.cache.text.items;
+    return &self.cache;
 }
 
 /// Build the snapshot under the renderer mutex. False on failure.
@@ -272,10 +261,7 @@ fn notifyIfChanged(self: *A11y, surface: *Surface) void {
     if (self.scratch.eql(&self.cache)) return;
     const caret_changed = self.scratch.caret != self.cache.caret;
 
-    // The swap below frees nothing, so these stay valid.
-    const old_text = self.cache.text.items;
-    const new_text = self.scratch.text.items;
-    const change = textChange(old_text, new_text);
+    const change = a11y.offsets.textChange(self.cache.diffText(), self.scratch.diffText());
     const accessible = surface.as(gtk.AccessibleText);
     self.emitting = true;
     defer self.emitting = false;
@@ -289,62 +275,6 @@ fn notifyIfChanged(self: *A11y, surface: *Surface) void {
     if (caret_changed) gtk.AccessibleText.updateCaretPosition(accessible);
 }
 
-/// Codepoint ranges for the events. The remove applies to the old text
-/// and the insert to the text after the remove.
-const TextChange = struct {
-    remove: ?[2]c_uint = null,
-    insert: ?[2]c_uint = null,
-};
-
-/// The events for the change from `old_text` to `new_text`. Keep in
-/// step with `replayDiff` in `a11y/offsets.zig`, which tests them.
-fn textChange(old_text: []const u8, new_text: []const u8) TextChange {
-    const cp = struct {
-        fn count(s: []const u8) c_uint {
-            return @intCast(utf8CpCount(s));
-        }
-    }.count;
-
-    switch (a11y.offsets.chooseDiff(old_text, new_text)) {
-        .none => return .{},
-
-        .shift_up => |k| {
-            const tail_cp = cp(old_text[k..]);
-            const new_end_cp = cp(new_text);
-            return .{
-                .remove = .{ 0, cp(old_text[0..k]) },
-                .insert = if (new_end_cp > tail_cp) .{ tail_cp, new_end_cp } else null,
-            };
-        },
-
-        // After the remove, the text is `new_text[j..]`.
-        .shift_down => |j| {
-            const kept_cp = cp(old_text[0 .. new_text.len - j]);
-            const old_end_cp = cp(old_text);
-            return .{
-                .remove = if (old_end_cp > kept_cp) .{ kept_cp, old_end_cp } else null,
-                .insert = .{ 0, cp(new_text[0..j]) },
-            };
-        },
-
-        .replace => |d| {
-            const p = d.prefix_len;
-            const s = d.suffix_len;
-            const start_cp = cp(old_text[0..p]);
-            return .{
-                .remove = if (old_text.len - p - s != 0)
-                    .{ start_cp, cp(old_text[0 .. old_text.len - s]) }
-                else
-                    null,
-                .insert = if (new_text.len - p - s != 0)
-                    .{ start_cp, cp(new_text[0 .. new_text.len - s]) }
-                else
-                    null,
-            };
-        },
-    }
-}
-
 fn getContents(
     accessible: *gtk.AccessibleText,
     start: c_uint,
@@ -352,13 +282,14 @@ fn getContents(
 ) callconv(.c) *glib.Bytes {
     const surface = gobject.ext.cast(Surface, accessible) orelse return emptyBytes();
     const self = surface.a11y();
-    const text = self.refreshCache(surface) orelse return emptyBytes();
+    const snap = self.refreshCache(surface) orelse return emptyBytes();
+    const index = snap.indexed();
 
-    const byte_start = utf8CpToByte(text, @intCast(start));
-    const byte_end = utf8CpToByte(text, @intCast(end));
+    const byte_start = index.cpToByte(start);
+    const byte_end = index.cpToByte(end);
     if (byte_start >= byte_end) return emptyBytes();
 
-    return bytesNulTerm(text[byte_start..byte_end]);
+    return bytesNulTerm(index.bytes[byte_start..byte_end]);
 }
 
 fn emptyBytes() *glib.Bytes {
@@ -379,9 +310,6 @@ fn bytesNulTerm(slice: []const u8) *glib.Bytes {
     return glib.Bytes.new(buf.ptr, slice.len + 1);
 }
 
-const utf8CpCount = unicode.utf8.cpCount;
-const utf8CpToByte = unicode.utf8.cpToByte;
-
 fn getContentsAt(
     accessible: *gtk.AccessibleText,
     offset: c_uint,
@@ -395,7 +323,7 @@ fn getContentsAt(
         return emptyBytes();
     };
     const self = surface.a11y();
-    const text = self.refreshCache(surface) orelse {
+    const snap = self.refreshCache(surface) orelse {
         out_start.* = 0;
         out_end.* = 0;
         return emptyBytes();
@@ -406,7 +334,7 @@ fn getContentsAt(
         .word => .word,
         .line, .paragraph, .sentence => .line,
         _ => {
-            const text_cp_count: c_uint = @intCast(utf8CpCount(text));
+            const text_cp_count: c_uint = @intCast(snap.widths.items.len);
             const off_cp = @min(offset, text_cp_count);
             out_start.* = off_cp;
             out_end.* = off_cp;
@@ -414,7 +342,7 @@ fn getContentsAt(
         },
     };
 
-    const contents = a11y.offsets.contentsAt(text, offset, g);
+    const contents = snap.indexed().contentsAt(offset, g);
     out_start.* = @intCast(contents.start_cp);
     out_end.* = @intCast(contents.end_cp);
     if (contents.bytes.len == 0) return emptyBytes();

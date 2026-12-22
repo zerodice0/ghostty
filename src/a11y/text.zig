@@ -14,9 +14,11 @@ pub const Snapshot = struct {
     /// One line per viewport row.
     text: std.ArrayList(u8) = .empty,
 
-    /// Columns covered by each codepoint of `text`; see
-    /// `offsets.CellWidths`. A newline covers 0.
+    /// Columns covered by each codepoint of `text`. A newline covers 0.
     widths: std.ArrayList(u8) = .empty,
+
+    /// Byte and codepoint prefixes, including the start of a blank last row.
+    rows: std.ArrayList(offsets.RowStart) = .empty,
 
     /// The caret, as a codepoint offset. The end of the text when the
     /// cursor is outside the viewport.
@@ -28,12 +30,25 @@ pub const Snapshot = struct {
     pub fn deinit(self: *Snapshot, alloc: Allocator) void {
         self.text.deinit(alloc);
         self.widths.deinit(alloc);
+        self.rows.deinit(alloc);
         self.pin_map.deinit(alloc);
         self.* = undefined;
     }
 
-    pub fn cellWidths(self: *const Snapshot) offsets.CellWidths {
-        return .{ .per_cp = self.widths.items };
+    pub fn indexed(self: *const Snapshot) offsets.IndexedText {
+        return .{
+            .bytes = self.text.items,
+            .widths = self.widths.items,
+            .rows = self.rows.items,
+        };
+    }
+
+    pub fn diffText(self: *Snapshot) offsets.DiffText {
+        return .{
+            .bytes = self.text.items,
+            .rows = self.rows.items,
+            .cp_count = self.widths.items.len,
+        };
     }
 
     /// Compares the text and the caret.
@@ -52,6 +67,7 @@ pub fn build(
 ) Allocator.Error!void {
     snap.text.clearRetainingCapacity();
     snap.widths.clearRetainingCapacity();
+    snap.rows.clearRetainingCapacity();
     snap.pin_map.clearRetainingCapacity();
     snap.caret = 0;
 
@@ -75,53 +91,78 @@ pub fn build(
         f.format(&aw.writer) catch return error.OutOfMemory;
     }
 
+    try snap.rows.ensureTotalCapacity(alloc, @max(viewport_rows, 1));
+    try recordWidthsAndRows(alloc, snap);
+
     // The formatter drops blank rows at the bottom. Add them back so that
     // line N of the text is row N of the viewport.
-    const newlines = std.mem.countScalar(u8, snap.text.items, '\n');
-    if (newlines + 1 < viewport_rows) {
-        try snap.text.appendNTimes(alloc, '\n', viewport_rows - 1 - newlines);
+    const padding = viewport_rows -| snap.rows.items.len;
+    if (padding > 0) {
+        const byte = snap.text.items.len;
+        const cp = snap.widths.items.len;
+        try snap.text.appendNTimes(alloc, '\n', padding);
+        try snap.widths.appendNTimes(alloc, 0, padding);
+        for (1..padding + 1) |i| {
+            snap.rows.appendAssumeCapacity(.{ .byte = byte + i, .cp = cp + i });
+        }
     }
 
-    try recordWidths(alloc, snap);
     snap.caret = caretOffset(snap, screen);
 }
 
-/// Fill `snap.widths` from the cells the formatter mapped each byte to.
-fn recordWidths(alloc: Allocator, snap: *Snapshot) Allocator.Error!void {
+fn recordWidthsAndRows(alloc: Allocator, snap: *Snapshot) Allocator.Error!void {
     const text = snap.text.items;
-    const map = &snap.pin_map;
+    const points = snap.pin_map.points.items;
+    const runs = snap.pin_map.nodes.items;
+    var run: usize = 0;
 
     try snap.widths.ensureTotalCapacity(alloc, text.len);
+    snap.rows.appendAssumeCapacity(.{ .byte = 0, .cp = 0 });
+
+    var node: ?formatter.PinMap.Node = null;
+    var row: ?terminal.size.CellCountInt = null;
+    var cells: []const terminal.Cell = &.{};
 
     // Later codepoints of a grapheme map to the same cell as the first
     // one, and cover no columns.
-    var prev: ?terminal.Pin = null;
-
+    var prev_x: ?terminal.size.CellCountInt = null;
     var i: usize = 0;
     while (i < text.len) {
-        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        const len = unicode.utf8.cpLen(text[i]);
         defer i += len;
 
         if (text[i] == '\n') {
             snap.widths.appendAssumeCapacity(0);
-            prev = null;
+            try snap.rows.append(alloc, .{ .byte = i + 1, .cp = snap.widths.items.len });
+            prev_x = null;
             continue;
         }
 
-        const pin = map.get(i) orelse {
+        while (run + 1 < runs.len and runs[run + 1].offset <= i) : (run += 1) {}
+        if (i >= points.len or runs.len == 0 or i < runs[run].offset) {
             snap.widths.appendAssumeCapacity(1);
-            prev = null;
+            prev_x = null;
             continue;
-        };
+        }
 
-        if (prev) |p| if (p.eql(pin)) {
+        const coord = points[i];
+        const y: terminal.size.CellCountInt = @intCast(coord.y);
+        const row_node = runs[run].node;
+        if (node != row_node or row != y) {
+            const page = row_node.page();
+            cells = page.getCells(page.getRow(y));
+            node = row_node;
+            row = y;
+            prev_x = null;
+        }
+        if (prev_x == coord.x) {
             snap.widths.appendAssumeCapacity(0);
             continue;
-        };
-        prev = pin;
+        }
+        prev_x = coord.x;
 
         // The formatter skips the spacer cell after a wide character.
-        const wide = pin.rowAndCell().cell.wide == .wide;
+        const wide = cells[coord.x].wide == .wide;
         snap.widths.appendAssumeCapacity(if (wide) 2 else 1);
     }
 }
@@ -129,34 +170,14 @@ fn recordWidths(alloc: Allocator, snap: *Snapshot) Allocator.Error!void {
 /// The codepoint under the cursor. Past the end of its row, the end of
 /// that row.
 fn caretOffset(snap: *const Snapshot, screen: *const terminal.Screen) offsets.CodepointOffset {
-    const text = snap.text.items;
-    const widths = snap.widths.items;
-    const cp_count = widths.len;
-
     const pt = screen.pages.pointFromPin(
         .viewport,
         screen.cursor.page_pin.*,
-    ) orelse return cp_count;
+    ) orelse return snap.widths.items.len;
     const cursor = pt.coord();
-    if (cursor.y >= screen.pages.rows) return cp_count;
+    if (cursor.y >= screen.pages.rows) return snap.widths.items.len;
 
-    var cp: usize = 0;
-    var byte: usize = 0;
-    var row: usize = 0;
-    while (row < cursor.y) : (cp += 1) {
-        if (byte >= text.len) return cp_count;
-        if (text[byte] == '\n') row += 1;
-        byte += std.unicode.utf8ByteSequenceLength(text[byte]) catch 1;
-    }
-
-    var col: usize = 0;
-    while (byte < text.len and text[byte] != '\n') : (cp += 1) {
-        const w = widths[cp];
-        if (w > 0 and cursor.x < col + w) return cp;
-        col += w;
-        byte += std.unicode.utf8ByteSequenceLength(text[byte]) catch 1;
-    }
-    return cp;
+    return snap.indexed().offsetAtGrid(cursor.y, cursor.x);
 }
 
 const testing = std.testing;
@@ -243,7 +264,7 @@ test "a11y text: widths report the columns each codepoint covers" {
     const t_byte = std.mem.indexOf(u8, text, "tail").?;
     const cp_idx = unicode.utf8.cpCount(text[0..t_byte]);
     try testing.expectEqual(9, cp_idx);
-    try testing.expectEqual(12, offsets.cpToGrid(text, snap.cellWidths(), cp_idx).col);
+    try testing.expectEqual(12, snap.indexed().extentsCells(cp_idx, cp_idx + 1).col);
 }
 
 test "a11y text: combining marks cover no columns" {
@@ -380,4 +401,25 @@ test "a11y text: rebuilding into a used snapshot replaces it" {
     try testBuild(&t, &snap);
 
     try testing.expectEqualStrings("2nd\n", snap.text.items);
+}
+
+test "a11y text: indexed rows follow a wrapped wide character and blank rows" {
+    const alloc = testing.allocator;
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 4, .rows = 4 });
+    defer t.deinit(alloc);
+
+    try t.printString("abc日e\u{0301}");
+    t.setCursorPos(4, 2);
+
+    var snap: Snapshot = .{};
+    defer snap.deinit(alloc);
+    try testBuild(&t, &snap);
+
+    try testing.expectEqualStrings("abc\n日e\u{0301}\n\n", snap.text.items);
+    const index = snap.indexed();
+    try testing.expectEqualStrings("日e\u{0301}\n", index.contentsAt(5, .line).bytes);
+    try testing.expectEqual(7, index.cpToByte(5));
+    try testing.expectEqual(4, index.offsetAtGrid(1, 1));
+    try testing.expectEqual(offsets.GridRect{ .row = 1, .col = 2, .width_cols = 1 }, index.extentsCells(6, 7));
+    try testing.expectEqual(9, snap.caret);
 }

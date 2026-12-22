@@ -1,7 +1,6 @@
-//! This benchmark tests building the accessibility text snapshot of a
-//! viewport (`a11y.text.build`). The GTK apprt builds one per frame
-//! while a screen reader is running, under `renderer_state.mutex`, so
-//! like `ScreenClone` it affects IO throughput.
+//! Benchmarks building, diffing, and querying accessibility text.
+//! GTK builds the snapshot under the renderer mutex; diffs and queries
+//! run outside that lock.
 const A11yText = @This();
 
 const std = @import("std");
@@ -36,8 +35,8 @@ pub const Options = struct {
 
     /// The data to read as a filepath. If this is "-" then we will read
     /// stdin. If this is unset, we synthesize a viewport containing
-    /// styled text and wide characters. The time to read this is not
-    /// part of the benchmark.
+    /// styled text and wide characters. The diff mode always uses
+    /// synthetic text. Input setup is not timed.
     data: ?[]const u8 = null,
 };
 
@@ -48,6 +47,12 @@ pub const Mode = enum {
     /// Build a snapshot and compare it with the cached one, as the GTK
     /// apprt does each frame.
     text,
+
+    /// Diff repeated-row viewports with one differing tail character.
+    diff,
+
+    /// Query offsets and extents across the cached viewport.
+    query,
 };
 
 pub fn create(
@@ -81,6 +86,8 @@ pub fn benchmark(self: *A11yText) Benchmark {
         .stepFn = switch (self.opts.mode) {
             .noop => stepNoop,
             .text => stepText,
+            .diff => stepDiff,
+            .query => stepQuery,
         },
         .setupFn = setup,
     });
@@ -89,8 +96,15 @@ pub fn benchmark(self: *A11yText) Benchmark {
 fn setup(ptr: *anyopaque) Benchmark.Error!void {
     const self: *A11yText = @ptrCast(@alignCast(ptr));
 
-    // Always reset our terminal state
     self.terminal.fullReset();
+
+    if (self.opts.mode == .diff) {
+        setupDiff(self) catch |err| {
+            log.warn("error building diff input err={}", .{err});
+            return error.BenchmarkFailed;
+        };
+        return;
+    }
 
     const data_f: ?std.Io.File = options.dataFile(
         self.opts.data,
@@ -139,6 +153,24 @@ fn setup(ptr: *anyopaque) Benchmark.Error!void {
     };
 }
 
+fn setupDiff(self: *A11yText) !void {
+    const terminal = &self.terminal;
+    for (0..terminal.rows) |row| {
+        if (row > 0) {
+            terminal.carriageReturn();
+            try terminal.linefeed();
+        }
+        for (0..terminal.cols) |col| {
+            const tail = row == terminal.rows - 1 and col == terminal.cols - 1;
+            try terminal.print(if (tail) 'L' else 'a');
+        }
+    }
+    try a11y.text.build(self.alloc, &self.cached, terminal.screens.active);
+    terminal.setCursorPos(terminal.rows, terminal.cols);
+    try terminal.print('R');
+    try a11y.text.build(self.alloc, &self.scratch, terminal.screens.active);
+}
+
 fn iterations(self: *const A11yText) u64 {
     return 100 * @as(u64, self.opts.loops);
 }
@@ -176,5 +208,28 @@ fn stepText(ptr: *anyopaque) Benchmark.Error!void {
         const changed = !self.scratch.eql(&self.cached);
         std.mem.doNotOptimizeAway(changed);
         std.mem.doNotOptimizeAway(self.scratch.widths.items.len);
+    }
+}
+
+fn stepDiff(ptr: *anyopaque) Benchmark.Error!void {
+    const self: *A11yText = @ptrCast(@alignCast(ptr));
+    const old = self.cached.diffText();
+    const new = self.scratch.diffText();
+    for (0..iterations(self)) |_| {
+        std.mem.doNotOptimizeAway(a11y.offsets.textChange(old, new));
+    }
+}
+
+fn stepQuery(ptr: *anyopaque) Benchmark.Error!void {
+    const self: *A11yText = @ptrCast(@alignCast(ptr));
+    const index = self.cached.indexed();
+    for (0..iterations(self)) |_| {
+        for (0..index.rows.len) |row| {
+            for (0..self.terminal.cols) |col| {
+                const offset = index.offsetAtGrid(@intCast(row), @intCast(col));
+                std.mem.doNotOptimizeAway(offset);
+                std.mem.doNotOptimizeAway(index.extentsCells(offset, offset + 1));
+            }
+        }
     }
 }

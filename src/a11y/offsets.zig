@@ -47,24 +47,74 @@ pub fn prefixSuffix(old_text: []const u8, new_text: []const u8) PrefixSuffixDiff
     return .{ .prefix_len = prefix, .suffix_len = suffix };
 }
 
-/// The smallest K, just past a `\n` in `old_text`, such that
-/// `new_text` starts with `old_text[K..]`: the text scrolled up by the
-/// lines before K. Returns 0 if there is none. Swap the arguments to find
-/// a scroll down.
-pub fn scrollK(old_text: []const u8, new_text: []const u8) ByteOffset {
-    var search: usize = 0;
-    while (std.mem.indexOfScalarPos(u8, old_text, search, '\n')) |i| {
-        search = i + 1;
-        const boundary = i + 1;
-        const remainder = old_text.len - boundary;
-        // An empty remainder would match any text ending in `\n`.
-        if (remainder == 0) continue;
-        if (remainder > new_text.len) continue;
-        if (std.mem.eql(u8, new_text[0..remainder], old_text[boundary..])) {
-            return boundary;
+pub const DiffText = struct {
+    bytes: []const u8,
+    rows: []RowStart,
+    cp_count: CodepointOffset,
+
+    fn rowBytes(self: DiffText, row: usize) []const u8 {
+        const end = if (row + 1 < self.rows.len) self.rows[row + 1].byte else self.bytes.len;
+        return self.bytes[self.rows[row].byte..end];
+    }
+
+    fn byteToCp(self: DiffText, byte: ByteOffset) CodepointOffset {
+        if (byte == self.bytes.len) return self.cp_count;
+        const start = self.rows[findRow(self.rows, byte, .byte)];
+        return start.cp + utf8.cpCount(self.bytes[start.byte..byte]);
+    }
+
+    /// Advance a KMP match over complete rows (including their newlines).
+    /// After the first comparison, each comparison of equal-length rows
+    /// is charged to the pattern row dropped by the preceding fallback.
+    fn matchRow(self: DiffText, matched: usize, row: []const u8) usize {
+        var n = matched;
+        while (true) {
+            if (n < self.rows.len - 1 and std.mem.eql(u8, self.rowBytes(n), row)) return n + 1;
+            if (n == 0) return 0;
+            n = self.rows[n - 1].failure;
         }
     }
-    return 0;
+};
+
+/// The smallest nonzero row start whose suffix matches a prefix and
+/// retains more than `min_kept` bytes, or zero if none does.
+fn scrollK(old: DiffText, new: DiffText, min_kept: usize) ByteOffset {
+    const first = for (old.rows[1..], 1..) |row, i| {
+        const kept = old.bytes.len - row.byte;
+        if (kept <= min_kept) return 0;
+        if (kept <= new.bytes.len) break i;
+    } else return 0;
+
+    // A full match at the first viable row needs no failure links.
+    const boundary = old.rows[first].byte;
+    if (std.mem.startsWith(u8, new.bytes, old.bytes[boundary..])) return boundary;
+
+    // Exclude that first candidate. The final row may match only part of
+    // a row in `new`, so match the preceding complete rows first.
+    const last = old.rows.len - 1;
+    if (first == last or old.bytes.len - old.rows[first + 1].byte <= min_kept) return 0;
+    var matched: usize = 0;
+    var linked: usize = 0;
+    for (first + 1..last) |i| {
+        const row = old.rowBytes(i);
+        matched = new.matchRow(matched, row);
+        if (matched > linked) {
+            // Links are only read for prefixes already matched. A
+            // successful step extends the linked prefix by at most one.
+            const j = matched - 1;
+            new.rows[j].failure = if (j == 0) 0 else new.matchRow(new.rows[j - 1].failure, row);
+            linked = matched;
+        }
+    }
+
+    const tail = old.rowBytes(last);
+    while (true) {
+        const start = old.rows[last - matched].byte;
+        if (old.bytes.len - start <= min_kept) return 0;
+        if (std.mem.startsWith(u8, new.rowBytes(matched), tail)) return start;
+        if (matched == 0) return 0;
+        matched = new.rows[matched - 1].failure;
+    }
 }
 
 /// How to describe a viewport change to an AT client.
@@ -88,38 +138,71 @@ pub const Diff = union(enum) {
 ///
 /// Comparing costs is enough to pick the right one. When lines scroll,
 /// almost every row changes position, so a prefix/suffix replace costs
-/// nearly the whole viewport and the shift is far cheaper. When the user
-/// types `x` at a `$ ` prompt and earlier rows also end in `$ `,
-/// `scrollK` finds a false shift, but the replace is cheaper.
+/// nearly the whole viewport and the shift is far cheaper. Matching
+/// repeated rows is not enough to pick a shift if a replacement is cheaper.
 ///
 /// A tie between a shift and a replace goes to the replace, and a tie
 /// between the two shifts goes to `shift_up`.
-pub fn chooseDiff(old_text: []const u8, new_text: []const u8) Diff {
-    const ps = prefixSuffix(old_text, new_text);
-    const ps_total = ps.cost(old_text.len, new_text.len);
+pub fn chooseDiff(old: DiffText, new: DiffText) Diff {
+    if (std.mem.eql(u8, old.bytes, new.bytes)) return .none;
+    const ps = prefixSuffix(old.bytes, new.bytes);
 
-    // Bytes removed from the top plus bytes added at the bottom. A
-    // non-zero `scrollK(a, b)` means `a.len - K <= b.len`, so the
-    // subtractions here and below cannot underflow.
-    const k = scrollK(old_text, new_text);
-    const up_total = if (k > 0)
-        k + (new_text.len - (old_text.len - k))
-    else
-        std.math.maxInt(usize);
-
-    // Bytes added at the top plus bytes removed from the bottom.
-    const j = scrollK(new_text, old_text);
-    const down_total = if (j > 0)
-        j + (old_text.len - (new_text.len - j))
-    else
-        std.math.maxInt(usize);
-
-    if (k > 0 and up_total < ps_total and up_total <= down_total) {
+    // Each retained byte avoids one removal and one insertion.
+    const min_kept = ps.prefix_len + ps.suffix_len;
+    const k = scrollK(old, new, min_kept);
+    const j = scrollK(new, old, min_kept);
+    if (k != 0 and (j == 0 or old.bytes.len - k >= new.bytes.len - j)) {
         return .{ .shift_up = k };
     }
-    if (j > 0 and down_total < ps_total) return .{ .shift_down = j };
-    if (ps_total > 0) return .{ .replace = ps };
-    return .none;
+    if (j != 0) return .{ .shift_down = j };
+    return .{ .replace = ps };
+}
+
+/// Codepoint ranges in the old and new text, respectively.
+pub const TextChange = struct {
+    remove: ?[2]c_uint = null,
+    insert: ?[2]c_uint = null,
+};
+
+pub fn textChange(old: DiffText, new: DiffText) TextChange {
+    switch (chooseDiff(old, new)) {
+        .none => return .{},
+
+        .shift_up => |k| {
+            const removed_cp = old.byteToCp(k);
+            const kept_cp = old.cp_count - removed_cp;
+            return .{
+                .remove = .{ 0, @intCast(removed_cp) },
+                .insert = if (new.cp_count > kept_cp)
+                    .{ @intCast(kept_cp), @intCast(new.cp_count) }
+                else
+                    null,
+            };
+        },
+
+        .shift_down => |j| {
+            const inserted_cp = new.byteToCp(j);
+            const kept_cp = new.cp_count - inserted_cp;
+            return .{
+                .remove = if (old.cp_count > kept_cp)
+                    .{ @intCast(kept_cp), @intCast(old.cp_count) }
+                else
+                    null,
+                .insert = .{ 0, @intCast(inserted_cp) },
+            };
+        },
+
+        .replace => |d| {
+            const p = d.prefix_len;
+            const old_end = old.bytes.len - d.suffix_len;
+            const new_end = new.bytes.len - d.suffix_len;
+            const start: c_uint = @intCast(old.byteToCp(p));
+            return .{
+                .remove = if (old_end != p) .{ start, @intCast(old.byteToCp(old_end)) } else null,
+                .insert = if (new_end != p) .{ start, @intCast(new.byteToCp(new_end)) } else null,
+            };
+        },
+    }
 }
 
 /// How many columns each codepoint of a snapshot covers: 2 for a wide
@@ -140,9 +223,87 @@ pub const CellWidths = struct {
 };
 
 /// Where a row begins, in bytes and in codepoints.
-const RowStart = struct {
+pub const RowStart = struct {
     byte: ByteOffset,
     cp: CodepointOffset,
+
+    /// Scratch link to a shorter matching prefix, in complete rows.
+    failure: usize = 0,
+};
+
+fn findRow(rows: []const RowStart, offset: usize, comptime field: enum { byte, cp }) usize {
+    var lo: usize = 0;
+    var hi: usize = rows.len;
+    while (lo + 1 < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (@field(rows[mid], @tagName(field)) <= offset) lo = mid else hi = mid;
+    }
+    return lo;
+}
+
+/// Indexed access to the immutable contents of a viewport snapshot.
+pub const IndexedText = struct {
+    bytes: []const u8,
+    widths: []const u8,
+    rows: []const RowStart,
+
+    pub fn cpToByte(self: IndexedText, offset: CodepointOffset) ByteOffset {
+        if (offset >= self.widths.len) return self.bytes.len;
+        const start = self.rows[findRow(self.rows, offset, .cp)];
+        return start.byte + utf8.cpToByte(self.bytes[start.byte..], offset - start.cp);
+    }
+
+    fn rowEnd(self: IndexedText, row: usize) CodepointOffset {
+        return if (row + 1 < self.rows.len) self.rows[row + 1].cp - 1 else self.widths.len;
+    }
+
+    pub fn offsetAtGrid(self: IndexedText, want_row: GridCoordinate, col: GridCoordinate) CodepointOffset {
+        const row = @min(want_row, self.rows.len - 1);
+        const start = self.rows[row].cp;
+        const end = self.rowEnd(row);
+        var column: GridCoordinate = 0;
+        for (self.widths[start..end], start..) |width, cp| {
+            column += width;
+            if (width != 0 and col < column) return cp;
+        }
+        return end;
+    }
+
+    pub fn extentsCells(self: IndexedText, start_cp: CodepointOffset, end_cp: CodepointOffset) GridRect {
+        const start = @min(start_cp, self.widths.len);
+        const row = findRow(self.rows, start, .cp);
+        const row_end = self.rowEnd(row);
+        const end = @min(@max(start, end_cp), row_end);
+
+        var col: GridCoordinate = 0;
+        var cell_start: GridCoordinate = 0;
+        for (self.widths[self.rows[row].cp..start]) |width| {
+            if (width != 0) cell_start = col;
+            col += width;
+        }
+        if (start < row_end and self.widths[start] == 0) col = cell_start;
+
+        var width_cols: GridCoordinate = 0;
+        for (self.widths[start..end]) |width| width_cols += width;
+        return .{ .row = @intCast(row), .col = col, .width_cols = @max(1, width_cols) };
+    }
+
+    pub fn contentsAt(self: IndexedText, offset: CodepointOffset, granularity: Granularity) Contents {
+        const cp = @min(offset, self.widths.len);
+        const row = findRow(self.rows, cp, .cp);
+        const start = self.rows[row];
+        const end: RowStart = if (row + 1 < self.rows.len)
+            self.rows[row + 1]
+        else
+            .{ .byte = self.bytes.len, .cp = self.widths.len };
+        const bytes = self.bytes[start.byte..end.byte];
+        if (granularity == .line) return .{ .start_cp = start.cp, .end_cp = end.cp, .bytes = bytes };
+
+        var out = contentsAtOffset(bytes, end.cp - start.cp, cp - start.cp, utf8.cpToByte(bytes, cp - start.cp), granularity);
+        out.start_cp += start.cp;
+        out.end_cp += start.cp;
+        return out;
+    }
 };
 
 /// The start of `row`, or null when the snapshot has fewer rows.
@@ -369,8 +530,16 @@ pub fn contentsAt(
 ) Contents {
     const text_cp_count = utf8.cpCount(text);
     const off_cp = @min(offset_cp, text_cp_count);
-    const off_byte = utf8.cpToByte(text, off_cp);
+    return contentsAtOffset(text, text_cp_count, off_cp, utf8.cpToByte(text, off_cp), granularity);
+}
 
+fn contentsAtOffset(
+    text: []const u8,
+    text_cp_count: CodepointOffset,
+    off_cp: CodepointOffset,
+    off_byte: ByteOffset,
+    granularity: Granularity,
+) Contents {
     switch (granularity) {
         .character => {
             if (off_cp >= text_cp_count) return .{
@@ -431,6 +600,35 @@ pub fn contentsAt(
 
 const testing = std.testing;
 
+fn testDiffText(bytes: []const u8, rows: []RowStart) DiffText {
+    rows[0] = .{ .byte = 0, .cp = 0 };
+    var len: usize = 1;
+    var cp: usize = 0;
+    var byte: usize = 0;
+    while (byte < bytes.len) {
+        const c = bytes[byte];
+        byte += utf8.cpLen(c);
+        cp += 1;
+        if (c == '\n') {
+            rows[len] = .{ .byte = byte, .cp = cp };
+            len += 1;
+        }
+    }
+    return .{ .bytes = bytes, .rows = rows[0..len], .cp_count = cp };
+}
+
+fn testChooseDiff(a: []const u8, b: []const u8) Diff {
+    var old_rows: [32]RowStart = undefined;
+    var new_rows: [32]RowStart = undefined;
+    return chooseDiff(testDiffText(a, &old_rows), testDiffText(b, &new_rows));
+}
+
+fn testScrollK(a: []const u8, b: []const u8) ByteOffset {
+    var old_rows: [32]RowStart = undefined;
+    var new_rows: [32]RowStart = undefined;
+    return scrollK(testDiffText(a, &old_rows), testDiffText(b, &new_rows), 0);
+}
+
 // Two characters that share their first two bytes.
 const box_v = "\u{2502}"; // BOX DRAWINGS LIGHT VERTICAL
 const box_t = "\u{251C}"; // BOX DRAWINGS LIGHT VERTICAL AND RIGHT
@@ -488,33 +686,33 @@ test "diff: prefix and suffix never overlap" {
 test "diff: scrollK detects a whole-line shift" {
     const old_text = "line1\nline2\nline3\n";
     const new_text = "line2\nline3\nline4\n";
-    try testing.expectEqual(6, scrollK(old_text, new_text));
+    try testing.expectEqual(6, testScrollK(old_text, new_text));
 }
 
 test "diff: scrollK rejects a trailing-newline-only match" {
     const old_text = "abc\n";
     const new_text = "abz\n";
-    try testing.expectEqual(0, scrollK(old_text, new_text));
+    try testing.expectEqual(0, testScrollK(old_text, new_text));
 }
 
 test "diff: scrollK returns 0 with no newline or no match" {
-    try testing.expectEqual(0, scrollK("", "anything"));
-    try testing.expectEqual(0, scrollK("no newlines", "still none"));
-    try testing.expectEqual(0, scrollK("a\nb\n", "totally different"));
+    try testing.expectEqual(0, testScrollK("", "anything"));
+    try testing.expectEqual(0, testScrollK("no newlines", "still none"));
+    try testing.expectEqual(0, testScrollK("a\nb\n", "totally different"));
 }
 
 test "diff: scrollK detects a downward shift with the arguments swapped" {
     const old_text = "line1\nline2\nline3\n";
     const new_text = "line0\nline1\nline2\n";
 
-    try testing.expectEqual(0, scrollK(old_text, new_text));
-    try testing.expectEqual(6, scrollK(new_text, old_text));
+    try testing.expectEqual(0, testScrollK(old_text, new_text));
+    try testing.expectEqual(6, testScrollK(new_text, old_text));
 }
 
 test "diff: choose prefers a shift over replacing the viewport" {
     const old_text = "line1\nline2\nline3\n";
     const new_text = "line2\nline3\nline4\n";
-    try testing.expectEqual(Diff{ .shift_up = 6 }, chooseDiff(old_text, new_text));
+    try testing.expectEqual(Diff{ .shift_up = 6 }, testChooseDiff(old_text, new_text));
 }
 
 test "diff: choose reports scrolling back as a downward shift" {
@@ -526,13 +724,13 @@ test "diff: choose reports scrolling back as a downward shift" {
     const down_total = 6 + (old_text.len - (new_text.len - 6));
     try testing.expect(down_total < ps_total);
 
-    try testing.expectEqual(Diff{ .shift_down = 6 }, chooseDiff(old_text, new_text));
+    try testing.expectEqual(Diff{ .shift_down = 6 }, testChooseDiff(old_text, new_text));
 }
 
 test "diff: choose handles a multi-line scroll back" {
     const old_text = "c\nd\ne\nf\n";
     const new_text = "a\nb\nc\nd\n";
-    try testing.expectEqual(Diff{ .shift_down = 4 }, chooseDiff(old_text, new_text));
+    try testing.expectEqual(Diff{ .shift_down = 4 }, testChooseDiff(old_text, new_text));
 }
 
 test "diff: choose keeps typing echo as a replacement" {
@@ -541,21 +739,21 @@ test "diff: choose keeps typing echo as a replacement" {
     const old_text = "$ \n$ \n$ ";
     const new_text = "$ \n$ \n$ x";
 
-    const diff = chooseDiff(old_text, new_text);
+    const diff = testChooseDiff(old_text, new_text);
     try testing.expect(diff == .replace);
     try testing.expectEqual(8, diff.replace.prefix_len);
     try testing.expectEqual(0, diff.replace.suffix_len);
 }
 
 test "diff: choose says nothing for identical snapshots" {
-    try testing.expectEqual(Diff.none, chooseDiff("a\nb\n", "a\nb\n"));
-    try testing.expectEqual(Diff.none, chooseDiff("", ""));
+    try testing.expectEqual(Diff.none, testChooseDiff("a\nb\n", "a\nb\n"));
+    try testing.expectEqual(Diff.none, testChooseDiff("", ""));
 }
 
 test "diff: choose survives a viewport with no overlap at all" {
     const old_text = "a\nb\nc\n";
     const new_text = "x\ny\nz\n";
-    const diff = chooseDiff(old_text, new_text);
+    const diff = testChooseDiff(old_text, new_text);
     try testing.expect(diff == .replace);
 }
 
@@ -563,13 +761,13 @@ test "diff: shift offsets stay on codepoint boundaries" {
     const old_text = "héllo\n日本語\nend\n";
     const new_text = "日本語\nend\ntail\n";
 
-    const diff = chooseDiff(old_text, new_text);
+    const diff = testChooseDiff(old_text, new_text);
     try testing.expect(diff == .shift_up);
     const k = diff.shift_up;
     try testing.expect(std.unicode.utf8ValidateSlice(old_text[0..k]));
     try testing.expect(std.unicode.utf8ValidateSlice(old_text[k..]));
 
-    const back = chooseDiff(new_text, old_text);
+    const back = testChooseDiff(new_text, old_text);
     try testing.expect(back == .shift_down);
     const j = back.shift_down;
     try testing.expect(std.unicode.utf8ValidateSlice(old_text[0..j]));
@@ -581,7 +779,7 @@ test "diff: a downward shift describes a reachable edit" {
     const old_text = "line1\nline2\nline3\n";
     const new_text = "line0\nline1\nline2\n";
 
-    const diff = chooseDiff(old_text, new_text);
+    const diff = testChooseDiff(old_text, new_text);
     const j = diff.shift_down;
     const kept = new_text.len - j;
     try testing.expect(kept <= old_text.len);
@@ -598,7 +796,7 @@ test "diff: an upward shift describes a reachable edit" {
     const old_text = "line1\nline2\nline3\n";
     const new_text = "line2\nline3\nline4\n";
 
-    const diff = chooseDiff(old_text, new_text);
+    const diff = testChooseDiff(old_text, new_text);
     const k = diff.shift_up;
 
     var buf: [64]u8 = undefined;
@@ -607,6 +805,18 @@ test "diff: an upward shift describes a reachable edit" {
         new_text[old_text.len - k ..],
     });
     try testing.expectEqualStrings(new_text, rebuilt);
+}
+
+test "diff: repeated rows fall back to a shorter partial-tail match" {
+    const old = "x\nwrong\nrow\nrow\nro";
+    const new = "row\nrow\nraaaaaaaaaaaaaaaaa";
+    try testing.expectEqual("x\nwrong\nrow\n".len, testScrollK(old, new));
+    try testing.expectEqual(Diff{ .shift_up = "x\nwrong\nrow\n".len }, testChooseDiff(old, new));
+}
+
+test "diff: ties favor replace, then shift up" {
+    try testing.expectEqual(Diff{ .replace = .{ .prefix_len = 0, .suffix_len = 1 } }, testChooseDiff("ab\nc", "c\nxc"));
+    try testing.expectEqual(Diff{ .shift_up = 2 }, testChooseDiff("a\nb", "b\na"));
 }
 
 test "grid: rowColToCp counts codepoints, not bytes" {
@@ -882,6 +1092,38 @@ test "contents: every granularity yields valid UTF-8 on multi-byte text" {
     }
 }
 
+test "indexed queries agree with scanning on wide, combining, blank and final rows" {
+    const bytes = "e\u{0301}日 x\n\n  ß\n";
+    const widths: []const u8 = &.{ 1, 0, 2, 1, 1, 0, 0, 1, 1, 1, 0 };
+    var rows: [4]RowStart = undefined;
+    const text: IndexedText = .{
+        .bytes = bytes,
+        .widths = widths,
+        .rows = testDiffText(bytes, &rows).rows,
+    };
+    const cell_widths: CellWidths = .{ .per_cp = widths };
+    for (0..text.rows.len + 2) |r| {
+        for (0..8) |c| {
+            const row: GridCoordinate = @intCast(r);
+            const col: GridCoordinate = @intCast(c);
+            try testing.expectEqual(offsetAtGrid(bytes, cell_widths, row, col), text.offsetAtGrid(row, col));
+        }
+    }
+    for (0..widths.len + 2) |start| {
+        try testing.expectEqual(utf8.cpToByte(bytes, start), text.cpToByte(start));
+        for (0..widths.len + 2) |end| {
+            try testing.expectEqual(extentsCells(bytes, cell_widths, start, end), text.extentsCells(start, end));
+        }
+        for ([_]Granularity{ .character, .word, .line }) |granularity| {
+            const expected = contentsAt(bytes, start, granularity);
+            const actual = text.contentsAt(start, granularity);
+            try testing.expectEqual(expected.start_cp, actual.start_cp);
+            try testing.expectEqual(expected.end_cp, actual.end_cp);
+            try testing.expectEqualStrings(expected.bytes, actual.bytes);
+        }
+    }
+}
+
 /// The AT client's copy of our text. A client applies our remove and
 /// insert events to its copy instead of reading the text again, so the
 /// events must turn the old text into exactly the new text.
@@ -933,8 +1175,7 @@ const EventModel = struct {
     }
 };
 
-/// Apply the events for `chooseDiff(old, new)` to a copy of `old`. Must
-/// match `textChange` in `apprt/gtk/class/surface_a11y.zig`.
+/// Apply the same events GTK sends to a copy of the old text.
 fn replayDiff(
     alloc: std.mem.Allocator,
     old_text: []const u8,
@@ -943,51 +1184,11 @@ fn replayDiff(
     var model = try EventModel.init(alloc, old_text);
     errdefer model.deinit(alloc);
 
-    switch (chooseDiff(old_text, new_text)) {
-        .none => {},
-
-        .shift_up => |k| {
-            const removed_cp = utf8.cpCount(old_text[0..k]);
-            const tail_cp = utf8.cpCount(old_text[k..]);
-            const new_end_cp = utf8.cpCount(new_text);
-            try model.remove(alloc, 0, removed_cp);
-            if (new_end_cp > tail_cp) {
-                try model.insert(alloc, tail_cp, new_end_cp, new_text);
-            }
-        },
-
-        .shift_down => |j| {
-            const kept = new_text.len - j;
-            const kept_cp = utf8.cpCount(old_text[0..kept]);
-            const old_end_cp = utf8.cpCount(old_text);
-            const inserted_cp = utf8.cpCount(new_text[0..j]);
-            if (old_end_cp > kept_cp) {
-                try model.remove(alloc, kept_cp, old_end_cp);
-            }
-            try model.insert(alloc, 0, inserted_cp, new_text);
-        },
-
-        .replace => |ps| {
-            const p = ps.prefix_len;
-            const s = ps.suffix_len;
-            const start_cp = utf8.cpCount(old_text[0..p]);
-            if (old_text.len - p - s != 0) {
-                try model.remove(
-                    alloc,
-                    start_cp,
-                    utf8.cpCount(old_text[0 .. old_text.len - s]),
-                );
-            }
-            if (new_text.len - p - s != 0) {
-                try model.insert(
-                    alloc,
-                    start_cp,
-                    utf8.cpCount(new_text[0 .. new_text.len - s]),
-                    new_text,
-                );
-            }
-        },
-    }
+    var old_rows: [32]RowStart = undefined;
+    var new_rows: [32]RowStart = undefined;
+    const change = textChange(testDiffText(old_text, &old_rows), testDiffText(new_text, &new_rows));
+    if (change.remove) |r| try model.remove(alloc, r[0], r[1]);
+    if (change.insert) |r| try model.insert(alloc, r[0], r[1], new_text);
 
     return model.buf;
 }
@@ -999,7 +1200,7 @@ fn expectRoundTrip(old_text: []const u8, new_text: []const u8) !void {
     testing.expectEqualStrings(new_text, got) catch |err| {
         std.debug.print(
             "round-trip failed\n  old: '{s}'\n  new: '{s}'\n  got: '{s}'\n  diff: {any}\n",
-            .{ old_text, new_text, got, chooseDiff(old_text, new_text) },
+            .{ old_text, new_text, got, testChooseDiff(old_text, new_text) },
         );
         return err;
     };
@@ -1024,7 +1225,35 @@ test "diff: events round-trip on the shapes we emit by name" {
     try expectRoundTrip(box_v ++ "a\n" ++ box_t ++ "b", box_t ++ "b\n" ++ box_v ++ "a");
 }
 
-test "diff: events round-trip over generated viewports" {
+test "diff: generated viewports match the original diff and replay the events" {
+    const reference = struct {
+        fn shift(old: []const u8, new: []const u8) ByteOffset {
+            var search: usize = 0;
+            while (std.mem.indexOfScalarPos(u8, old, search, '\n')) |i| {
+                const boundary = i + 1;
+                search = boundary;
+                const remainder = old.len - boundary;
+                if (remainder == 0 or remainder > new.len) continue;
+                if (std.mem.eql(u8, new[0..remainder], old[boundary..])) return boundary;
+            }
+            return 0;
+        }
+
+        fn choose(old: []const u8, new: []const u8) Diff {
+            const ps = prefixSuffix(old, new);
+            const ps_total = ps.cost(old.len, new.len);
+            const k = shift(old, new);
+            const up_total = if (k > 0) k + (new.len - (old.len - k)) else std.math.maxInt(usize);
+            const j = shift(new, old);
+            const down_total = if (j > 0) j + (old.len - (new.len - j)) else std.math.maxInt(usize);
+
+            if (k > 0 and up_total < ps_total and up_total <= down_total) return .{ .shift_up = k };
+            if (j > 0 and down_total < ps_total) return .{ .shift_down = j };
+            if (ps_total > 0) return .{ .replace = ps };
+            return .none;
+        }
+    };
+
     const alloc = testing.allocator;
     // Includes characters that share leading bytes, and a 4-byte one.
     const glyphs = [_][]const u8{ "a", "b", " ", "$", "é", "日", box_v, box_t, "😀" };
@@ -1122,6 +1351,10 @@ test "diff: events round-trip over generated viewports" {
             },
         }
 
-        try expectRoundTrip(old_text, buf_new.items);
+        const new_text = buf_new.items;
+        try testing.expectEqual(reference.shift(old_text, new_text), testScrollK(old_text, new_text));
+        try testing.expectEqual(reference.shift(new_text, old_text), testScrollK(new_text, old_text));
+        try testing.expectEqual(reference.choose(old_text, new_text), testChooseDiff(old_text, new_text));
+        try expectRoundTrip(old_text, new_text);
     }
 }
