@@ -92,6 +92,22 @@ const Node = struct {
 
     const Owned = enum { pool, heap };
 
+    fn mappingSize(self: *const Node) usize {
+        return switch (self.owned) {
+            .pool => PagePool.item_size,
+            .heap => self.metadata().memory.len,
+        };
+    }
+
+    /// Only a published compressed state proves that strict discard succeeded.
+    /// Darwin and Windows can leave the old contents readable after discard.
+    fn discardedMappingIsZero(self: *const Node) bool {
+        return (builtin.is_test or switch (builtin.target.os.tag) {
+            .linux, .freebsd => true,
+            else => false,
+        }) and self.isCompressed();
+    }
+
     /// The backing-memory representation currently stored by this node.
     pub const Storage = enum { resident, compressed };
 
@@ -443,6 +459,9 @@ page_size: usize,
 /// compress(.incremental) to work. More details on all that there and
 /// in the state struct.
 page_compression: IncrementalCompressionState = .{},
+
+/// Whole pages intersecting a viewport that does not follow the active area.
+compression_viewport: ?CompressionViewport = null,
 
 /// A node available for immediate reuse by createPage, bypassing the
 /// memory pool round trip. This is only set during column reflow
@@ -1006,6 +1025,7 @@ pub fn reset(self: *PageList) void {
 
     // Reset discards all scrollback, so there is nothing left to compress.
     self.page_compression.reset();
+    self.compression_viewport = null;
 
     // Begin a new whole-list validity epoch before rebuilding from the pools.
     // Every old reference now has a serial below the epoch and can be rejected
@@ -1334,6 +1354,8 @@ pub fn resize(self: *PageList, opts: Resize) Allocator.Error!void {
     // TODO(mitchellh): Deferred reflow on non-viewport/non-active pages.
     self.page_compression.reset();
     self.page_compression.markActivity();
+    self.compression_viewport = null;
+    defer self.refreshCompressionViewport();
 
     if (comptime std.debug.runtime_safety) {
         // Resize does not work with 0 values, this should be protected
@@ -3571,6 +3593,7 @@ pub fn scroll(self: *PageList, behavior: Scroll) void {
     // Special case no-scrollback mode to never allow scrolling.
     if (self.limits.bytes.explicit == 0) {
         self.viewport = .active;
+        self.refreshCompressionCursor();
         return;
     }
 
@@ -3580,6 +3603,7 @@ pub fn scroll(self: *PageList, behavior: Scroll) void {
     defer {
         self.page_compression.reset();
         self.page_compression.markActivity();
+        self.refreshCompressionViewport();
     }
 
     switch (behavior) {
@@ -3904,14 +3928,20 @@ pub fn scrollClear(self: *PageList) Allocator.Error!void {
 ///
 /// Every previously captured pointer-plus-serial pair for this node becomes
 /// invalid while new references can capture the new generation. This advances
-/// `node_revision` but not `page_serial_epoch`: only `reset` starts a new
-/// whole-list validity epoch.
+/// `node_revision` and repairs compression traversal but does not advance
+/// `page_serial_epoch`: only `reset` starts a new whole-list validity epoch.
 ///
 /// This also does not mutate the page, update tracked pins or viewport state,
 /// adjust row or memory accounting, mark cells dirty, or notify incremental
 /// compression. The surrounding operation remains responsible for all such
 /// bookkeeping required by its layout change.
 pub fn invalidateNodeLayout(self: *PageList, node: *List.Node) void {
+    self.renewNodeSerial(node);
+    if (self.compressionMutationCanPrecedeMarker(node)) self.recheckCompressionMarker();
+}
+
+fn renewNodeSerial(self: *PageList, node: *List.Node) void {
+    self.page_compression.forget(node);
     node.serial = self.page_serial;
     self.page_serial += 1;
     self.node_revision += 1;
@@ -3992,8 +4022,10 @@ pub fn compact(self: *PageList, node: *List.Node) Allocator.Error!?*List.Node {
     // Insert the new page and destroy the old one
     self.pages.insertBefore(node, new_node);
     self.unlinkNode(node);
+    self.replaceCompressionViewportNode(node, new_node);
     self.destroyNode(node);
     self.page_compression.markActivity();
+    if (self.compressionMutationCanPrecedeMarker(new_node)) self.recheckCompressionMarker();
 
     new_page.assertIntegrity();
     return new_node;
@@ -4070,7 +4102,7 @@ pub fn split(
     errdefer comptime unreachable;
 
     // Failable split work is complete; shortening the source changes its row range.
-    self.invalidateNodeLayout(original_node);
+    self.renewNodeSerial(original_node);
     self.page_compression.markActivity();
 
     // Move any tracked pins from the copied rows
@@ -4097,6 +4129,8 @@ pub fn split(
     target.page().dirty = page.dirty;
 
     self.pages.insertAfter(original_node, target);
+    if (self.compression_viewport != null or self.page_compression.marker != null)
+        self.refreshCompressionCursor();
 }
 
 /// This represents the state necessary to render a scrollbar for this
@@ -4277,7 +4311,10 @@ pub fn setMaxBytes(self: *PageList, max: ?usize) void {
 
     self.limits.set(.bytes, max);
     self.limits.enforce(self, .bytes, .reclaim);
-    if (self.limits.bytes.explicit == 0) self.viewport = .active;
+    if (self.limits.bytes.explicit == 0 and self.viewport != .active) {
+        self.viewport = .active;
+        self.refreshCompressionCursor();
+    }
 }
 
 /// Change the maximum number of physical scrollback rows at runtime. Null
@@ -4305,6 +4342,8 @@ pub fn grow(self: *PageList) Allocator.Error!?*List.Node {
 
     // Growing can move a complete page behind the active boundary.
     self.page_compression.markActivity();
+    var pruned = false;
+    defer if (pruned) self.refreshCompressionAfterPrefix();
 
     const last = self.pages.last.?;
     if (last.capacity().rows > last.rows()) {
@@ -4370,6 +4409,10 @@ pub fn grow(self: *PageList) Allocator.Error!?*List.Node {
         }
         self.node_revision += 1;
 
+        self.page_compression.forget(first);
+        if (self.page_compression.marker) |*marker| marker.end_row -= first.rows();
+        pruned = true;
+
         // If we have a pin viewport cache then we need to update it.
         if (self.viewport == .pin) viewport: {
             if (self.viewport_pin_row_offset) |*v| {
@@ -4421,12 +4464,13 @@ pub fn grow(self: *PageList) Allocator.Error!?*List.Node {
         // does when it recycles a page. Only the old layout's bytes can
         // be dirty, since every path that gives up a pool item zeroes
         // the bytes it used.
+        const already_zero = first.discardedMappingIsZero();
         const old_memory = first.restore(.discard).memory;
         assert(old_memory.len <= std_size);
         assert(layout.total_size <= std_size);
         const item: *align(std.heap.page_size_min) [std_size]u8 =
             @ptrCast(@alignCast(old_memory.ptr));
-        @memset(old_memory, 0);
+        if (!already_zero) @memset(old_memory, 0);
         if (comptime build_options.slow_runtime_safety) {
             // Check that the rest of the item is zero. verifyIntegrity
             // can't catch stale bytes because they look like page data.
@@ -5039,8 +5083,10 @@ pub fn increaseCapacity(
     // Insert this page and destroy the old page
     self.pages.insertBefore(node, new_node);
     self.unlinkNode(node);
+    self.replaceCompressionViewportNode(node, new_node);
     self.destroyNode(node);
     self.page_compression.markActivity();
+    if (self.compressionMutationCanPrecedeMarker(new_node)) self.recheckCompressionMarker();
 
     new_page.assertIntegrity();
     return new_node;
@@ -5383,6 +5429,7 @@ pub const PageAllocation = struct {
             }
         }
         destination.page_compression.markActivity();
+        destination.refreshCompressionCursor();
 
         destination.assertIntegrity();
         self.node = null;
@@ -5591,12 +5638,9 @@ const CompressionScratch = union(enum) {
 
 /// PageList-owned state for incremental compression.
 ///
-/// The position is stored as a page serial rather than a node pointer so it
-/// remains safe when PageList operations destroy, replace, or reuse nodes
-/// between steps. It also records the first serial which was unallocated at
-/// the prior step so new nodes before a valid marker restart safely. If the
-/// exact serial no longer exists in the cold prefix, the next step also
-/// restarts at the first page.
+/// The marker is the last inspected node. Unlinking it or changing its
+/// generation clears it before its address can be reused. Mutations repair
+/// its row offset and whether its prefix is still safe to skip.
 ///
 /// A completed pass is followed by another pass from the oldest cold page.
 /// Compression becomes idle only when that verification pass compresses no
@@ -5630,14 +5674,23 @@ const IncrementalCompressionState = struct {
     /// add extra state.
     activity_serial: u48 = 0,
 
-    /// Serial of the last page inspected by the traversal. This is
-    /// intentionally an implementation detail and is reset by PageList
-    /// operations which restart traversal progress.
-    last_serial: ?u64 = null,
+    marker: ?struct {
+        node: *List.Node,
+        end_row: usize,
+        /// A viewport covering the marker or a fresh, offscreen generation
+        /// before it prevents resuming. Further mutations may undo this.
+        blocked: bool = false,
+    } = null,
 
     /// First node serial which had not been allocated at the prior step. A
     /// node at or above this value before the saved marker requires a restart.
     next_serial: u64 = 0,
+
+    fn forget(self: *IncrementalCompressionState, node: *List.Node) void {
+        if (self.marker) |marker| {
+            if (marker.node == node) self.marker = null;
+        }
+    }
 
     /// Record activity without disturbing valid traversal progress.
     fn markActivity(self: *IncrementalCompressionState) void {
@@ -5664,52 +5717,135 @@ pub const IncrementalCompressionResult = enum {
     complete,
 };
 
+const CompressionViewport = struct {
+    first: Pin,
+    last: *List.Node,
+    rows_before_last: usize,
+
+    fn init(self: *const PageList) ?CompressionViewport {
+        if (self.viewport == .active) return null;
+
+        const first = self.getTopLeft(.viewport);
+        var last = first.node;
+        var rows: usize = last.rows();
+        const end = @as(usize, first.y) + self.rows;
+        // An erase can refresh the cursor before regrowing the active area.
+        while (rows < end) {
+            last = last.next orelse break;
+            rows += last.rows();
+        }
+        return .{ .first = first, .last = last, .rows_before_last = rows - last.rows() };
+    }
+};
+
+fn refreshCompressionViewport(self: *PageList) void {
+    self.compression_viewport = CompressionViewport.init(self);
+}
+
+/// Replacement preserves the row boundaries of the visible range.
+fn replaceCompressionViewportNode(self: *PageList, old: *List.Node, new: *List.Node) void {
+    if (self.compression_viewport) |*view| {
+        if (view.first.node == old) view.first.node = new;
+        if (view.last == old) view.last = new;
+    }
+}
+
+fn refreshCompressionCursor(self: *PageList) void {
+    self.refreshCompressionViewport();
+    self.recheckCompressionMarker();
+}
+
+/// A generation in the active suffix cannot precede a cold marker.
+fn compressionMutationCanPrecedeMarker(self: *const PageList, node: *List.Node) bool {
+    const marker = self.page_compression.marker orelse return false;
+    if (node == self.pages.last.?) return false;
+    return marker.end_row > self.total_rows -| self.rows or
+        !self.pinIsActive(.{ .node = node, .y = node.rows() - 1 });
+}
+
+/// When only the anchor can change, its identity and coordinates determine
+/// whether the visible range and the marker's eligibility need repair.
+fn compressionAnchorChanged(self: *const PageList) bool {
+    const old = self.compression_viewport;
+    if (self.viewport == .active) return old != null;
+    return if (old) |view| !view.first.eql(self.getTopLeft(.viewport)) else true;
+}
+
+/// A pure prefix removal cannot change the geometry of a surviving
+/// viewport. It can remove a generation that was blocking the marker.
+fn refreshCompressionAfterPrefix(self: *PageList) void {
+    if (self.compressionAnchorChanged()) {
+        self.refreshCompressionCursor();
+    } else if (self.page_compression.marker) |marker| {
+        if (marker.blocked) self.recheckCompressionMarker();
+    }
+}
+
+/// Repair a live marker after a layout mutation. A blocked marker is kept:
+/// the offending generation can disappear or move inside the viewport
+/// before the next compression step.
+fn recheckCompressionMarker(self: *PageList) void {
+    const state = &self.page_compression;
+    const marker = if (state.marker) |*marker| marker else return;
+    const viewport = self.compression_viewport;
+    var node = self.pages.first.?;
+    var end_row: usize = 0;
+    var visible = false;
+    var blocked = false;
+    while (true) : (node = node.next.?) {
+        end_row += node.rows();
+        if (viewport) |view| {
+            if (node == view.first.node) visible = true;
+        }
+        if (node == marker.node) break;
+        if (!visible and node.serial >= state.next_serial) blocked = true;
+        if (viewport) |view| {
+            if (node == view.last) visible = false;
+        }
+    }
+    marker.end_row = end_row;
+    marker.blocked = blocked or visible;
+}
+
 /// Iterate complete historical pages which do not intersect the viewport.
 ///
-/// All boundaries come from PageList pins and Page metadata. Advancing this
-/// iterator never restores a compressed page or reads its backing memory.
+/// Row accounting identifies the active boundary without traversing the
+/// active suffix. The viewport is skipped as one contiguous range.
 const CompressionIterator = struct {
     current: *List.Node,
-    active: *List.Node,
-    viewport_first: *List.Node,
-    viewport_last: *List.Node,
+    remaining: usize,
+    viewport: ?CompressionViewport,
 
     fn init(self: *const PageList) CompressionIterator {
         return .{
             .current = self.pages.first.?,
-            .active = self.getTopLeft(.active).node,
-            .viewport_first = self.getTopLeft(.viewport).node,
-            .viewport_last = self.getBottomRight(.viewport).?.node,
+            .remaining = self.total_rows - self.rows,
+            .viewport = self.compression_viewport,
         };
     }
 
     fn next(self: *CompressionIterator) ?*List.Node {
-        while (self.current != self.active) {
-            // The viewport is a contiguous node range. Once traversal reaches
-            // its first node, advance through the complete visible range and
-            // resume at the next offscreen page.
-            if (self.current == self.viewport_first) {
-                while (self.current != self.active and
-                    self.current != self.viewport_last)
-                {
-                    self.current = self.current.next.?;
+        if (self.done()) return null;
+        if (self.viewport) |view| {
+            if (self.current == view.first.node) {
+                const visible_rows = view.rows_before_last + view.last.rows();
+                if (visible_rows >= self.remaining) {
+                    self.remaining = 0;
+                    return null;
                 }
-
-                if (self.current == self.active) return null;
-                self.current = self.current.next.?;
-                continue;
+                self.remaining -= visible_rows;
+                self.current = view.last.next.?;
+                if (self.done()) return null;
             }
-
-            const node = self.current;
-            self.current = node.next.?;
-            return node;
         }
-
-        return null;
+        const node = self.current;
+        self.current = node.next.?;
+        self.remaining -= node.rows();
+        return node;
     }
 
     fn done(self: *const CompressionIterator) bool {
-        return self.current == self.active;
+        return self.current.rows() > self.remaining;
     }
 };
 
@@ -5786,39 +5922,24 @@ fn compressIncremental(self: *PageList) IncrementalCompressionResult {
         return .unsupported;
     }
 
-    // Find the node following the exact continuation marker within the cold
-    // prefix. A missing marker means the list changed between steps, so begin
-    // again at the current first page. This lookup does not touch page memory.
     var it: CompressionIterator = .init(self);
-    if (state.last_serial) |last_serial| continuation: {
-        while (it.next()) |node| {
-            // A newly allocated or replacement node appeared before the
-            // marker. Restart immediately so that node cannot be skipped.
-            if (node.serial >= state.next_serial) break;
-
-            // Not a match? Keep looking
-            if (node.serial != last_serial) continue;
-
-            // Match! The iterator already points to the next offscreen node.
-            break :continuation;
+    const history = it.remaining;
+    if (state.marker) |marker| {
+        if (!marker.blocked and marker.end_row <= history) {
+            it.current = marker.node.next.?;
+            it.remaining -= marker.end_row;
+        } else {
+            state.marker = null;
         }
-
-        // Not found or otherwise invalid. Reset
-        state.last_serial = null;
-        it = .init(self);
     }
-
-    // Keep track of our next_serial
     state.next_serial = self.page_serial;
 
     // We cap the number of pages we look at to do our best to
     // time-bound the incremental compression.
-    var inspected_pages: usize = 0;
-    while (inspected_pages < incremental_compression_max_inspected) {
+    var last: *List.Node = undefined;
+    for (0..incremental_compression_max_inspected) |_| {
         const node = it.next() orelse break;
-
-        state.last_serial = node.serial;
-        inspected_pages += 1;
+        last = node;
 
         // If this page is already compressed, ignore it.
         if (node.isCompressed()) continue;
@@ -5830,7 +5951,10 @@ fn compressIncremental(self: *PageList) IncrementalCompressionResult {
     }
 
     // If we didn't reach our active node, then we still have work to do.
-    if (!it.done()) return .pending;
+    if (!it.done()) {
+        state.marker = .{ .node = last, .end_row = history - it.remaining };
+        return .pending;
+    }
 
     // We reached our active node. So we're done, except that we always
     // do one pass after the first success so we can recompress nodes that
@@ -5957,6 +6081,7 @@ fn compressPage(self: *PageList, node: *List.Node) bool {
 /// responsible for accounting for the removed rows. This function only
 /// updates `page_size` (byte accounting), not row accounting.
 fn destroyNode(self: *PageList, node: *List.Node) void {
+    self.page_compression.forget(node);
     destroyNodeExt(&self.pool, node, &self.page_size, .reclaim);
 }
 
@@ -5981,16 +6106,9 @@ fn destroyNodeExt(
     total_size: ?*usize,
     mode: DestroyMode,
 ) void {
+    if (total_size) |v| v.* -= node.mappingSize();
+    const already_zero = mode == .retain and node.discardedMappingIsZero();
     const page = node.restore(.discard);
-
-    // Update our accounting for page size. This must mirror what was
-    // added at creation time: a pool-owned page always accounts for a
-    // full pool item even if its layout is smaller, while a heap-owned
-    // page accounts for its exact memory length.
-    if (total_size) |v| v.* -= switch (node.owned) {
-        .pool => PagePool.item_size,
-        .heap => page.memory.len,
-    };
 
     switch (node.owned) {
         .pool => {
@@ -6026,7 +6144,7 @@ fn destroyNodeExt(
                         item,
                         page.memory.len,
                     ),
-                    .retain => @memset(page.memory, 0),
+                    .retain => if (!already_zero) @memset(page.memory, 0),
                 }
                 pool.pages.destroy(item);
             }
@@ -6147,6 +6265,8 @@ pub fn eraseRow(
 ) !void {
     defer self.assertIntegrity();
     const pn = self.pin(pt).?;
+    const recheck = self.compressionMutationCanPrecedeMarker(pn.node);
+    defer if (recheck or self.compressionAnchorChanged()) self.refreshCompressionCursor();
 
     var node = pn.node;
     var page = node.page();
@@ -6161,7 +6281,7 @@ pub fn eraseRow(
     // The rotate operation turns e.g. [ 0 1 2 3 ] in to [ 1 2 3 0 ], which
     // works perfectly to move all of our elements where they belong.
     // Rotating rows changes which logical row cached coordinates identify.
-    self.invalidateNodeLayout(node);
+    self.renewNodeSerial(node);
     fastmem.rotateOnce(Row, rows[pn.y..node.rows()]);
 
     // We adjust the tracked pins in this page, moving up any that were below
@@ -6221,7 +6341,7 @@ pub fn eraseRow(
         rows = next_rows;
 
         // Rotating this page moves every cached row coordinate up by one.
-        self.invalidateNodeLayout(node);
+        self.renewNodeSerial(node);
         fastmem.rotateOnce(Row, rows[0..node.rows()]);
 
         // Mark the whole page as dirty.
@@ -6267,6 +6387,8 @@ pub fn eraseRowBounded(
     // this function are for where it differs from eraseRow.
 
     const pn = self.pin(pt).?;
+    const recheck = self.compressionMutationCanPrecedeMarker(pn.node);
+    defer if (recheck or self.compressionAnchorChanged()) self.refreshCompressionCursor();
 
     var node: *List.Node = pn.node;
     var page = node.page();
@@ -6282,7 +6404,7 @@ pub fn eraseRowBounded(
     // and update our pins.
     if (node.rows() - pn.y > limit) {
         // Rotating this bounded region changes its cached row coordinates.
-        self.invalidateNodeLayout(node);
+        self.renewNodeSerial(node);
         page.resetRow(&rows[pn.y]);
         fastmem.rotateOnce(Row, rows[pn.y..][0 .. limit + 1]);
 
@@ -6326,7 +6448,7 @@ pub fn eraseRowBounded(
     }
 
     // Rotating this suffix changes which logical row its coordinates identify.
-    self.invalidateNodeLayout(node);
+    self.renewNodeSerial(node);
     fastmem.rotateOnce(Row, rows[pn.y..node.rows()]);
 
     // Mark the whole page as dirty.
@@ -6394,7 +6516,7 @@ pub fn eraseRowBounded(
         const shifted_limit = limit - shifted;
         if (node.rows() > shifted_limit) {
             // Rotating this bounded prefix changes its cached row coordinates.
-            self.invalidateNodeLayout(node);
+            self.renewNodeSerial(node);
             page.resetRow(&rows[0]);
             fastmem.rotateOnce(Row, rows[0 .. shifted_limit + 1]);
 
@@ -6431,7 +6553,7 @@ pub fn eraseRowBounded(
         }
 
         // Rotating the whole page moves every cached row coordinate up by one.
-        self.invalidateNodeLayout(node);
+        self.renewNodeSerial(node);
         fastmem.rotateOnce(Row, rows[0..node.rows()]);
 
         // Mark the whole page as dirty.
@@ -6502,6 +6624,7 @@ fn eraseRows(
     bl_pt: ?point.Point,
 ) void {
     defer self.assertIntegrity();
+    defer self.refreshCompressionCursor();
     self.page_compression.markActivity();
 
     // The count of rows that was erased.
@@ -6515,9 +6638,22 @@ fn eraseRows(
     // "back" here is in terms of scrollback, but actually the front of the
     // linked list.
     var it = self.pageIterator(.right_down, tl_pt, bl_pt);
-    while (it.next()) |chunk| {
-        // If the chunk is a full page, deinit thit page and remove it from
-        // the linked list.
+    var next = it.next();
+
+    if (discard) {
+        // History is a prefix. Any partial chunk is the first retained page.
+        var retained = self.pages.first.?;
+        while (next) |chunk| {
+            if (!chunk.fullPage()) break;
+            erased += chunk.end;
+            retained = chunk.node.next.?;
+            next = it.next();
+        }
+        self.erasePrefix(retained, erased, if (next) |chunk| chunk.end else 0, .reclaim);
+    }
+
+    while (next) |chunk| : (next = it.next()) {
+        // A whole chunk removes the page from the list.
         if (chunk.fullPage()) {
             // A rare special case is that we're deleting everything
             // in our linked list. erasePage requires at least one other
@@ -6525,7 +6661,7 @@ fn eraseRows(
             // size which will let us grow our active area back.
             if (chunk.node.next == null and chunk.node.prev == null) {
                 // Reinitializing the sole page invalidates every coordinate in it.
-                self.invalidateNodeLayout(chunk.node);
+                self.renewNodeSerial(chunk.node);
                 const page = chunk.node.page();
                 erased += page.size.rows;
                 page.reinit();
@@ -6534,15 +6670,12 @@ fn eraseRows(
             }
 
             erased += chunk.node.rows();
-            if (discard) for (self.tracked_pins.keys()) |p| {
-                if (p.node == chunk.node) self.markPinGarbage(p);
-            };
             self.erasePage(chunk.node, .reclaim);
             continue;
         }
 
         // Moving the retained suffix changes every captured row coordinate.
-        self.invalidateNodeLayout(chunk.node);
+        self.renewNodeSerial(chunk.node);
 
         // We are modifying our chunk so make sure it is in a good state.
         const page = chunk.node.page();
@@ -6575,17 +6708,15 @@ fn eraseRows(
 
         // Update any tracked pins to shift their y. If it was in the erased
         // row then we move it to the top of this page.
-        const pin_keys = self.tracked_pins.keys();
-        for (pin_keys) |p| {
+        if (!discard) for (self.tracked_pins.keys()) |p| {
             if (p.node != chunk.node) continue;
             if (p.y >= chunk.end) {
                 p.y -= chunk.end;
             } else {
                 p.y = 0;
                 p.x = 0;
-                if (discard) self.markPinGarbage(p);
             }
-        }
+        };
 
         // Our new size is the amount we scrolled
         page.size.rows = @intCast(scroll_amount);
@@ -6597,7 +6728,10 @@ fn eraseRows(
 
     // If we deleted active, we need to regrow because one of our invariants
     // is that we always have full active space.
-    if (tl_pt == .active) {
+    if (!discard and erased > 0) {
+        // Regrowth can itself prune a prefix. Give it current offsets and
+        // viewport anchors even though the active area is temporarily short.
+        self.refreshCompressionCursor();
         for (0..erased) |_| _ = self.grow() catch |err| {
             // If this fails its a pretty big issue actually... but I don't
             // want to turn this function into an error-returning function
@@ -6610,6 +6744,52 @@ fn eraseRows(
 
     // If we have a pinned viewport, we need to adjust for active area.
     self.fixupViewport(erased);
+}
+
+/// Discard every page before `retained`, remapping pins as if each page
+/// had been erased individually. `partial_rows` rows of the retained page
+/// will also be removed by the caller. The caller owns row accounting.
+fn erasePrefix(
+    self: *PageList,
+    retained: *List.Node,
+    removed_rows: usize,
+    partial_rows: size.CellCountInt,
+    mode: DestroyMode,
+) void {
+    const first = self.pages.first.?;
+    if (first == retained and partial_rows == 0) return;
+
+    // Keep detached nodes alive until their pins have been remapped. A
+    // self-link distinguishes them from every node that remains live.
+    var node = first;
+    while (node != retained) : (node = node.next.?) {
+        self.page_compression.forget(node);
+        node.prev = node;
+    }
+    if (self.page_compression.marker) |*marker| marker.end_row -= removed_rows;
+    if (first != retained) self.node_revision += 1;
+    self.pages.first = retained;
+    retained.prev = null;
+    for (self.tracked_pins.keys()) |p| {
+        if (p.node.prev == p.node) {
+            p.node = retained;
+        } else if (p.node != retained or partial_rows == 0) {
+            continue;
+        } else if (p.y >= partial_rows) {
+            p.y -= partial_rows;
+            continue;
+        }
+        p.x = 0;
+        p.y = 0;
+        self.markPinGarbage(p);
+    }
+
+    node = first;
+    while (node != retained) {
+        const removed = node;
+        node = removed.next.?;
+        destroyNodeExt(&self.pool, removed, &self.page_size, mode);
+    }
 }
 
 /// Erase a single page, freeing all its resources. The page must be
@@ -6641,6 +6821,7 @@ fn erasePage(self: *PageList, node: *List.Node, mode: DestroyMode) void {
     }
 
     // Remove the page from the linked list
+    self.page_compression.forget(node);
     self.unlinkNode(node);
     destroyNodeExt(&self.pool, node, &self.page_size, mode);
 }
@@ -8088,39 +8269,29 @@ const Limits = struct {
         // its active area. It has no scrollback to prune.
         if (pagelist.total_rows <= pagelist.rows) return;
 
-        // Accumulate the row delta so viewport offsets are fixed up once
-        // after all eligible pages have been removed.
-        var removed: usize = 0;
-        while (self.exceeded(pagelist, key)) {
-            const first = pagelist.pages.first.?;
-
-            // The page containing the active top may also contain history. Keep
-            // that boundary page whole even if its history exceeds the heuristic.
-            if (first == pagelist.getTopLeft(.active).node) break;
-
-            if (removed == 0) pagelist.page_compression.markActivity();
-
-            const first_rows = first.rows();
-
-            // Automatic pruning invalidates the content represented by pins in
-            // the removed page. erasePage remaps them to the next page below but
-            // only the enforcing caller knows that their original content is gone,
-            // so mark them as garbage here.
-            for (pagelist.tracked_pins.keys()) |p| {
-                if (p.node == first) pagelist.markPinGarbage(p);
-            }
-
-            // erasePage updates the list, pin targets, and byte accounting.
-            // Row accounting belongs to the caller because erasePage is also used
-            // by paths that already adjusted total_rows.
-            pagelist.erasePage(first, mode);
-            pagelist.total_rows -= first_rows;
-            removed += first_rows;
+        const max_size = self.max(key);
+        const history = pagelist.total_rows - pagelist.rows;
+        var history_left = history;
+        var bytes_left = pagelist.page_size;
+        var retained = pagelist.pages.first.?;
+        while (switch (key) {
+            .bytes => bytes_left > max_size,
+            .lines => history_left > max_size,
+        }) {
+            const node_rows = retained.rows();
+            if (node_rows > history_left) break;
+            history_left -= node_rows;
+            if (key == .bytes) bytes_left -= retained.mappingSize();
+            retained = retained.next.?;
         }
 
-        // Reconcile viewport mode and cached row offsets with the combined prefix
-        // removal only after every page and pin points into the final list.
-        if (removed > 0) pagelist.fixupViewport(removed);
+        if (retained == pagelist.pages.first.?) return;
+        pagelist.page_compression.markActivity();
+        const removed = history - history_left;
+        pagelist.erasePrefix(retained, removed, 0, mode);
+        pagelist.total_rows -= removed;
+        pagelist.fixupViewport(removed);
+        pagelist.refreshCompressionAfterPrefix();
     }
 
     /// Returns the minimum valid "max size" for a given number of rows and cols
@@ -9443,7 +9614,7 @@ test "PageList incremental compression skips visible history" {
     try testing.expect(second.isCompressed());
     try testing.expect(!s.page_compression.flags.did_compress);
     try testing.expect(!s.page_compression.flags.verifying);
-    try testing.expectEqual(@as(?u64, null), s.page_compression.last_serial);
+    try testing.expect(s.page_compression.marker == null);
     try testing.expectEqual(@as(u64, 0), s.page_compression.next_serial);
 }
 
@@ -9459,7 +9630,7 @@ test "PageList owns incremental compression state" {
             .verifying = true,
         },
         .activity_serial = 42,
-        .last_serial = 42,
+        .marker = .{ .node = s.pages.first.?, .end_row = s.total_rows },
         .next_serial = 43,
     };
 
@@ -9521,30 +9692,21 @@ test "PageList owns incremental compression state" {
     );
 }
 
-test "PageList replacements preserve compression continuation and mark activity" {
+test "PageList active-suffix replacements preserve compression continuation and mark activity" {
     const testing = std.testing;
 
     var s = try init(testing.allocator, .{ .cols = 80, .rows = 24 });
     defer s.deinit();
+    try s.growColdPagesForTest(2);
+    _ = s.compress(.incremental);
 
-    const state: IncrementalCompressionState = .{
-        .flags = .{ .verifying = true },
-        .activity_serial = 42,
-        .last_serial = 7,
-        .next_serial = 8,
-    };
-    const expected: IncrementalCompressionState = .{
-        .flags = .{ .verifying = true },
-        .activity_serial = 43,
-        .last_serial = 7,
-        .next_serial = 8,
-    };
-
-    s.page_compression = state;
-    const replacement = try s.increaseCapacity(s.pages.first.?, null);
+    const original = s.page_compression;
+    var expected = original;
+    expected.markActivity();
+    const replacement = try s.increaseCapacity(s.pages.last.?, null);
     try testing.expectEqual(expected, s.page_compression);
 
-    s.page_compression = state;
+    expected.markActivity();
     _ = (try s.compact(replacement)).?;
     try testing.expectEqual(expected, s.page_compression);
 }
@@ -9573,14 +9735,14 @@ test "PageList incremental compression bounds inspected pages" {
     const first = s.compress(.incremental);
     try testing.expectEqual(IncrementalCompressionResult.pending, first);
     try testing.expectEqual(
-        expected_last.serial,
-        s.page_compression.last_serial.?,
+        expected_last,
+        s.page_compression.marker.?.node,
     );
 
     const second = s.compress(.incremental);
     try testing.expectEqual(IncrementalCompressionResult.pending, second);
     try testing.expect(s.page_compression.flags.verifying);
-    try testing.expect(s.page_compression.last_serial == null);
+    try testing.expect(s.page_compression.marker == null);
 
     // The verification pass is bounded independently, too.
     try testing.expectEqual(
@@ -9821,11 +9983,9 @@ test "PageList partial erase restarts compression before continuation" {
 
     var marker = first;
     for (1..incremental_compression_max_inspected) |_| marker = marker.next.?;
-    s.page_compression = .{
-        .flags = .{ .verifying = true },
-        .last_serial = marker.serial,
-        .next_serial = s.page_serial,
-    };
+    _ = s.compress(.incremental);
+    try testing.expectEqual(marker, s.page_compression.marker.?.node);
+    s.page_compression.flags.verifying = true;
 
     const activity = s.page_compression.activity_serial;
     s.eraseHistory(.{ .history = .{ .y = 0 } });
@@ -10016,8 +10176,8 @@ test "PageList incremental compression keeps progress after tail growth" {
     const first = s.compress(.incremental);
     try testing.expectEqual(IncrementalCompressionResult.pending, first);
     try testing.expectEqual(
-        expected_last.serial,
-        s.page_compression.last_serial.?,
+        expected_last,
+        s.page_compression.marker.?.node,
     );
 
     // Allocate a new page at the active tail between steps. It is after the
@@ -10027,6 +10187,197 @@ test "PageList incremental compression keeps progress after tail growth" {
     const continued = s.compress(.incremental);
     try testing.expectEqual(IncrementalCompressionResult.pending, continued);
     try testing.expect(s.page_compression.flags.verifying);
+}
+
+test "PageList live compression cursor matches the serial walk under mutations" {
+    const testing = std.testing;
+    const Oracle = struct {
+        last_serial: ?u64 = null,
+        next_serial: u64 = 0,
+        verifying: bool = false,
+        did_compress: bool = false,
+
+        const Walk = struct {
+            current: *List.Node,
+            active: *List.Node,
+            first_visible: *List.Node,
+            last_visible: *List.Node,
+
+            fn init(list: *const PageList) @This() {
+                return .{
+                    .current = list.pages.first.?,
+                    .active = list.getTopLeft(.active).node,
+                    .first_visible = list.getTopLeft(.viewport).node,
+                    .last_visible = list.getBottomRight(.viewport).?.node,
+                };
+            }
+
+            fn next(self: *@This()) ?*List.Node {
+                while (self.current != self.active) {
+                    if (self.current == self.first_visible) {
+                        while (self.current != self.active and
+                            self.current != self.last_visible)
+                            self.current = self.current.next.?;
+                        if (self.current == self.active) return null;
+                        self.current = self.current.next.?;
+                        continue;
+                    }
+                    const node = self.current;
+                    self.current = node.next.?;
+                    return node;
+                }
+                return null;
+            }
+        };
+
+        fn step(self: *@This(), list: *PageList) IncrementalCompressionResult {
+            var it: Walk = .init(list);
+            if (self.last_serial) |serial| resume_walk: {
+                while (it.next()) |node| {
+                    if (node.serial >= self.next_serial) break;
+                    if (node.serial == serial) break :resume_walk;
+                }
+                self.last_serial = null;
+                it = .init(list);
+            }
+            self.next_serial = list.page_serial;
+            for (0..incremental_compression_max_inspected) |_| {
+                const node = it.next() orelse break;
+                self.last_serial = node.serial;
+                if (node.isCompressed()) continue;
+                if (list.compressPage(node)) self.did_compress = true;
+                break;
+            }
+            if (it.current != it.active) return .pending;
+            if (!self.verifying or self.did_compress) {
+                self.* = .{ .verifying = true };
+                return .pending;
+            }
+            self.* = .{};
+            return .complete;
+        }
+    };
+
+    const opts: Options = .{ .cols = 80, .rows = 24, .max_size = 12 * PagePool.item_size };
+    var actual = try init(testing.allocator, opts);
+    defer actual.deinit();
+    var reference = try init(testing.allocator, opts);
+    defer reference.deinit();
+
+    const lists = [_]*PageList{ &actual, &reference };
+    var pins: [lists.len]*Pin = undefined;
+    for (lists, &pins) |list, *tracked| {
+        try list.growColdPagesForTest(10);
+        tracked.* = try list.trackPin(list.getTopLeft(.history));
+        _ = list.compress(.full);
+    }
+
+    var oracle: Oracle = .{};
+    var prng: std.Random.DefaultPrng = .init(0xC01D_5C01);
+    const random = prng.random();
+    for (0..300) |_| {
+        const history = actual.total_rows - actual.rows;
+        switch (random.uintLessThan(u8, 16)) {
+            0...3 => {
+                const growth = random.uintLessThan(usize, actual.pages.last.?.capacity().rows);
+                for (lists) |list| try list.growRows(growth);
+            },
+            4 => {
+                const row = random.uintLessThan(usize, actual.total_rows);
+                for (lists) |list| list.scroll(.{ .row = row });
+                oracle = .{};
+            },
+            5 => {
+                const rows = 1 + random.uintLessThan(size.CellCountInt, 130);
+                for (lists) |list| try list.resize(.{ .rows = rows });
+                oracle = .{};
+            },
+            6 => if (history > 0) {
+                const y: size.CellCountInt = @intCast(random.uintLessThan(usize, history));
+                for (lists) |list| list.eraseHistory(.{ .history = .{ .y = y } });
+            },
+            7 => {
+                const y = random.uintLessThan(size.CellCountInt, actual.rows);
+                for (lists) |list| try list.eraseRowBounded(.{ .active = .{ .y = y } }, 0);
+            },
+            8 => {
+                const y: size.CellCountInt = @intCast(random.uintLessThan(usize, actual.total_rows));
+                for (lists) |list| {
+                    const p = list.pin(.{ .screen = .{ .y = y } }).?;
+                    if (p.y != 0) try list.split(p);
+                }
+            },
+            9 => {
+                const y: size.CellCountInt = @intCast(random.uintLessThan(usize, actual.total_rows));
+                for (lists) |list| {
+                    const p = list.pin(.{ .screen = .{ .y = y } }).?;
+                    _ = p.node.page();
+                }
+            },
+            10 => {
+                const max = (3 + @as(usize, random.uintLessThan(u8, 10))) * PagePool.item_size;
+                for (lists) |list| list.setMaxBytes(max);
+            },
+            else => {
+                try testing.expectEqual(oracle.step(&reference), actual.compress(.incremental));
+                try testing.expectEqual(
+                    oracle.last_serial,
+                    if (actual.page_compression.marker) |marker| marker.node.serial else null,
+                );
+            },
+        }
+
+        try testing.expectEqual(reference.total_rows, actual.total_rows);
+        try testing.expectEqual(reference.memoryStats(), actual.memoryStats());
+        try testing.expectEqual(pins[1].node.serial, pins[0].node.serial);
+        try testing.expectEqual(pins[1].y, pins[0].y);
+        try testing.expectEqual(pins[1].x, pins[0].x);
+        try testing.expectEqual(pins[1].garbage, pins[0].garbage);
+        const expected_view = reference.getTopLeft(.viewport);
+        const actual_view = actual.getTopLeft(.viewport);
+        try testing.expectEqual(expected_view.node.serial, actual_view.node.serial);
+        try testing.expectEqual(expected_view.y, actual_view.y);
+
+        var node = actual.pages.first;
+        var reference_node = reference.pages.first;
+        while (node) |page_node| : (node = page_node.next) {
+            const expected = reference_node.?;
+            try testing.expectEqual(expected.serial, page_node.serial);
+            try testing.expectEqual(expected.storage(), page_node.storage());
+            reference_node = expected.next;
+        }
+        try testing.expect(reference_node == null);
+    }
+}
+
+test "PageList history erase remaps prefix and partial-page pins together" {
+    const testing = std.testing;
+    var list = try init(testing.allocator, .{ .cols = 80, .rows = 24 });
+    defer list.deinit();
+    try list.growColdPagesForTest(4);
+
+    const first = list.pages.first.?;
+    const second = first.next.?;
+    const third = second.next.?;
+    const removed_a = try list.trackPin(.{ .node = first, .y = 1, .x = 2 });
+    const removed_b = try list.trackPin(.{ .node = second, .y = 2, .x = 3 });
+    const removed_c = try list.trackPin(.{ .node = third, .y = 1, .x = 4 });
+    const retained = try list.trackPin(.{ .node = third, .y = 3, .x = 5 });
+    const cut = first.rows() + second.rows() + 2;
+
+    list.scroll(.{ .pin = removed_b.* });
+    _ = list.compress(.full);
+    list.eraseHistory(.{ .history = .{ .y = cut } });
+
+    try testing.expectEqual(third, list.pages.first.?);
+    for ([_]*Pin{ removed_a, removed_b, removed_c }) |p| {
+        try testing.expect(p.garbage);
+        try testing.expect(p.eql(.{ .node = third }));
+    }
+    try testing.expect(!retained.garbage);
+    try testing.expect(retained.eql(.{ .node = third, .x = 5 }));
+    try testing.expect(!list.viewport_pin.garbage);
+    try testing.expectEqual(third, list.getTopLeft(.viewport).node);
 }
 
 test "PageList memory usage" {
@@ -10657,6 +11008,10 @@ test "PageList prune reuses malformed compressed page memory" {
     try testing.expect(!first.isCompressed());
     try testing.expectEqual(@as(size.CellCountInt, 1), first.rows());
     first.page().assertIntegrity();
+
+    var fresh = try init(testing.allocator, .{ .cols = 80, .rows = 1 });
+    defer fresh.deinit();
+    try testing.expectEqualSlices(u8, fresh.pages.first.?.page().memory, first.page().memory);
 }
 
 test "PageList" {

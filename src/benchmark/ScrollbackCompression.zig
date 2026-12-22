@@ -29,6 +29,10 @@
 //!   `compress(.drain)`. It drains the candidate-bounded steps and final
 //!   no-work verification pass in the timed region, making cursor and repeated
 //!   traversal overhead directly comparable with `compress`.
+//! * `verify` prepares compressed history, then drains the incremental
+//!   pass `--loops` times without restoring pages between passes.
+//! * `resume` fills the byte-limited history and compresses it during setup,
+//!   then grows the PageList by one page of rows to measure eviction and reuse.
 //! * `restore` compresses cold history during setup, outside the timed region,
 //!   then visits every fully historical node through `Node.page`. That public
 //!   content-access boundary transparently restores compressed nodes.
@@ -100,8 +104,12 @@ pub const Options = struct {
 
     /// Pre-generated VT corpus. `-` reads stdin, although a regular file is
     /// strongly recommended so comparisons can reuse identical input bytes.
-    /// When unset, every mode operates on the initial empty terminal.
+    /// When unset, resume fills the history with blank rows; other modes
+    /// operate on the initial empty terminal.
     data: ?[]const u8 = null,
+
+    /// Number of incremental drains performed in verify mode.
+    loops: u32 = 1,
 
     pub fn deinit(self: *Options) void {
         if (self._arena) |arena| arena.deinit();
@@ -118,6 +126,12 @@ pub const Mode = enum {
 
     /// Compress every eligible page through bounded resumable steps.
     incremental,
+
+    /// Verify an already compressed history through incremental steps.
+    verify,
+
+    /// Grow a byte-limited PageList after compressing its history.
+    @"resume",
 
     /// Restore pages compressed outside the timed region.
     restore,
@@ -155,6 +169,8 @@ pub fn benchmark(self: *ScrollbackCompression) Benchmark {
             .noop => stepNoop,
             .compress => stepCompress,
             .incremental => stepIncremental,
+            .verify => stepVerify,
+            .@"resume" => stepResume,
             .restore => stepRestore,
             .report => stepReport,
         },
@@ -162,9 +178,8 @@ pub fn benchmark(self: *ScrollbackCompression) Benchmark {
     });
 }
 
-/// Reset the terminal and consume the complete VT corpus before timing starts.
-/// Restore mode also prepares its compressed representation here so its timed
-/// step contains decoding and mapping writes, but not encoding.
+/// Load the terminal and prepare each mode's starting representation
+/// outside its timed region.
 fn setup(ptr: *anyopaque) Benchmark.Error!void {
     const self: *ScrollbackCompression = @ptrCast(@alignCast(ptr));
     self.terminal.fullReset();
@@ -174,9 +189,27 @@ fn setup(ptr: *anyopaque) Benchmark.Error!void {
         return error.BenchmarkFailed;
     };
 
-    if (self.opts.mode == .restore) {
-        _ = self.pages().compress(.full);
+    switch (self.opts.mode) {
+        .restore, .verify => _ = self.pages().compress(.full),
+        .@"resume" => self.prepareResume() catch |err| {
+            log.warn("failed to prepare scrollback eviction benchmark err={}", .{err});
+            return error.BenchmarkFailed;
+        },
+        else => {},
     }
+}
+
+fn prepareResume(self: *ScrollbackCompression) !void {
+    const page_list = self.pages();
+    page_list.scroll(.active);
+    const first_serial = page_list.pages.first.?.serial;
+    while (page_list.pages.first.?.serial == first_serial) _ = try page_list.grow();
+
+    // Align the timed input to the next allocation, after byte-limit evictions
+    // have begun. Growing the remaining tail rows cannot allocate a page.
+    const last = page_list.pages.last.?;
+    for (last.rows()..last.capacity().rows) |_| _ = try page_list.grow();
+    _ = page_list.compress(.full);
 }
 
 /// Feed the corpus in the same 64 KiB chunks used by the real IO thread and
@@ -223,6 +256,26 @@ fn stepIncremental(ptr: *anyopaque) Benchmark.Error!void {
     const self: *ScrollbackCompression = @ptrCast(@alignCast(ptr));
     _ = self.pages().compress(.drain);
     std.mem.doNotOptimizeAway(&self.terminal);
+}
+
+fn stepVerify(ptr: *anyopaque) Benchmark.Error!void {
+    const self: *ScrollbackCompression = @ptrCast(@alignCast(ptr));
+    const page_list = self.pages();
+    for (0..self.opts.loops) |_| {
+        _ = page_list.compress(.drain);
+        std.mem.doNotOptimizeAway(page_list);
+    }
+}
+
+fn stepResume(ptr: *anyopaque) Benchmark.Error!void {
+    const self: *ScrollbackCompression = @ptrCast(@alignCast(ptr));
+    const page_list = self.pages();
+    const rows = page_list.pages.last.?.capacity().rows;
+    for (0..rows) |_| _ = page_list.grow() catch |err| {
+        log.warn("failed to grow the scrollback benchmark err={}", .{err});
+        return error.BenchmarkFailed;
+    };
+    std.mem.doNotOptimizeAway(page_list);
 }
 
 fn stepRestore(ptr: *anyopaque) Benchmark.Error!void {
@@ -315,6 +368,27 @@ test "ScrollbackCompression restores cold terminal pages" {
         compressed.compressed_pages,
         recompressed.compressed_pages,
     );
+}
+
+test "ScrollbackCompression resume recycles compressed pages" {
+    const testing = std.testing;
+    const impl: *ScrollbackCompression = try .create(testing.allocator, .{
+        .mode = .@"resume",
+        .@"terminal-rows" = 4,
+        .@"terminal-cols" = 215,
+        .@"max-scrollback" = 1,
+    });
+    defer impl.destroy(testing.allocator);
+
+    try impl.prepareResume();
+    const first = impl.pages().pages.first.?;
+    try testing.expectEqual(.compressed, first.storage());
+    const serial = first.serial;
+
+    try stepResume(impl);
+    try testing.expectEqual(first, impl.pages().pages.last.?);
+    try testing.expect(first.serial != serial);
+    try testing.expectEqual(.resident, first.storage());
 }
 
 test "ScrollbackCompression drains incremental compression steps" {
