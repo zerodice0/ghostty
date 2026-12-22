@@ -10,6 +10,7 @@ const assert = @import("../quirks.zig").inlineAssert;
 const tripwire = @import("../tripwire.zig");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
+const fastmem = @import("../fastmem.zig");
 const simd = @import("../simd/main.zig");
 const unicode = @import("../unicode/main.zig");
 const uucode = @import("uucode");
@@ -3607,14 +3608,21 @@ pub fn scrollUp(self: *Terminal, count: usize) !void {
         const region_height = self.scrolling_region.bottom + 1;
         const adjusted_count = @min(count, region_height);
 
-        // TODO: Create an optimized version that can scroll N times
-        // This isn't critical because in most cases, scrollUp is used
-        // with count=1, but it's still a big optimization opportunity.
+        const screen = self.screens.active;
+        screen.cursorAbsolute(0, self.scrolling_region.bottom);
 
-        // Move our cursor to the bottom of the scroll region so we can
-        // use the cursorScrollAbove function to create scrollback
-        self.screens.active.cursorAbsolute(0, self.scrolling_region.bottom);
-        for (0..adjusted_count) |_| try self.screens.active.cursorScrollAbove();
+        if (screen.no_scrollback and adjusted_count > 1) {
+            const bottom = screen.cursor.page_pin.*;
+            const top = bottom.up(region_height - 1).?;
+            screen.cursorMarkDirty();
+            self.shiftLineRows(top, bottom, region_height, adjusted_count, .scroll_up, false) catch {
+                for (0..adjusted_count) |_| try screen.cursorScrollAbove();
+                return;
+            };
+            screen.finishCountedScrollUp(adjusted_count);
+        } else {
+            for (0..adjusted_count) |_| try screen.cursorScrollAbove();
+        }
         return;
     }
 
@@ -3752,45 +3760,28 @@ pub fn compress(
 /// Takes care of boundary conditions such as potentially split wide chars
 /// across scrolling region boundaries and orphaned spacer heads at line
 /// ends.
-fn rowWillBeShifted(
-    self: *Terminal,
+inline fn rowWillBeShifted(
     page: *Page,
     row: *Row,
+    left: usize,
+    right: usize,
+    repair_head: bool,
 ) void {
     const cells = row.cells.ptr(page.memory.ptr);
 
-    // With left or right margins, rows are only partly moved. If the
-    // region includes the rightmost column, any spacer heads need to
-    // become normal empty cells, since once we move them they no
-    // longer correspond with soft-wrapped wide characters.
-    //
-    // If it contains either of the 2 leftmost columns, then the wide
-    // characters in the first column which may be associated with a
-    // spacer head will be either moved or cleared, so we also need
-    // to turn the spacer heads in to empty cells in that case.
-    //
-    // A full-width shift moves whole rows, so spacer heads stay with
-    // their wide characters. rowClearWrap clears them where it breaks
-    // a wrap.
-    const left_right = self.scrolling_region.left > 0 or
-        self.scrolling_region.right < self.cols - 1;
-    if (left_right and (self.scrolling_region.right == self.cols - 1 or
-        self.scrolling_region.left < 2))
-    {
-        const end_cell: *Cell = &cells[page.size.cols - 1];
-        if (end_cell.wide == .spacer_head) {
-            end_cell.wide = .narrow;
-        }
+    // A partial shift may break the adjacency between a spacer head and
+    // a wide character in the first two columns of the following row.
+    if (repair_head) {
+        const end_cell = &cells[page.size.cols - 1];
+        if (end_cell.wide == .spacer_head) end_cell.wide = .narrow;
     }
 
-    // If the leftmost or rightmost cells of our scrolling region
-    // are parts of wide chars, we need to clear the cells' contents
-    // since they'd be split by the move.
-    const left_cell: *Cell = &cells[self.scrolling_region.left];
-    const right_cell: *Cell = &cells[self.scrolling_region.right];
+    // Only wide characters which straddle either margin need repair.
+    const left_cell = &cells[left];
+    const right_cell = &cells[right];
 
     if (left_cell.wide == .spacer_tail) {
-        const wide_cell: *Cell = &cells[self.scrolling_region.left - 1];
+        const wide_cell = &cells[left - 1];
         if (wide_cell.hasGrapheme()) {
             page.clearGrapheme(wide_cell);
             page.updateRowGraphemeFlag(row);
@@ -3801,7 +3792,7 @@ fn rowWillBeShifted(
     }
 
     if (right_cell.wide == .wide) {
-        const tail_cell: *Cell = &cells[self.scrolling_region.right + 1];
+        const tail_cell: *Cell = &cells[right + 1];
         if (right_cell.hasGrapheme()) {
             page.clearGrapheme(right_cell);
             page.updateRowGraphemeFlag(row);
@@ -3843,25 +3834,7 @@ inline fn rowClearWrapContinuation(pin: PageList.Pin) void {
     row.dirty = true;
 }
 
-/// Renew every live page generation in an inclusive range before a full-width
-/// line operation moves logical rows between their coordinates.
-fn invalidateFullWidthRowRange(
-    self: *Terminal,
-    first: *PageList.List.Node,
-    last: *PageList.List.Node,
-) void {
-    var node = first;
-    while (true) : (node = node.next.?) {
-        // Full-width line movement remaps cached row coordinates in this page.
-        self.screens.active.pages.invalidateNodeLayout(node);
-        if (node == last) break;
-    }
-}
-
-// TODO(qwerasd): `insertLines` and `deleteLines` are 99% identical,
-// the majority of their logic can (and should) be abstracted in to
-// a single shared helper function, probably on `Screen` not here.
-// I'm just too lazy to do that rn :p
+const LineShift = enum { insert, delete, scroll_up };
 
 /// Insert amount lines at the current cursor row. The contents of the line
 /// at the current cursor row and below (to the bottom-most line in the
@@ -3882,173 +3855,7 @@ fn invalidateFullWidthRowRange(
 ///
 /// Moves the cursor to the left margin.
 pub fn insertLines(self: *Terminal, count: usize) void {
-    // Rare, but happens
-    if (count == 0) return;
-
-    // If the cursor is outside the scroll region we do nothing.
-    if (self.screens.active.cursor.y < self.scrolling_region.top or
-        self.screens.active.cursor.y > self.scrolling_region.bottom or
-        self.screens.active.cursor.x < self.scrolling_region.left or
-        self.screens.active.cursor.x > self.scrolling_region.right) return;
-
-    if (comptime build_options.kitty_graphics) {
-        // Scrolling dirties the images because it updates their placements pins.
-        self.screens.active.kitty_images.markDirty();
-    }
-
-    // At the end we need to return the cursor to the row it started on.
-    const start_y = self.screens.active.cursor.y;
-    defer {
-        self.screens.active.cursorAbsolute(self.scrolling_region.left, start_y);
-
-        // Always unset pending wrap
-        self.screens.active.cursor.pending_wrap = false;
-    }
-
-    // We have a slower path if we have left or right scroll margins.
-    const left_right = self.scrolling_region.left > 0 or
-        self.scrolling_region.right < self.cols - 1;
-
-    // Remaining rows from our cursor to the bottom of the scroll region.
-    const rem = self.scrolling_region.bottom - self.screens.active.cursor.y + 1;
-
-    // We can only insert lines up to our remaining lines in the scroll
-    // region. So we take whichever is smaller.
-    const adjusted_count = @min(count, rem);
-
-    // Create a new tracked pin which we'll use to navigate the page list
-    // so that if we need to adjust capacity it will be properly tracked.
-    var cur_p = self.screens.active.pages.trackPin(
-        self.screens.active.cursor.page_pin.down(rem - 1).?,
-    ) catch |err| {
-        comptime assert(@TypeOf(err) == error{OutOfMemory});
-
-        // This error scenario means that our GPA is OOM. This is not a
-        // situation we can gracefully handle. We can't just ignore insertLines
-        // because it'll result in a corrupted screen. Ideally in the future
-        // we flag the state as broken and show an error message to the user.
-        // For now, we panic.
-        log.err("insertLines trackPin error err={}", .{err});
-        @panic("insertLines trackPin OOM");
-    };
-    defer self.screens.active.pages.untrackPin(cur_p);
-
-    // Partial-width margins edit cells in stable rows; full-width moves rows.
-    if (!left_right) self.invalidateFullWidthRowRange(
-        self.screens.active.cursor.page_pin.node,
-        cur_p.node,
-    );
-
-    // Our current y position relative to the cursor
-    var y: usize = rem;
-
-    // Traverse from the bottom up
-    while (y > 0) {
-        const cur_rac = cur_p.rowAndCell();
-        const cur_row: *Row = cur_rac.row;
-
-        // If this is one of the lines we need to shift, do so
-        if (y > adjusted_count) {
-            const off_p = cur_p.up(adjusted_count).?;
-            const off_rac = off_p.rowAndCell();
-            const off_row: *Row = off_rac.row;
-
-            self.rowWillBeShifted(cur_p.node.page(), cur_row);
-            self.rowWillBeShifted(off_p.node.page(), off_row);
-
-            const src_p = off_p;
-            const src_row = off_row;
-            const dst_p = cur_p;
-            const dst_row = cur_row;
-
-            // If our page doesn't match, then we need to do a copy from
-            // one page to another. This is the slow path.
-            if (src_p.node != dst_p.node) {
-                // The copy may replace or split the destination node
-                // to make room. Our pins are tracked, so they update
-                // automatically. We can discard the result because
-                // the remainder of this iteration only accesses rows
-                // through the pins.
-                _ = self.screens.active.clonePartialRowGrowCapacity(
-                    dst_p.node,
-                    dst_p.y,
-                    src_p.node.page(),
-                    src_row,
-                    self.scrolling_region.left,
-                    self.scrolling_region.right + 1,
-                );
-            } else {
-                if (!left_right) {
-                    // Swap the src/dst cells. This ensures that our dst gets the
-                    // proper shifted rows and src gets non-garbage cell data that
-                    // we can clear.
-                    const dst = dst_row.*;
-                    dst_row.* = src_row.*;
-                    src_row.* = dst;
-
-                    // Ensure what we did didn't corrupt the page
-                    cur_p.node.page().assertIntegrity();
-                } else {
-                    // Left/right scroll margins we have to
-                    // copy cells, which is much slower...
-                    const page = cur_p.node.page();
-                    page.moveCells(
-                        src_row,
-                        self.scrolling_region.left,
-                        dst_row,
-                        self.scrolling_region.left,
-                        (self.scrolling_region.right - self.scrolling_region.left) + 1,
-                    );
-                }
-            }
-        } else {
-            // Clear the cells for this row, it has been shifted.
-            self.rowWillBeShifted(cur_p.node.page(), cur_row);
-            const page = cur_p.node.page();
-            const cells = page.getCells(cur_row);
-            self.screens.active.clearCells(
-                page,
-                cur_row,
-                cells[self.scrolling_region.left .. self.scrolling_region.right + 1],
-            );
-
-            // With a full-width scroll region the entire row is a
-            // fresh blank row: reset the metadata so nothing (wrap
-            // state, semantic prompt) is retained from the row whose
-            // storage it recycles. With left/right margins the row
-            // keeps content outside the margins so the metadata is
-            // preserved, matching the shift case above.
-            if (!left_right) cur_row.reset();
-        }
-
-        // Mark the row as dirty
-        cur_p.markDirty();
-
-        // We have successfully processed a line.
-        y -= 1;
-        // Move our pin up to the next row.
-        if (cur_p.up(1)) |p| cur_p.* = p;
-    }
-
-    // Rows that moved together keep their soft wraps. A wrap can only
-    // break where the neighbor of a row changed.
-    if (!left_right) {
-        const top = self.screens.active.cursor.page_pin.*;
-
-        // The row above the cursor is now followed by a blank row.
-        if (top.up(1)) |p| rowClearWrap(p);
-
-        // The first moved row now follows a blank row.
-        if (adjusted_count < rem) rowClearWrapContinuation(
-            top.down(adjusted_count).?,
-        );
-
-        // The rows that followed the new bottom row were pushed out
-        // of the region, and the row below the region lost the row
-        // it followed.
-        rowClearWrap(top.down(rem - 1).?);
-        if (top.down(rem)) |p| rowClearWrapContinuation(p);
-    }
+    self.shiftLines(count, .insert);
 }
 
 /// Removes amount lines from the current cursor row down. The remaining lines
@@ -4068,166 +3875,194 @@ pub fn insertLines(self: *Terminal, count: usize) void {
 ///
 /// Moves the cursor to the left margin.
 pub fn deleteLines(self: *Terminal, count: usize) void {
-    // Rare, but happens
-    if (count == 0) return;
+    self.shiftLines(count, .delete);
+}
 
-    // If the cursor is outside the scroll region we do nothing.
-    if (self.screens.active.cursor.y < self.scrolling_region.top or
-        self.screens.active.cursor.y > self.scrolling_region.bottom or
-        self.screens.active.cursor.x < self.scrolling_region.left or
-        self.screens.active.cursor.x > self.scrolling_region.right) return;
+fn shiftLines(self: *Terminal, count: usize, comptime shift: LineShift) void {
+    const screen = self.screens.active;
+    const region = self.scrolling_region;
+    const start_y = screen.cursor.y;
+    if (count == 0 or start_y < region.top or start_y > region.bottom or
+        screen.cursor.x < region.left or screen.cursor.x > region.right) return;
 
-    if (comptime build_options.kitty_graphics) {
-        // Scrolling dirties the images because it updates their placements pins.
-        self.screens.active.kitty_images.markDirty();
-    }
-
-    // At the end we need to return the cursor to the row it started on.
-    const start_y = self.screens.active.cursor.y;
+    if (comptime build_options.kitty_graphics) screen.kitty_images.markDirty();
     defer {
-        self.screens.active.cursorAbsolute(self.scrolling_region.left, start_y);
-        // Always unset pending wrap
-        self.screens.active.cursor.pending_wrap = false;
+        screen.cursorAbsolute(region.left, start_y);
+        screen.cursor.pending_wrap = false;
     }
 
-    // We have a slower path if we have left or right scroll margins.
-    const left_right = self.scrolling_region.left > 0 or
-        self.scrolling_region.right < self.cols - 1;
-
-    // Remaining rows from our cursor to the bottom of the scroll region.
-    const rem = self.scrolling_region.bottom - self.screens.active.cursor.y + 1;
-
-    // We can only insert lines up to our remaining lines in the scroll
-    // region. So we take whichever is smaller.
-    const adjusted_count = @min(count, rem);
-
-    // Create a new tracked pin which we'll use to navigate the page list
-    // so that if we need to adjust capacity it will be properly tracked.
-    var cur_p = self.screens.active.pages.trackPin(
-        self.screens.active.cursor.page_pin.*,
-    ) catch |err| {
-        // See insertLines
-        comptime assert(@TypeOf(err) == error{OutOfMemory});
-        log.err("deleteLines trackPin error err={}", .{err});
-        @panic("deleteLines trackPin OOM");
+    const height: usize = region.bottom - start_y + 1;
+    const amount = @min(count, height);
+    const partial = region.left > 0 or region.right < self.cols - 1;
+    const first = screen.cursor.page_pin.*;
+    const last = first.down(height - 1).?;
+    self.shiftLineRows(first, last, height, amount, shift, partial) catch |err| {
+        log.err("{s} trackPin error err={}", .{ @tagName(shift), err });
+        @panic("line shift trackPin OOM");
     };
-    defer self.screens.active.pages.untrackPin(cur_p);
 
-    // Partial-width margins edit cells in stable rows; full-width moves rows.
-    if (!left_right) self.invalidateFullWidthRowRange(
-        cur_p.node,
-        cur_p.down(rem - 1).?.node,
-    );
-
-    // Our current y position relative to the cursor
-    var y: usize = 0;
-
-    // Traverse from the top down
-    while (y < rem) {
-        const cur_rac = cur_p.rowAndCell();
-        const cur_row: *Row = cur_rac.row;
-
-        // If this is one of the lines we need to shift, do so
-        if (y < rem - adjusted_count) {
-            const off_p = cur_p.down(adjusted_count).?;
-            const off_rac = off_p.rowAndCell();
-            const off_row: *Row = off_rac.row;
-
-            self.rowWillBeShifted(cur_p.node.page(), cur_row);
-            self.rowWillBeShifted(off_p.node.page(), off_row);
-
-            const src_p = off_p;
-            const src_row = off_row;
-            const dst_p = cur_p;
-            const dst_row = cur_row;
-
-            // If our page doesn't match, then we need to do a copy from
-            // one page to another. This is the slow path.
-            if (src_p.node != dst_p.node) {
-                // The copy may replace or split the destination node
-                // to make room. Our pins are tracked, so they update
-                // automatically. We can discard the result because
-                // the remainder of this iteration only accesses rows
-                // through the pins.
-                _ = self.screens.active.clonePartialRowGrowCapacity(
-                    dst_p.node,
-                    dst_p.y,
-                    src_p.node.page(),
-                    src_row,
-                    self.scrolling_region.left,
-                    self.scrolling_region.right + 1,
-                );
-            } else {
-                if (!left_right) {
-                    // Swap the src/dst cells. This ensures that our dst gets the
-                    // proper shifted rows and src gets non-garbage cell data that
-                    // we can clear.
-                    const dst = dst_row.*;
-                    dst_row.* = src_row.*;
-                    src_row.* = dst;
-
-                    // Ensure what we did didn't corrupt the page
-                    cur_p.node.page().assertIntegrity();
-                } else {
-                    // Left/right scroll margins we have to
-                    // copy cells, which is much slower...
-                    const page = cur_p.node.page();
-                    page.moveCells(
-                        src_row,
-                        self.scrolling_region.left,
-                        dst_row,
-                        self.scrolling_region.left,
-                        (self.scrolling_region.right - self.scrolling_region.left) + 1,
-                    );
-                }
-            }
-        } else {
-            // Clear the cells for this row, it's from out of bounds.
-            self.rowWillBeShifted(cur_p.node.page(), cur_row);
-            const page = cur_p.node.page();
-            const cells = page.getCells(cur_row);
-            self.screens.active.clearCells(
-                page,
-                cur_row,
-                cells[self.scrolling_region.left .. self.scrolling_region.right + 1],
-            );
-
-            // With a full-width scroll region the entire row is a
-            // fresh blank row: reset the metadata so nothing (wrap
-            // state, semantic prompt) is retained from the row whose
-            // storage it recycles. With left/right margins the row
-            // keeps content outside the margins so the metadata is
-            // preserved, matching the shift case above.
-            if (!left_right) cur_row.reset();
-        }
-
-        // Mark the row as dirty
-        cur_p.markDirty();
-
-        // We have successfully processed a line.
-        y += 1;
-        // Move our pin down to the next row.
-        if (cur_p.down(1)) |p| cur_p.* = p;
-    }
-
-    // Rows that moved together keep their soft wraps. A wrap can only
-    // break where the neighbor of a row changed.
-    if (!left_right) {
-        const top = self.screens.active.cursor.page_pin.*;
-
-        // The row above the cursor and the row now at the cursor
-        // were not adjacent before.
+    // Only the boundaries between groups of rows which moved together
+    // lose their wrap adjacency.
+    if (!partial) {
+        const top = screen.cursor.page_pin.*;
         if (top.up(1)) |p| rowClearWrap(p);
-        rowClearWrapContinuation(top);
-
-        // The last moved row is now followed by a blank row.
-        if (adjusted_count < rem) rowClearWrap(
-            top.down(rem - adjusted_count - 1).?,
-        );
-
-        // The row below the region now follows a blank row.
-        if (top.down(rem)) |p| rowClearWrapContinuation(p);
+        if (shift == .insert) {
+            if (amount < height) rowClearWrapContinuation(top.down(amount).?);
+            rowClearWrap(top.down(height - 1).?);
+        } else {
+            rowClearWrapContinuation(top);
+            if (amount < height) rowClearWrap(top.down(height - amount - 1).?);
+        }
+        if (top.down(height)) |p| rowClearWrapContinuation(p);
     }
+}
+
+fn shiftLineRows(
+    self: *Terminal,
+    first: PageList.Pin,
+    last: PageList.Pin,
+    height: usize,
+    amount: usize,
+    comptime shift: LineShift,
+    partial: bool,
+) Allocator.Error!void {
+    const screen = self.screens.active;
+    const left: usize = self.scrolling_region.left;
+    const end: usize = @as(usize, self.scrolling_region.right) + 1;
+    const repair_head = end == self.cols or left < 2;
+
+    var local = if (shift == .insert) last else first;
+    const tracked = first.node != last.node and amount < height;
+    const dst = if (tracked) try screen.pages.trackPin(local) else &local;
+    defer if (tracked) screen.pages.untrackPin(dst);
+
+    if (!partial) {
+        var node = first.node;
+        while (true) : (node = node.next.?) {
+            screen.pages.invalidateNodeLayout(node);
+            if (shift == .scroll_up) node.page().dirty = true;
+            if (node == last.node) break;
+        }
+    }
+
+    const moved = height - amount;
+    var done: usize = 0;
+    if (moved > 0) {
+        var src = advanceLineShift(shift, dst.*, amount);
+        while (done < moved) {
+            if (src.node == dst.node) {
+                // The source is ahead of the destination in traversal order,
+                // so it reaches the page boundary first.
+                const n = @min(moved - done, lineShiftPageRemaining(shift, src));
+                const page = dst.node.page();
+                const rows = page.rows.ptr(page.memory);
+                if (!partial) {
+                    const dst_start = lineShiftRunStart(shift, dst.y, n);
+                    const src_start = lineShiftRunStart(shift, src.y, n);
+                    const lo = @min(dst_start, src_start);
+                    const hi = @max(dst_start, src_start);
+                    if (amount > n) {
+                        // The two equal-sized runs are separated by rows
+                        // which this page-local shift does not touch.
+                        for (rows[lo..][0..n], rows[hi..][0..n]) |*a, *b| {
+                            std.mem.swap(Row, a, b);
+                        }
+                    } else {
+                        fastmem.rotate(
+                            Row,
+                            rows[lo .. hi + n],
+                            if (shift == .insert) n else amount,
+                        );
+                        if (shift != .scroll_up and amount > 1) {
+                            // Keep the recycled slots in per-row swap order
+                            // before any cross-page clone releases their cells.
+                            const remainder = n % amount;
+                            if (remainder != 0) {
+                                if (shift == .insert) {
+                                    fastmem.rotate(Row, rows[lo..][0..amount], amount - remainder);
+                                } else {
+                                    fastmem.rotate(Row, rows[lo + n ..][0..amount], remainder);
+                                }
+                            }
+                        }
+                    }
+
+                    if (shift != .scroll_up) {
+                        for (rows[dst_start..][0..n]) |*row| row.dirty = true;
+                    }
+                    page.assertIntegrity();
+                } else {
+                    for (0..n) |i| {
+                        const dst_y = if (shift == .insert) dst.y - i else dst.y + i;
+                        const src_y = if (shift == .insert) src.y - i else src.y + i;
+                        const dst_row = &rows[dst_y];
+                        const src_row = &rows[src_y];
+                        // A row first seen as a source reaches the destination
+                        // with both seams already repaired.
+                        if (done + i < amount) rowWillBeShifted(page, dst_row, left, end - 1, repair_head);
+                        rowWillBeShifted(page, src_row, left, end - 1, repair_head);
+                        page.shiftPartialRowCells(src_row, dst_row, left, end);
+                    }
+                }
+
+                done += n;
+                dst.* = advanceLineShift(shift, dst.*, n);
+                if (done < moved) src = advanceLineShift(shift, src, n);
+            } else {
+                const src_page = src.node.page();
+                const src_row = src_page.getRow(src.y);
+                if (partial) {
+                    if (done < amount) {
+                        const dst_page = dst.node.page();
+                        rowWillBeShifted(dst_page, dst_page.getRow(dst.y), left, end - 1, repair_head);
+                    }
+                    rowWillBeShifted(src_page, src_row, left, end - 1, repair_head);
+                }
+
+                // Only the destination can be replaced or split by the
+                // clone. Its tracked pin keeps the same row coordinate.
+                _ = screen.clonePartialRowGrowCapacity(dst.node, dst.y, src_page, src_row, left, end);
+                if (shift != .scroll_up) dst.markDirty();
+
+                done += 1;
+                dst.* = advanceLineShift(shift, dst.*, 1);
+                if (done < moved) src = advanceLineShift(shift, src, 1);
+            }
+        }
+    }
+
+    const blank = screen.blankCell();
+    while (done < height) {
+        const n = @min(height - done, lineShiftPageRemaining(shift, dst.*));
+        const page = dst.node.page();
+        const rows = page.rows.ptr(page.memory);
+        for (0..n) |i| {
+            const y = if (shift == .insert) dst.y - i else dst.y + i;
+            const row = &rows[y];
+            if (partial and done + i < amount) rowWillBeShifted(page, row, left, end - 1, repair_head);
+            page.clearCells(row, left, if (shift == .scroll_up) page.size.cols else end, blank);
+            if (partial) {
+                row.dirty = true;
+            } else {
+                row.reset();
+                if (shift == .scroll_up) row.blank = blank.isZero();
+            }
+        }
+        done += n;
+        if (done < height) dst.* = advanceLineShift(shift, dst.*, n);
+    }
+}
+
+inline fn advanceLineShift(comptime shift: LineShift, pin: PageList.Pin, n: usize) PageList.Pin {
+    return if (shift == .insert) pin.up(n).? else pin.down(n).?;
+}
+
+inline fn lineShiftPageRemaining(comptime shift: LineShift, pin: PageList.Pin) usize {
+    return if (shift == .insert) @as(usize, pin.y) + 1 else pin.node.rows() - pin.y;
+}
+
+inline fn lineShiftRunStart(comptime shift: LineShift, y: usize, n: usize) usize {
+    return if (shift == .insert) y + 1 - n else y;
 }
 
 /// Inserts spaces at current cursor position moving existing cell contents
@@ -9922,6 +9757,260 @@ test "Terminal: setLeftAndRightMargin mode 69 unset" {
         const str = try t.plainString(testing.allocator);
         defer testing.allocator.free(str);
         try testing.expectEqualStrings("\nABC\nDEF\nGHI", str);
+    }
+}
+
+test "Terminal: line shifts match per-row moves" {
+    const Selection = @import("Selection.zig");
+    const alloc = testing.allocator;
+    const Opt = struct {
+        const rows = 18;
+        const cols = 13;
+
+        fn setup(t: *Terminal, multi: bool, colored: bool) !void {
+            const s = t.screens.active;
+            if (multi) {
+                try s.pages.split(s.pages.pin(.{ .active = .{ .y = 6 } }).?);
+                try s.pages.split(s.pages.pin(.{ .active = .{ .y = 11 } }).?);
+            }
+
+            for (0..rows) |y| {
+                t.setCursorPos(y + 1, 4);
+                if (y % 5 == 0) try t.setAttribute(.{ .bold = {} });
+                if (y % 5 == 1) try s.startHyperlink("https://example.com", "scroll");
+                try t.print(@intCast('a' + y));
+                if (y % 2 == 0) s.cursorCellLeft(1).protected = true;
+                if (y % 5 == 1) s.endHyperlink();
+                if (y % 5 == 0) try t.setAttribute(.{ .unset = {} });
+                if (y % 5 == 2) try s.appendGrapheme(s.cursorCellLeft(1), 0x301);
+                if (comptime build_options.kitty_graphics) {
+                    if (y % 5 == 3) try t.print(kitty.graphics.unicode.placeholder);
+                }
+
+                if (y % 3 == 1) {
+                    t.setCursorPos(y + 1, 1);
+                    try t.print('界');
+                    if (y % 2 == 0) try s.appendGrapheme(s.cursorCellLeft(2), 0x301);
+                    t.setCursorPos(y + 1, cols - 1);
+                    try t.print('語');
+                    if (y % 2 == 1) try s.appendGrapheme(s.cursorCellLeft(1), 0x301);
+                } else if (y % 3 == 2) {
+                    const p = s.cursor.page_pin.*;
+                    const row = p.rowAndCell().row;
+                    row.wrap = true;
+                    p.node.page().getCells(row)[cols - 1].wide = .spacer_head;
+                }
+
+                const row = s.cursor.page_row;
+                row.wrap_continuation = y % 3 == 0;
+                row.semantic_prompt = switch (y % 5) {
+                    0 => .prompt,
+                    1 => .prompt_continuation,
+                    else => .none,
+                };
+            }
+
+            if (colored) try t.setAttribute(.{ .@"8_bg" = .blue });
+            try s.select(Selection.init(
+                s.pages.pin(.{ .active = .{ .x = 2, .y = 3 } }).?,
+                s.pages.pin(.{ .active = .{ .x = 6, .y = 13 } }).?,
+                false,
+            ));
+        }
+
+        fn oldSeam(t: *Terminal, p: *Page, row: *Row) void {
+            const left = t.scrolling_region.left;
+            const right = t.scrolling_region.right;
+            const cells = p.getCells(row);
+            if (right == t.cols - 1 or left < 2) {
+                const last = &cells[cells.len - 1];
+                if (last.wide == .spacer_head) last.wide = .narrow;
+            }
+            if (cells[left].wide == .spacer_tail) {
+                const head = &cells[left - 1];
+                if (head.hasGrapheme()) {
+                    p.clearGrapheme(head);
+                    p.updateRowGraphemeFlag(row);
+                }
+                head.content.codepoint = .{ .data = 0 };
+                head.wide = .narrow;
+                cells[left].wide = .narrow;
+            }
+            if (cells[right].wide == .wide) {
+                const head = &cells[right];
+                if (head.hasGrapheme()) {
+                    p.clearGrapheme(head);
+                    p.updateRowGraphemeFlag(row);
+                }
+                head.content.codepoint.data = 0;
+                head.wide = .narrow;
+                cells[right + 1].wide = .narrow;
+            }
+        }
+
+        fn oldShift(t: *Terminal, count: usize, shift: LineShift) !void {
+            const s = t.screens.active;
+            const r = t.scrolling_region;
+            const x = s.cursor.x;
+            const y = s.cursor.y;
+            if (shift == .scroll_up) {
+                const wrap = s.cursor.pending_wrap;
+                s.cursorAbsolute(0, rows - 1);
+                for (0..@min(count, rows)) |_| try s.cursorScrollAbove();
+                s.cursorAbsolute(x, y);
+                s.cursor.pending_wrap = wrap;
+                return;
+            }
+            if (count == 0 or y < r.top or y > r.bottom or x < r.left or x > r.right) return;
+            defer {
+                s.cursorAbsolute(r.left, y);
+                s.cursor.pending_wrap = false;
+            }
+            const partial = r.left != 0 or r.right != cols - 1;
+            const height = r.bottom - y + 1;
+            const amount = @min(count, height);
+            const end = r.right + 1;
+            const dst = try s.pages.trackPin(if (shift == .insert)
+                s.cursor.page_pin.down(height - 1).?
+            else
+                s.cursor.page_pin.*);
+            defer s.pages.untrackPin(dst);
+            for (0..height) |i| {
+                const dp = dst.node.page();
+                const dr = dp.getRow(dst.y);
+                if (partial) oldSeam(t, dp, dr);
+                if (i < height - amount) {
+                    const src = if (shift == .insert) dst.up(amount).? else dst.down(amount).?;
+                    const sp = src.node.page();
+                    const sr = sp.getRow(src.y);
+                    if (partial) oldSeam(t, sp, sr);
+                    if (src.node != dst.node) {
+                        _ = s.clonePartialRowGrowCapacity(dst.node, dst.y, sp, sr, r.left, end);
+                    } else if (partial) {
+                        dp.moveCells(sr, r.left, dr, r.left, end - r.left);
+                    } else {
+                        std.mem.swap(Row, sr, dr);
+                    }
+                } else {
+                    s.clearCells(dp, dr, dp.getCells(dr)[r.left..end]);
+                    if (!partial) dr.reset();
+                }
+                dst.markDirty();
+                if (i + 1 < height) dst.* = if (shift == .insert) dst.up(1).? else dst.down(1).?;
+            }
+
+            if (partial) return;
+            const top = s.cursor.page_pin.*;
+            if (top.up(1)) |p| rowClearWrap(p);
+            if (shift == .insert) {
+                if (amount < height) rowClearWrapContinuation(top.down(amount).?);
+                rowClearWrap(top.down(height - 1).?);
+            } else {
+                rowClearWrapContinuation(top);
+                if (amount < height) rowClearWrap(top.down(height - amount - 1).?);
+            }
+            if (top.down(height)) |p| rowClearWrapContinuation(p);
+        }
+
+        fn expectPin(a: *Screen, b: *Screen, p: PageList.Pin, q: PageList.Pin) !void {
+            try testing.expectEqual(a.pages.pointFromPin(.active, p), b.pages.pointFromPin(.active, q));
+            try testing.expectEqual(p.garbage, q.garbage);
+        }
+
+        fn expectEqual(a: *Screen, b: *Screen) !void {
+            try expectPin(a, b, a.cursor.page_pin.*, b.cursor.page_pin.*);
+            try expectPin(a, b, a.selection.?.start(), b.selection.?.start());
+            try expectPin(a, b, a.selection.?.end(), b.selection.?.end());
+            try testing.expectEqual(a.cursor.pending_wrap, b.cursor.pending_wrap);
+            for (0..rows) |y| {
+                const pt: point.Point = .{ .active = .{ .y = @intCast(y) } };
+                const p = a.pages.pin(pt).?;
+                const q = b.pages.pin(pt).?;
+                var pr = p.rowAndCell().row.*;
+                const qr = q.rowAndCell().row.*;
+                pr.cells = qr.cells;
+                try testing.expectEqual(pr.cval(), qr.cval());
+                try testing.expectEqual(p.isDirty(), q.isDirty());
+
+                const ap = p.node.page();
+                const bp = q.node.page();
+                for (p.cells(.all), q.cells(.all)) |*ac, *bc| {
+                    try testing.expectEqual(p.style(ac).bits(), q.style(bc).bits());
+                    var ac_value = ac.*;
+                    ac_value.style_id = bc.style_id;
+                    try testing.expectEqual(@as(u64, @bitCast(ac_value)), @as(u64, @bitCast(bc.*)));
+                    try testing.expectEqualSlices(u21, ap.lookupGrapheme(ac) orelse &.{}, bp.lookupGrapheme(bc) orelse &.{});
+                    if (ap.lookupHyperlink(ac)) |id| {
+                        const al = ap.hyperlink_set.get(ap.memory, id);
+                        const bl = bp.hyperlink_set.get(bp.memory, bp.lookupHyperlink(bc).?);
+                        try testing.expectEqualStrings(al.uri.slice(ap.memory), bl.uri.slice(bp.memory));
+                        try testing.expectEqualStrings(al.id.explicit.slice(ap.memory), bl.id.explicit.slice(bp.memory));
+                    } else {
+                        try testing.expect(bp.lookupHyperlink(bc) == null);
+                    }
+                }
+            }
+
+            for ([_]*Screen{ a, b }) |s| {
+                var node = s.pages.pages.first;
+                while (node) |n| : (node = n.next) try n.page().verifyIntegrity(testing.allocator);
+            }
+        }
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x59_17_23);
+    const rand = prng.random();
+    for ([_]bool{ false, true }) |multi| {
+        for ([_]LineShift{ .insert, .delete, .scroll_up }) |shift| {
+            for (0..12) |trial| {
+                var actual = try init(testing.io, alloc, .{ .rows = Opt.rows, .cols = Opt.cols, .max_scrollback_bytes = 0 });
+                defer actual.deinit(alloc);
+                var expected = try init(testing.io, alloc, .{ .rows = Opt.rows, .cols = Opt.cols, .max_scrollback_bytes = 0 });
+                defer expected.deinit(alloc);
+
+                const region: ScrollingRegion = if (shift == .scroll_up or trial < 2)
+                    .{ .top = 0, .bottom = Opt.rows - 1, .left = 0, .right = Opt.cols - 1 }
+                else
+                    .{
+                        .top = if (trial == 2) 0 else rand.uintAtMost(size.CellCountInt, 6),
+                        .bottom = if (trial == 2) Opt.rows - 1 else rand.intRangeAtMost(size.CellCountInt, 9, Opt.rows - 1),
+                        .left = if (trial == 2) 1 else rand.uintAtMost(size.CellCountInt, 4),
+                        .right = if (trial == 2) Opt.cols - 2 else rand.intRangeAtMost(size.CellCountInt, 6, Opt.cols - 1),
+                    };
+                const y = if (trial < 3 and shift != .scroll_up) 0 else rand.uintAtMost(size.CellCountInt, Opt.rows - 1);
+                const x = if (trial < 3) region.left else rand.uintAtMost(size.CellCountInt, Opt.cols - 1);
+                const count = switch (trial) {
+                    0, 2 => if (shift == .scroll_up) @as(usize, 2) else 1,
+                    1 => 7,
+                    3 => Opt.rows,
+                    else => rand.uintAtMost(usize, Opt.rows + 3),
+                };
+
+                for ([_]*Terminal{ &actual, &expected }) |t| {
+                    try Opt.setup(t, multi, trial % 2 == 1);
+                    t.scrolling_region = region;
+                    t.screens.active.cursorAbsolute(x, y);
+                    t.screens.active.cursor.pending_wrap = true;
+                    t.clearDirty();
+                }
+
+                const actual_screen = actual.screens.active;
+                const expected_screen = expected.screens.active;
+                const pt: point.Point = .{ .active = .{ .x = 8, .y = 16 } };
+                const ap = try actual_screen.pages.trackPin(actual_screen.pages.pin(pt).?);
+                defer actual_screen.pages.untrackPin(ap);
+                const ep = try expected_screen.pages.trackPin(expected_screen.pages.pin(pt).?);
+                defer expected_screen.pages.untrackPin(ep);
+                switch (shift) {
+                    .insert => actual.insertLines(count),
+                    .delete => actual.deleteLines(count),
+                    .scroll_up => try actual.scrollUp(count),
+                }
+                try Opt.oldShift(&expected, count, shift);
+                try Opt.expectPin(actual_screen, expected_screen, ap.*, ep.*);
+                try Opt.expectEqual(actual_screen, expected_screen);
+            }
+        }
     }
 }
 

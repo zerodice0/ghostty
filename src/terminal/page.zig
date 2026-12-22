@@ -1233,7 +1233,6 @@ pub const Page = struct {
         const src_cells = src_row.cells.ptr(self.memory)[src_left .. src_left + len];
         const dst_cells = dst_row.cells.ptr(self.memory)[dst_left .. dst_left + len];
 
-        // Clear our destination now matter what
         self.clearCells(dst_row, dst_left, dst_left + len, .{});
 
         // The source cells may have content.
@@ -1351,6 +1350,37 @@ pub const Page = struct {
         }
         fastmem.move(Cell, dst, src);
         @memset(cells[gap_start..][0..count], blank);
+    }
+
+    /// Shift a strip between rows. The caller will overwrite or erase the
+    /// source strip before it is read again. Both rows' seams are repaired.
+    pub inline fn shiftPartialRowCells(
+        self: *Page,
+        src_row: *Row,
+        dst_row: *Row,
+        left: usize,
+        end: usize,
+    ) void {
+        var dst = dst_row.*;
+        const src = src_row.*;
+        if (src.managedMemory() or dst.managedMemory() or
+            src.kitty_virtual_placeholder or end - left == self.size.cols)
+        {
+            self.moveCells(src_row, left, dst_row, left, end - left);
+            dst_row.dirty = true;
+            return;
+        }
+
+        fastmem.copy(
+            Cell,
+            dst.cells.ptr(self.memory)[left..end],
+            src.cells.ptr(self.memory)[left..end],
+        );
+
+        dst.blank = false;
+        dst.dirty = true;
+        dst.semantic_prompt = dst.semantic_prompt.combine(src.semantic_prompt);
+        dst_row.* = dst;
         self.assertIntegrity();
     }
 

@@ -48,6 +48,30 @@ pub inline fn rotateOnceR(comptime T: type, items: []T) void {
     items[0] = tmp;
 }
 
+/// Moves the first `amount` items to the end.
+pub inline fn rotate(comptime T: type, items: []T, amount: usize) void {
+    if (amount == 0 or amount == items.len) return;
+    if (amount == 1) return rotateOnce(T, items);
+    if (amount == items.len - 1) return rotateOnceR(T, items);
+    return rotateMany(T, items, amount);
+}
+
+fn rotateMany(comptime T: type, items: []T, amount: usize) void {
+    var scratch: [32]T = undefined;
+    const tail = items.len - amount;
+    if (amount <= tail and amount <= scratch.len) {
+        copy(T, scratch[0..amount], items[0..amount]);
+        move(T, items[0..tail], items[amount..]);
+        copy(T, items[tail..], scratch[0..amount]);
+    } else if (tail <= scratch.len) {
+        copy(T, scratch[0..tail], items[amount..]);
+        move(T, items[tail..], items[0..amount]);
+        copy(T, items[0..tail], scratch[0..tail]);
+    } else {
+        std.mem.rotate(T, items, amount);
+    }
+}
+
 /// Rotates a new item in to the end of a slice.
 /// The first item from the slice is removed and returned.
 ///
@@ -72,6 +96,18 @@ pub inline fn rotateInR(comptime T: type, items: []T, item: T) T {
     move(T, items[1..items.len], items[0 .. items.len - 1]);
     items[0] = item;
     return removed;
+}
+
+test "rotate matches standard rotation" {
+    var original: [97]u8 = undefined;
+    for (&original, 0..) |*item, i| item.* = @intCast(i);
+    for ([_]usize{ 0, 1, 2, 32, 33, 48, 64, 65, 95, 96, 97 }) |n| {
+        var expected = original;
+        var actual = original;
+        std.mem.rotate(u8, &expected, n);
+        rotate(u8, &actual, n);
+        try std.testing.expectEqualSlices(u8, &expected, &actual);
+    }
 }
 
 extern "c" fn memcpy(*anyopaque, *const anyopaque, usize) *anyopaque;

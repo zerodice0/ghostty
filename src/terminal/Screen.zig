@@ -1491,6 +1491,54 @@ fn cursorScrollRegionUpSlow(self: *Screen, limit: usize) !void {
     self.cursorRowFillBackground();
 }
 
+/// Finish an in-place full-screen scroll with the cursor at the bottom.
+pub fn finishCountedScrollUp(self: *Screen, count: usize) void {
+    assert(self.no_scrollback and self.cursor.y == self.pages.rows - 1);
+    assert(count > 1 and count <= self.pages.rows);
+    defer self.assertIntegrity();
+
+    const pages = &self.pages;
+    const cursor_pin = self.cursor.page_pin;
+    const top = cursor_pin.up(self.pages.rows - 1).?;
+    const single_page = top.node == cursor_pin.node;
+
+    // Erasing repeatedly saturates row-following pins at the active top
+    // without changing their columns. The cursor stays on the bottom.
+    for (pages.trackedPins()) |p| {
+        if (p == cursor_pin) continue;
+        if (p.node == top.node) {
+            if (p.y > top.y) p.y -= @intCast(@min(count, p.y - top.y));
+        } else if (!single_page) {
+            const pt = pages.pointFromPin(.active, p.*) orelse continue;
+            const new = p.up(@min(count, pt.active.y)).?;
+            p.node = new.node;
+            p.y = new.y;
+        }
+    }
+
+    pages.page_compression.activity_serial +%= @intCast(count);
+    pages.viewport_pin.garbage = false;
+    switch (pages.viewport) {
+        .active => {},
+        .top => if (pages.total_rows == pages.rows) {
+            pages.viewport = .active;
+        },
+        .pin => if (pages.pointFromPin(.active, pages.viewport_pin.*) != null) {
+            pages.viewport = .active;
+        } else if (pages.viewport_pin_row_offset) |*offset| {
+            if (offset.* < count) {
+                pages.viewport = .top;
+            } else {
+                offset.* -= count;
+            }
+        },
+    }
+
+    const rac = cursor_pin.rowAndCell();
+    self.cursor.page_row = rac.row;
+    self.cursor.page_cell = rac.cell;
+}
+
 /// Fill the blank cursor row exposed by scrolling with our
 /// background color, if we have one.
 fn cursorRowFillBackground(self: *Screen) void {
