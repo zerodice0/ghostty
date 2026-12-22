@@ -1155,6 +1155,10 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
 
         .renderer_health => |health| self.updateRendererHealth(health),
 
+        .accessibility_check => if (comptime @hasDecl(apprt.Surface, "checkAccessibility")) {
+            self.rt_surface.checkAccessibility();
+        },
+
         .scrollbar => |scrollbar| self.updateScrollbar(scrollbar),
 
         .present_surface => try self.presentSurface(),
@@ -4752,7 +4756,8 @@ pub fn cursorPosCallback(
     if (pos.x < 0 or pos.y < 0) {
         // Reset our hyperlink state
         self.mouse.link_point = null;
-        if (self.mouse.over_link) {
+        const over_link = self.mouse.over_link;
+        if (over_link) {
             self.mouse.over_link = false;
             _ = try self.rt_app.performAction(
                 .{ .surface = self },
@@ -4764,7 +4769,6 @@ pub fn cursorPosCallback(
                 .mouse_over_link,
                 .{ .url = "" },
             );
-            try self.queueRender();
         }
 
         self.renderer_state.mutex.lockUncancelable(global.io());
@@ -4773,9 +4777,8 @@ pub fn cursorPosCallback(
         // No mouse point so we don't highlight links
         self.renderer_state.mouse.point = null;
 
-        // Mark the link's row as dirty, but continue with updating the
-        // mouse state below so we can scroll when our position is negative.
-        self.renderer_state.terminal.screens.active.dirty.hyperlink_hover = true;
+        // The renderer must see the cleared hover point when it wakes.
+        if (over_link) try self.queueRender();
     }
 
     // Always show the mouse again if it is hidden

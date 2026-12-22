@@ -62,6 +62,7 @@ draw_now_c: xev.Completion = .{},
 cursor_h: xev.Timer,
 cursor_c: xev.Completion = .{},
 cursor_c_cancel: xev.Completion = .{},
+cursor_deadline: ?std.Io.Timestamp = null,
 
 /// Incremental scrollback compression scheduling.
 compression: Compression = undefined,
@@ -236,16 +237,6 @@ fn threadMain_(self: *Thread) !void {
     // Send an initial wakeup message so that we render right away.
     try self.wakeup.notify();
 
-    // Start blinking the cursor.
-    self.cursor_h.run(
-        &self.loop,
-        &self.cursor_c,
-        cursorBlinkInterval(),
-        Thread,
-        self,
-        cursorTimerCallback,
-    );
-
     // Arm the animation timer in case the renderer already needs
     // animation wakes (e.g. custom shaders loaded at startup).
     self.armAnimationTimer();
@@ -313,22 +304,7 @@ fn drainMailbox(self: *Thread) !void {
                 // Visibility affects our QoS class
                 self.setQosClass();
 
-                // If we became visible then we immediately rebuild cells
-                // (renderCallback skips updateFrame while invisible) and
-                // draw. Going through renderCallback also reschedules
-                // any Kitty graphics animation wakeup that lapsed
-                // while we were invisible.
-                if (v) _ = renderCallback(self, undefined, undefined, {});
-
-                // Notify the renderer so it can update any state.
                 self.renderer.setVisible(v);
-
-                // Note that we're explicitly today not stopping any
-                // cursor timers, draw timers, etc. These things have very
-                // little resource cost and properly maintaining their active
-                // state across different transitions is going to be bug-prone,
-                // so its easier to just let them keep firing and have them
-                // check the visible state themselves to control their behavior.
             },
 
             .focus => |v| focus: {
@@ -348,51 +324,10 @@ fn drainMailbox(self: *Thread) !void {
                 // the animation timer for the new state.
                 self.armAnimationTimer();
 
-                if (!v) {
-                    // If we're not focused, then we stop the cursor blink
-                    if (self.cursor_c.state() == .active and
-                        self.cursor_c_cancel.state() == .dead)
-                    {
-                        self.cursor_h.cancel(
-                            &self.loop,
-                            &self.cursor_c,
-                            &self.cursor_c_cancel,
-                            void,
-                            null,
-                            cursorCancelCallback,
-                        );
-                    }
-                } else {
-                    // If we're focused, we immediately show the cursor again
-                    // and then restart the timer.
-                    if (self.cursor_c.state() != .active) {
-                        self.flags.cursor_blink_visible = true;
-                        self.cursor_h.run(
-                            &self.loop,
-                            &self.cursor_c,
-                            cursorBlinkInterval(),
-                            Thread,
-                            self,
-                            cursorTimerCallback,
-                        );
-                    }
-                }
+                if (v) self.resetCursorPhase();
             },
 
-            .reset_cursor_blink => {
-                self.flags.cursor_blink_visible = true;
-                if (self.cursor_c.state() == .active) {
-                    self.cursor_h.reset(
-                        &self.loop,
-                        &self.cursor_c,
-                        &self.cursor_c_cancel,
-                        cursorBlinkInterval(),
-                        Thread,
-                        self,
-                        cursorTimerCallback,
-                    );
-                }
-            },
+            .reset_cursor_blink => self.resetCursorPhase(),
 
             .font_grid => |grid| {
                 self.renderer.setFontGrid(grid.grid);
@@ -463,6 +398,8 @@ fn drawFrame(self: *Thread, now: bool) void {
     // If we're invisible, we do not draw.
     if (!self.flags.visible) return;
 
+    self.renderer.flushAccessibility(self.state);
+
     // If the renderer is managing a vsync on its own, we only draw
     // when we're forced to via `now`.
     if (!now and self.renderer.hasVsync()) return;
@@ -483,6 +420,10 @@ fn wakeupCallback(
     };
 
     const t = self_.?;
+
+    // Clear before draining so a publication either precedes this snapshot
+    // or requests another wake, including when a forced wake got here first.
+    t.state.render_wake.begin();
 
     // When we wake up, we check the mailbox. Mailbox producers should
     // wake up our thread after publishing.
@@ -557,6 +498,7 @@ fn renderCallback(
     // we're on the render thread, and do not try to update and draw
     // this frame.
     if (!t.renderer.display_realized) {
+        t.stopCursorTimer();
         t.renderer.draw_mutex.lockUncancelable(global.io());
         defer t.renderer.draw_mutex.unlock(global.io());
 
@@ -567,7 +509,10 @@ fn renderCallback(
     // If we're not visible there's no point spending CPU rebuilding cells —
     // we'll catch up when the .visible mailbox message flips us back on.
     // Kitty graphics animations pause with us and resume on visibility.
-    if (!t.flags.visible) return .disarm;
+    if (!t.flags.visible) {
+        t.stopCursorTimer();
+        return .disarm;
+    }
 
     // Update our frame data
     t.renderer.updateFrame(
@@ -575,6 +520,21 @@ fn renderCallback(
         t.flags.cursor_blink_visible,
     ) catch |err|
         log.warn("error rendering err={}", .{err});
+
+    const cursor = &t.renderer.terminal_state.cursor;
+    if (!t.renderer.synchronized_output and shouldBlink(
+        t.flags.visible,
+        t.flags.focused,
+        cursor,
+        t.renderer.preedit_position != null,
+    )) {
+        if (t.cursor_deadline == null) {
+            t.cursor_deadline = cursorDeadline(.now(global.io(), .awake));
+        }
+        t.armCursorTimer();
+    } else {
+        t.stopCursorTimer();
+    }
 
     // Draw
     t.drawFrame(false);
@@ -651,44 +611,92 @@ fn animationTimerCallback(
     }
 }
 
+fn shouldBlink(
+    visible: bool,
+    focused: bool,
+    cursor: *const terminalpkg.RenderState.Cursor,
+    preedit: bool,
+) bool {
+    return visible and focused and cursor.viewport != null and
+        cursor.visible and cursor.blinking and !preedit and !cursor.password_input;
+}
+
+fn cursorDeadline(now: std.Io.Timestamp) std.Io.Timestamp {
+    return now.addDuration(.fromMilliseconds(@intCast(cursorBlinkInterval())));
+}
+
+fn resetCursorPhase(self: *Thread) void {
+    self.flags.cursor_blink_visible = true;
+    if (self.cursor_deadline != null) {
+        self.cursor_deadline = cursorDeadline(.now(global.io(), .awake));
+    }
+}
+
+fn armCursorTimer(self: *Thread) void {
+    const deadline = self.cursor_deadline orelse return;
+    if (self.cursor_c.state() == .active or self.cursor_c_cancel.state() == .active) return;
+
+    const now = std.Io.Timestamp.now(global.io(), .awake);
+    const remaining = @max(0, now.durationTo(deadline).nanoseconds);
+    self.cursor_h.run(
+        &self.loop,
+        &self.cursor_c,
+        @intCast(@max(1, @divTrunc(remaining + std.time.ns_per_ms - 1, std.time.ns_per_ms))),
+        Thread,
+        self,
+        cursorTimerCallback,
+    );
+}
+
+fn stopCursorTimer(self: *Thread) void {
+    self.flags.cursor_blink_visible = true;
+    if (self.cursor_deadline == null) return;
+    self.cursor_deadline = null;
+    if (self.cursor_c.state() == .active and self.cursor_c_cancel.state() == .dead) {
+        self.cursor_h.cancel(
+            &self.loop,
+            &self.cursor_c,
+            &self.cursor_c_cancel,
+            Thread,
+            self,
+            cursorCancelCallback,
+        );
+    }
+}
+
 fn cursorTimerCallback(
     self_: ?*Thread,
     _: *xev.Loop,
     _: *xev.Completion,
     r: xev.Timer.RunError!void,
 ) xev.CallbackAction {
+    const t = self_ orelse return .disarm;
     _ = r catch |err| switch (err) {
-        // This is sent when our timer is canceled. That's fine.
-        error.Canceled => return .disarm,
-
-        else => {
-            log.warn("error in cursor timer callback err={}", .{err});
-            unreachable;
+        error.Canceled => {
+            t.armCursorTimer();
+            return .disarm;
         },
+        else => unreachable,
     };
 
-    const t: *Thread = self_ orelse {
-        // This shouldn't happen so we log it.
-        log.warn("render callback fired without data set", .{});
+    t.drainMailbox() catch |err|
+        log.err("error draining mailbox err={}", .{err});
+
+    const deadline = t.cursor_deadline orelse return .disarm;
+    const now = std.Io.Timestamp.now(global.io(), .awake);
+    if (now.nanoseconds < deadline.nanoseconds) {
+        // A reset may have moved the deadline past this completion.
+        t.armCursorTimer();
         return .disarm;
-    };
+    }
 
     t.flags.cursor_blink_visible = !t.flags.cursor_blink_visible;
-    t.wakeup.notify() catch {};
-
-    t.cursor_h.run(
-        &t.loop,
-        &t.cursor_c,
-        cursorBlinkInterval(),
-        Thread,
-        t,
-        cursorTimerCallback,
-    );
-    return .disarm;
+    t.cursor_deadline = cursorDeadline(now);
+    return renderCallback(t, undefined, undefined, {});
 }
 
 fn cursorCancelCallback(
-    _: ?*void,
+    self_: ?*Thread,
     _: *xev.Loop,
     _: *xev.Completion,
     r: xev.Timer.CancelError!void,
@@ -710,6 +718,7 @@ fn cursorCancelCallback(
         },
     };
 
+    if (self_) |self| self.armCursorTimer();
     return .disarm;
 }
 
@@ -744,6 +753,30 @@ fn cursorBlinkInterval() u64 {
     }
 
     return CURSOR_BLINK_INTERVAL;
+}
+
+test "cursor timer runs only when blink can change the frame" {
+    const testing = std.testing;
+    var state: terminalpkg.RenderState = .empty;
+    state.cursor.viewport = .{ .x = 0, .y = 0, .wide_tail = false };
+    state.cursor.visible = true;
+    state.cursor.blinking = true;
+    try testing.expect(shouldBlink(true, true, &state.cursor, false));
+    try testing.expect(!shouldBlink(false, true, &state.cursor, false));
+    try testing.expect(!shouldBlink(true, false, &state.cursor, false));
+    try testing.expect(!shouldBlink(true, true, &state.cursor, true));
+
+    state.cursor.password_input = true;
+    try testing.expect(!shouldBlink(true, true, &state.cursor, false));
+    state.cursor.password_input = false;
+    state.cursor.blinking = false;
+    try testing.expect(!shouldBlink(true, true, &state.cursor, false));
+    state.cursor.blinking = true;
+    state.cursor.visible = false;
+    try testing.expect(!shouldBlink(true, true, &state.cursor, false));
+    state.cursor.visible = true;
+    state.cursor.viewport = null;
+    try testing.expect(!shouldBlink(true, true, &state.cursor, false));
 }
 
 /// Schedules incremental terminal compression after renderer activity stops.

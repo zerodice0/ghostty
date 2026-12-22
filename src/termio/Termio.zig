@@ -316,8 +316,6 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
         .termio_mailbox = &self.mailbox,
         .surface_mailbox = opts.surface_mailbox,
         .renderer_state = opts.renderer_state,
-        .renderer_wakeup = opts.renderer_wakeup,
-        .renderer_mailbox = opts.renderer_mailbox,
         .terminal = &self.terminal,
         .osc_color_report_format = opts.config.osc_color_report_format,
         .clipboard_write = opts.config.clipboard_write,
@@ -557,9 +555,12 @@ pub fn resize(
         }
     }
 
-    // Mail the renderer so that it can update the GPU and re-render
-    _ = self.renderer_mailbox.push(global.io(), .{ .resize = size }, .{ .forever = {} });
-    self.renderer_wakeup.notify() catch {};
+    const message: renderer.Message = .{ .resize = size };
+    if (self.renderer_mailbox.push(global.io(), message, .{ .instant = {} }) == 0) {
+        try self.renderer_wakeup.notify();
+        _ = self.renderer_mailbox.push(global.io(), message, .{ .forever = {} });
+    }
+    try self.notifyRenderer();
 }
 
 /// Make a size report.
@@ -591,13 +592,73 @@ fn sizeReportLocked(self: *Termio, td: *ThreadData, style: termio.Message.SizeRe
     try self.queueWrite(td, writer.buffered(), false);
 }
 
-/// Reset the synchronized output mode. This is usually called by timer
-/// expiration from the termio thread.
-pub fn resetSynchronizedOutput(self: *Termio) void {
-    self.renderer_state.mutex.lockUncancelable(global.io());
-    defer self.renderer_state.mutex.unlock(global.io());
-    self.terminal.modes.set(.synchronized_output, false);
-    self.renderer_wakeup.notify() catch {};
+pub const synchronized_output_timeout_ms = 1000;
+
+const WatchdogWait = struct {
+    deadline: std.Io.Timestamp,
+    delay_ms: u64,
+};
+
+const WatchdogAction = union(enum) {
+    idle,
+    wait: WatchdogWait,
+    expire,
+};
+
+fn watchdogAction(
+    deadline_: ?std.Io.Timestamp,
+    armed_: ?std.Io.Timestamp,
+    now: std.Io.Timestamp,
+) WatchdogAction {
+    const deadline = deadline_ orelse return .idle;
+    const remaining = now.durationTo(deadline).nanoseconds;
+    if (remaining <= 0) {
+        if (armed_) |armed| {
+            if (armed.nanoseconds == deadline.nanoseconds) return .expire;
+        }
+        // Only the timer for the current hold may release it.
+        return .{ .wait = .{ .deadline = deadline, .delay_ms = 1 } };
+    }
+
+    return .{ .wait = .{
+        .deadline = deadline,
+        .delay_ms = @intCast(@divTrunc(
+            remaining + std.time.ns_per_ms - 1,
+            std.time.ns_per_ms,
+        )),
+    } };
+}
+
+/// Read the current hold deadline and expire it only for its own timer.
+pub fn synchronizedOutputWatchdog(
+    self: *Termio,
+    armed: ?std.Io.Timestamp,
+) ?WatchdogWait {
+    {
+        const io = global.io();
+        self.renderer_state.mutex.lockUncancelable(io);
+        defer self.renderer_state.mutex.unlock(io);
+        if (!self.terminal.modes.get(.synchronized_output)) return null;
+
+        const now = std.Io.Timestamp.now(io, .awake);
+        switch (watchdogAction(
+            self.terminal_stream.handler.synchronized_output_deadline,
+            armed,
+            now,
+        )) {
+            .idle => return null,
+            .wait => |next| return next,
+            .expire => {
+                self.terminal.modes.set(.synchronized_output, false);
+                self.terminal_stream.handler.synchronized_output_deadline = null;
+                self.resetCursorBlink(now);
+            },
+        }
+    }
+
+    self.notifyRenderer() catch |err|
+        log.warn("error waking renderer after synchronized output err={}", .{err});
+    return null;
 }
 
 /// Clear the screen.
@@ -668,14 +729,10 @@ pub fn scrollViewport(
 }
 
 /// Jump the viewport to the prompt.
-pub fn jumpToPrompt(self: *Termio, delta: isize) !void {
-    {
-        self.renderer_state.mutex.lockUncancelable(global.io());
-        defer self.renderer_state.mutex.unlock(global.io());
-        self.terminal.screens.active.scroll(.{ .delta_prompt = delta });
-    }
-
-    try self.renderer_wakeup.notify();
+pub fn jumpToPrompt(self: *Termio, delta: isize) void {
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+    self.terminal.screens.active.scroll(.{ .delta_prompt = delta });
 }
 
 /// Called when focus is gained or lost (when focus events are enabled)
@@ -703,36 +760,40 @@ pub fn focusGained(self: *Termio, td: *ThreadData, focused: bool) !void {
 /// call with pty data but it is also called by the read thread when using
 /// an exec subprocess.
 pub fn processOutput(self: *Termio, buf: []const u8) void {
-    // We are modifying terminal state from here on out and we need
-    // the lock to grab our read data.
-    self.renderer_state.mutex.lockUncancelable(global.io());
-    defer self.renderer_state.mutex.unlock(global.io());
-    self.processOutputLocked(buf);
-}
-
-/// Process output from readdata but the lock is already held.
-fn processOutputLocked(self: *Termio, buf: []const u8) void {
-    // Schedule a render. We can call this first because we have the lock.
-    self.terminal_stream.handler.queueRender() catch unreachable;
-
-    // Whenever a character is typed, we ensure the cursor is in the
-    // non-blink state so it is rendered if visible. If we're under
-    // HEAVY read load, we don't want to send a ton of these so we
-    // use a timer under the covers
-    const now = std.Io.Timestamp.now(global.io(), .awake);
-    cursor_reset: {
-        if (self.last_cursor_reset) |last| {
-            if (last.durationTo(now).toMilliseconds() <= 500) {
-                break :cursor_reset;
-            }
-        }
-
-        self.last_cursor_reset = now;
-        _ = self.renderer_mailbox.push(global.io(), .{
-            .reset_cursor_blink = {},
-        }, .{ .instant = {} });
+    {
+        self.renderer_state.mutex.lockUncancelable(global.io());
+        defer self.renderer_state.mutex.unlock(global.io());
+        self.processOutputLocked(buf);
+        if (self.terminal.modes.get(.synchronized_output)) return;
+        self.resetCursorBlink(.now(global.io(), .awake));
     }
 
+    self.notifyRenderer() catch unreachable;
+}
+
+/// Publish after releasing the terminal lock. A pending wake covers all
+/// earlier publications, and a new one is needed once the drain starts.
+pub fn notifyRenderer(self: *Termio) !void {
+    const wake = &self.renderer_state.render_wake;
+    if (!wake.publish()) return;
+    errdefer wake.begin();
+    try self.renderer_wakeup.notify();
+}
+
+/// The renderer mutex must be held so timestamps and enqueue order agree.
+fn resetCursorBlink(self: *Termio, now: std.Io.Timestamp) void {
+    if (self.last_cursor_reset) |last| {
+        if (last.durationTo(now).toMilliseconds() <= 500) return;
+    }
+
+    self.last_cursor_reset = now;
+    _ = self.renderer_mailbox.push(global.io(), .{
+        .reset_cursor_blink = {},
+    }, .{ .instant = {} });
+}
+
+/// Parse output with the renderer mutex held.
+fn processOutputLocked(self: *Termio, buf: []const u8) void {
     // If we have an inspector, we enter SLOW MODE because we need to
     // process a byte at a time alternating between the inspector handler
     // and the termio handler. This is very slow compared to our optimizations
@@ -759,6 +820,22 @@ fn processOutputLocked(self: *Termio, buf: []const u8) void {
         self.terminal_stream.handler.termio_messaged = false;
         self.mailbox.notify();
     }
+}
+
+test "synchronized output watchdog ignores a completed or superseded hold" {
+    const testing = std.testing;
+    const first: std.Io.Timestamp = .fromNanoseconds(100 * std.time.ns_per_ms);
+    const second: std.Io.Timestamp = .fromNanoseconds(200 * std.time.ns_per_ms);
+    const late: std.Io.Timestamp = .fromNanoseconds(201 * std.time.ns_per_ms);
+
+    try testing.expect(watchdogAction(null, first, late) == .idle);
+    try testing.expect(watchdogAction(first, first, first) == .expire);
+
+    const replacement = watchdogAction(second, first, first).wait;
+    try testing.expectEqual(second, replacement.deadline);
+    try testing.expectEqual(@as(u64, 100), replacement.delay_ms);
+    try testing.expectEqual(@as(u64, 1), watchdogAction(second, first, late).wait.delay_ms);
+    try testing.expect(watchdogAction(second, second, late) == .expire);
 }
 
 /// Sends a DSR response for the current color scheme to the pty.

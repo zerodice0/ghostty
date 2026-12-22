@@ -48,6 +48,78 @@ const DisplayLink = switch (builtin.target.os.tag) {
 
 const log = std.log.scoped(.generic_renderer);
 
+fn invalidatePosition(
+    dirty: []bool,
+    before: ?terminal.Coordinate,
+    after: ?terminal.Coordinate,
+    content_changed: bool,
+) void {
+    if (!content_changed and std.meta.eql(before, after)) return;
+    for ([_]?terminal.Coordinate{ before, after }) |position| {
+        if (position) |p| {
+            if (p.y < dirty.len) dirty[p.y] = true;
+        }
+    }
+}
+
+fn invalidateLinks(
+    dirty: []bool,
+    old: *const terminal.RenderState.CellSet,
+    new: *const terminal.RenderState.CellSet,
+) void {
+    for (old.keys()) |position| {
+        if (position.y < dirty.len and !dirty[position.y] and !new.contains(position)) {
+            dirty[position.y] = true;
+        }
+    }
+}
+
+test "cursor shaping and preedit invalidate only their old and new rows" {
+    const testing = std.testing;
+    const a: terminal.Coordinate = .{ .x = 1, .y = 1 };
+    const b: terminal.Coordinate = .{ .x = 2, .y = 1 };
+    const c: terminal.Coordinate = .{ .x = 2, .y = 3 };
+
+    var dirty = @as([5]bool, @splat(false));
+    invalidatePosition(&dirty, a, a, false);
+    try testing.expectEqual([_]bool{ false, false, false, false, false }, dirty);
+
+    invalidatePosition(&dirty, a, b, false);
+    try testing.expectEqual([_]bool{ false, true, false, false, false }, dirty);
+
+    dirty = @splat(false);
+    invalidatePosition(&dirty, a, c, false);
+    try testing.expectEqual([_]bool{ false, true, false, true, false }, dirty);
+
+    dirty = @splat(false);
+    invalidatePosition(&dirty, c, c, true);
+    try testing.expectEqual([_]bool{ false, false, false, true, false }, dirty);
+
+    dirty = @splat(false);
+    invalidatePosition(&dirty, c, null, false);
+    try testing.expectEqual([_]bool{ false, false, false, true, false }, dirty);
+}
+
+test "link invalidation compares cells independently of traversal order" {
+    const testing = std.testing;
+    var old: terminal.RenderState.CellSet = .empty;
+    defer old.deinit(testing.allocator);
+    var new: terminal.RenderState.CellSet = .empty;
+    defer new.deinit(testing.allocator);
+
+    const a: terminal.Coordinate = .{ .x = 0, .y = 0 };
+    const b: terminal.Coordinate = .{ .x = 1, .y = 1 };
+    const c: terminal.Coordinate = .{ .x = 2, .y = 2 };
+    const d: terminal.Coordinate = .{ .x = 3, .y = 3 };
+    for ([_]terminal.Coordinate{ a, b, c }) |p| try old.put(testing.allocator, p, {});
+    for ([_]terminal.Coordinate{ c, b, d }) |p| try new.put(testing.allocator, p, {});
+
+    var dirty = @as([4]bool, @splat(false));
+    invalidateLinks(&dirty, &old, &new);
+    invalidateLinks(&dirty, &new, &old);
+    try testing.expectEqual([_]bool{ true, false, false, true }, dirty);
+}
+
 /// Create a renderer type with the provided graphics API wrapper.
 ///
 /// The graphics API wrapper must provide the interface outlined below.
@@ -150,7 +222,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// determine if we need to notify the apprt that there was a
         /// scrollbar change.
         scrollbar: terminal.Scrollbar,
-        scrollbar_dirty: bool,
+        scrollbar_dirty: std.atomic.Value(bool) = .init(false),
+
+        /// A nonvisual accessibility change that has not reached the app queue.
+        accessibility_dirty: bool = false,
 
         /// Tracks the last bottom-right pin of the screen to detect new output.
         /// When the final line changes (node or y differs), new content was added.
@@ -169,21 +244,19 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         search_selected_match: ?renderer.Message.SearchMatch,
         search_matches_dirty: bool,
 
-        /// The current set of cells to render. This is rebuilt on every frame
-        /// but we keep this around so that we don't reallocate. Each set of
-        /// cells goes into a separate shader.
+        /// Retained rows and cursor of the frame to draw.
         cells: cellpkg.Contents,
+        frame_dirty: bool = false,
 
-        /// Set to true after rebuildCells is called. This can be used
-        /// to determine if any possible changes have been made to the
-        /// cells for the draw call.
-        cells_rebuilt: bool = false,
+        cursor_descriptor: ?CursorDescriptor = null,
+        cursor_position: ?terminal.Coordinate = null,
+        preedit_position: ?terminal.Coordinate = null,
+        preedit_text: std.ArrayList(renderer.State.Preedit.Codepoint) = .empty,
+        links: terminal.RenderState.CellSet = .empty,
+        link_mouse: ?renderer.State.Mouse = null,
 
-        /// Set to true after the Kitty image placements are rebuilt. Like
-        /// `cells_rebuilt`, this means the next frame must be drawn. This
-        /// matters when the images change but no cell does, for example
-        /// when a program places an image.
-        images_rebuilt: bool = false,
+        /// A held terminal is not a source of new cells or animation frames.
+        synchronized_output: bool = false,
 
         /// The current GPU uniform values.
         uniforms: shaderpkg.Uniforms,
@@ -246,6 +319,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// This is separate from `health` because a renderer
         /// can produce healthy frames that the apprt can't present.
         presentation_health: std.atomic.Value(Health) = .{ .raw = .healthy },
+        drawn_presentation_health: Health = .healthy,
 
         /// True when we have a graphics context that can create GPU
         /// resources. Creating any GPU resource while this is false is invalid.
@@ -274,14 +348,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// The render state we update per loop.
         terminal_state: terminal.RenderState = .empty,
 
-        /// The number of frames since the last terminal state reset.
-        /// We reset the terminal state after ~100,000 frames (about 10 to
-        /// 15 minutes at 120Hz) to prevent wasted memory buildup from
-        /// a large screen.
+        /// The number of dirty snapshots since the last terminal state reset.
+        /// Periodic resets limit the capacity retained after a large screen.
         terminal_state_frame_count: usize = 0,
 
         /// Our overlay state, if any.
         overlay: ?Overlay = null,
+        overlay_features: OverlayFeatures = .{},
+        overlay_dirty: bool = false,
 
         /// The base timestamp for the Kitty graphics animation clock.
         /// Animation frame timing is expressed as milliseconds since
@@ -749,7 +823,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 .focused = true,
                 .visible = true,
                 .scrollbar = .zero,
-                .scrollbar_dirty = false,
                 .last_bottom_node = null,
                 .last_bottom_y = 0,
                 .search_matches = null,
@@ -844,6 +917,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // shaders. Those are freed with `releaseGpuResources`.
 
             if (self.overlay) |*overlay| overlay.deinit(self.alloc);
+            self.preedit_text.deinit(self.alloc);
+            self.links.deinit(self.alloc);
             self.terminal_state.deinit(self.alloc);
             if (self.search_selected_match) |*m| m.arena.deinit();
             if (self.search_matches) |*m| m.arena.deinit();
@@ -1134,22 +1209,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         ///
         /// Must be called on the render thread.
         pub fn animationWake(self: *const Self) ?AnimationWake {
-            // Custom shaders animate by redrawing on a fixed cadence,
-            // gated by configuration and focus.
-            const shader_delay: ?u64 = shader: {
-                if (!self.has_custom_shaders) break :shader null;
-                break :shader switch (self.config.custom_shader_animation) {
-                    .false => null,
-                    .always => draw_interval_ms,
-                    .true => if (self.focused) draw_interval_ms else null,
-                };
-            };
+            const draw_delay: ?u64 = if (self.customShaderAnimating() or self.accessibility_dirty or
+                self.scrollbar_dirty.load(.monotonic)) draw_interval_ms else null;
 
             // Kitty animations tick during updateFrame; between
             // updates the deadline is absolute on the animation
             // clock, so a stream of draw wakes recomputing this
             // cannot starve it into the future.
             const kitty_delay: ?u64 = kitty: {
+                if (self.synchronized_output) break :kitty null;
                 const next = self.kitty_animation_next_ms orelse break :kitty null;
                 const base = self.kitty_animation_clock orelse break :kitty null;
                 const now: std.Io.Timestamp = .now(global.io(), .awake);
@@ -1164,14 +1232,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // An update wake includes a draw, so it wins ties.
             if (kitty_delay) |k| {
-                if (shader_delay == null or k <= shader_delay.?) {
+                if (draw_delay == null or k <= draw_delay.?) {
                     return .{ .delay_ms = k, .kind = .update };
                 }
             }
 
-            if (shader_delay) |s| return .{ .delay_ms = s, .kind = .draw };
+            if (draw_delay) |delay| return .{ .delay_ms = delay, .kind = .draw };
 
             return null;
+        }
+
+        fn customShaderAnimating(self: *const Self) bool {
+            return self.has_custom_shaders and switch (self.config.custom_shader_animation) {
+                .false => false,
+                .always => true,
+                .true => self.focused,
+            };
         }
 
         /// Returns true if the display link is running, meaning frames
@@ -1195,16 +1271,18 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         pub fn setFocus(self: *Self, focus: bool) !void {
             assert(self.focused != focus);
 
-            self.focused = focus;
+            {
+                self.draw_mutex.lockUncancelable(global.io());
+                defer self.draw_mutex.unlock(global.io());
 
-            // Flag that we need to update our custom shaders
-            self.custom_shader_focused_changed = true;
-
+                self.focused = focus;
+                self.custom_shader_focused_changed = true;
+                if (self.has_custom_shaders) self.frame_dirty = true;
+            }
             self.syncDisplayLink(null, null);
         }
 
-        /// Called when the apprt reports a change in how well
-        /// frames can be presented.
+        /// Called by the apprt or by the active frame on export fallback.
         pub fn setPresentationHealth(self: *Self, health: Health) void {
             self.presentation_health.store(health, .seq_cst);
         }
@@ -1300,15 +1378,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             if (display_id) |id| display_link.setDisplay(id);
 
-            const should_run =
-                // Non-visible windows never vsync
-                self.visible and
-                // Only vsync if we have cell or image changes or animation
-                (self.cells_rebuilt or
-                    self.images_rebuilt or
-                    self.animationWake() != null);
-
-            display_link.setRunning(should_run);
+            self.draw_mutex.lockUncancelable(global.io());
+            defer self.draw_mutex.unlock(global.io());
+            display_link.setRunning(self.visible and
+                (self.frame_dirty or self.customShaderAnimating() or
+                    self.scrollbar_dirty.load(.monotonic)));
         }
 
         /// Set the new font grid.
@@ -1343,6 +1417,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.font_shaper_cache = font_shaper_cache;
 
             // Update cell size.
+            self.overlay_dirty = true;
             self.size.cell = .{
                 .width = metrics.cell_width,
                 .height = metrics.cell_height,
@@ -1389,42 +1464,27 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.terminal_state = .empty;
                 self.terminal_state_frame_count = 0;
             }
-            self.terminal_state_frame_count += 1;
-
-            // Create an arena for all our temporary allocations while rebuilding
-            var arena = ArenaAllocator.init(self.alloc);
-            defer arena.deinit();
-            const arena_alloc = arena.allocator();
-
             // Data we extract out of the critical area.
             const Critical = struct {
-                links: terminal.RenderState.CellSet,
+                links: ?terminal.RenderState.CellSet,
+                link_lookup_failed: bool,
                 mouse: renderer.State.Mouse,
                 preedit: ?renderer.State.Preedit,
+                preedit_changed: bool,
                 scrollbar: terminal.Scrollbar,
-                overlay_features: []const Overlay.Feature,
+                overlay_features: OverlayFeatures,
             };
 
             // Update all our data as tightly as possible within the mutex.
             var critical: Critical = critical: {
-                // NOTE: This code needs be updated to 0.16.0 before you
-                // un-comment it ;)
-                //
-                // const start = try std.time.Instant.now();
-                // const start_micro = std.time.microTimestamp();
-                // defer {
-                //     const end = std.time.Instant.now() catch unreachable;
-                //     std.log.err("[updateFrame critical time] start={}\tduration={} us", .{ start_micro, end.since(start) / std.time.ns_per_us });
-                // }
-
                 state.lockDemand(global.io());
                 defer state.unlockDemand(global.io());
 
-                // If we're in a synchronized output state, we pause all rendering.
-                if (state.terminal.modes.get(.synchronized_output)) {
-                    log.debug("synchronized output started, skipping render", .{});
-                    return;
-                }
+                self.synchronized_output = state.terminal.modes.get(.synchronized_output);
+                if (self.synchronized_output) return;
+
+                const preedit = state.preedit;
+                const preedit_changed = try self.cachePreedit(preedit);
 
                 // If scroll-to-bottom on output is enabled, check if the final line
                 // changed by comparing the bottom-right pin. If the node pointer or
@@ -1481,15 +1541,21 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // denormalization) is deferred to the endUpdate call
                 // outside of this critical section, keeping our lock
                 // hold time as short as possible.
-                try self.terminal_state.beginUpdate(
-                    self.alloc,
-                    state.terminal,
-                );
+                // These flags describe the presentation overlays, not copied
+                // terminal content. Their old and new footprints are diffed below.
+                state.terminal.flags.dirty.preedit = false;
+                state.terminal.screens.active.dirty.hyperlink_hover = false;
+                self.terminal_state.beginUpdate(self.alloc, state.terminal) catch |err| {
+                    self.terminal_state.deinit(self.alloc);
+                    self.terminal_state = .empty;
+                    return err;
+                };
 
                 // If our terminal state is dirty at all we need to redo
                 // the viewport search.
                 if (self.terminal_state.dirty != .false) {
                     state.terminal.flags.search_viewport_dirty = true;
+                    self.terminal_state_frame_count += 1;
                 }
 
                 // Get our scrollbar out of the terminal. We synchronize
@@ -1498,12 +1564,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // can be expensive) and also makes it so we don't need another
                 // cross-thread mailbox message within the IO path.
                 const scrollbar = state.terminal.screens.active.pages.scrollbar();
-
-                // Get our preedit state
-                const preedit: ?renderer.State.Preedit = preedit: {
-                    const p = state.preedit orelse break :preedit null;
-                    break :preedit try p.clone(arena_alloc);
-                };
 
                 // Rebuild our Kitty image placements when the placements
                 // or the images changed. The render state update above
@@ -1522,12 +1582,18 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         state.terminal,
                         &self.terminal_state,
                     );
-                    self.images_rebuilt = true;
+                    self.frame_dirty = true;
                 }
 
                 // Get our OSC8 links we're hovering if we have a mouse.
                 // This requires terminal state because of URLs.
-                const links: terminal.RenderState.CellSet = osc8: {
+                var link_lookup_failed = false;
+                const links: ?terminal.RenderState.CellSet = osc8: {
+                    if (self.terminal_state.dirty == .false) {
+                        if (self.link_mouse) |mouse| {
+                            if (std.meta.eql(mouse, state.mouse)) break :osc8 null;
+                        }
+                    }
                     // If our mouse isn't hovering, we have no links.
                     const vp = state.mouse.point orelse break :osc8 .empty;
 
@@ -1536,26 +1602,26 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         break :osc8 .empty;
 
                     break :osc8 self.terminal_state.linkCells(
-                        arena_alloc,
+                        self.alloc,
                         vp,
                     ) catch |err| {
                         log.warn("error searching for OSC8 links err={}", .{err});
+                        link_lookup_failed = true;
                         break :osc8 .empty;
                     };
                 };
 
-                const overlay_features: []const Overlay.Feature = overlay: {
-                    const insp = state.inspector orelse break :overlay &.{};
-                    const renderer_info = insp.rendererInfo();
-                    break :overlay renderer_info.overlayFeatures(
-                        arena_alloc,
-                    ) catch &.{};
-                };
+                const overlay_features: OverlayFeatures = if (state.inspector) |insp|
+                    .init(insp.rendererInfo().features.values())
+                else
+                    .{};
 
                 break :critical .{
                     .links = links,
+                    .link_lookup_failed = link_lookup_failed,
                     .mouse = state.mouse,
-                    .preedit = preedit,
+                    .preedit = if (preedit != null) .{ .codepoints = self.preedit_text.items } else null,
+                    .preedit_changed = preedit_changed,
                     .scrollbar = scrollbar,
                     .overlay_features = overlay_features,
                 };
@@ -1566,17 +1632,26 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // render state (e.g. rebuildCells).
             self.terminal_state.endUpdate();
 
-            // Outside the critical area we can update our links to contain
-            // our regex results.
-            self.config.links.renderCellMap(
-                arena_alloc,
-                &critical.links,
-                &self.terminal_state,
-                state.mouse.point,
-                state.mouse.mods,
-            ) catch |err| {
-                log.warn("error searching for regex links err={}", .{err});
-            };
+            // Regex matching uses the same viewport and mouse snapshot as OSC 8.
+            if (critical.links) |*links| {
+                defer links.deinit(self.alloc);
+                self.link_mouse = if (critical.link_lookup_failed) null else critical.mouse;
+                self.config.links.renderCellMap(
+                    self.alloc,
+                    links,
+                    &self.terminal_state,
+                    critical.mouse.point,
+                    critical.mouse.mods,
+                ) catch |err| {
+                    self.link_mouse = null;
+                    log.warn("error searching for regex links err={}", .{err});
+                };
+
+                const dirty = self.terminal_state.row_data.items(.dirty);
+                invalidateLinks(dirty, &self.links, links);
+                invalidateLinks(dirty, links, &self.links);
+                std.mem.swap(terminal.RenderState.CellSet, &self.links, links);
+            }
 
             // Clear our highlight state and update.
             if (self.search_matches_dirty or self.terminal_state.dirty != .false) {
@@ -1628,51 +1703,53 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // From this point forward no more errors.
             errdefer comptime unreachable;
 
-            // Reset our dirty state after updating.
-            defer self.terminal_state.dirty = .false;
+            const cursor_position: ?terminal.Coordinate = if (self.terminal_state.cursor.viewport) |vp|
+                .{ .x = vp.x, .y = vp.y }
+            else
+                null;
+            const caret_moved = if (comptime @hasDecl(apprt.Surface, "checkAccessibility"))
+                !std.meta.eql(cursor_position, self.cursor_position)
+            else
+                false;
 
-            // Rebuild the overlay image if we have one. We can do this
-            // outside of any critical areas.
-            self.rebuildOverlay(
-                critical.overlay_features,
-            ) catch |err| {
-                log.warn(
-                    "error rebuilding overlay surface err={}",
-                    .{err},
-                );
-            };
-
+            const overlay_changed = !self.overlay_features.eql(&critical.overlay_features) or
+                (critical.overlay_features.len > 0 and
+                    (self.overlay_dirty or self.overlay == null or self.terminal_state.dirty != .false));
             // Acquire the draw mutex for all remaining state updates.
             {
                 self.draw_mutex.lockUncancelable(global.io());
                 defer self.draw_mutex.unlock(global.io());
 
                 // Build our GPU cells
-                self.rebuildCells(
+                const rebuilt = self.rebuildCells(
                     critical.preedit,
+                    critical.preedit_changed,
+                    cursor_position,
                     renderer.cursorStyle(&self.terminal_state, .{
                         .preedit = critical.preedit != null,
                         .focused = self.focused,
                         .blink_visible = cursor_blink_visible,
                     }),
-                    &critical.links,
-                ) catch |err| {
+                    &self.links,
+                );
+                if (rebuilt) |_| {} else |err| {
                     // This means we weren't able to allocate our buffer
                     // to update the cells. In this case, we continue with
                     // our old buffer (frozen contents) and log it.
                     comptime assert(@TypeOf(err) == error{OutOfMemory});
                     log.warn("error rebuilding GPU cells err={}", .{err});
-                };
+                }
 
                 // The scrollbar is only emitted during draws so we also
                 // check the scrollbar cache here and update if needed.
                 // This is pretty fast.
                 if (!self.scrollbar.eql(critical.scrollbar)) {
                     self.scrollbar = critical.scrollbar;
-                    self.scrollbar_dirty = true;
+                    self.scrollbar_dirty.store(true, .monotonic);
                 }
 
                 // Update our background color
+                const old_bg = self.uniforms.bg_color;
                 self.uniforms.bg_color = .{
                     self.terminal_state.colors.background.r,
                     self.terminal_state.colors.background.g,
@@ -1691,22 +1768,62 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     else => {},
                 };
 
-                // Prepare our overlay image for upload (or unload). This
-                // has to use our general allocator since it modifies
-                // state that survives frames.
-                self.images.overlayUpdate(
-                    self.alloc,
-                    self.overlay,
-                ) catch |err| {
-                    log.warn("error updating overlay images err={}", .{err});
-                };
+                if (!std.mem.eql(u8, &old_bg, &self.uniforms.bg_color)) self.frame_dirty = true;
 
-                // Update custom shader uniforms that depend on terminal state.
+                if (overlay_changed) {
+                    self.frame_dirty = true;
+                    self.rebuildOverlay(critical.overlay_features.slice()) catch |err| {
+                        log.warn("error rebuilding overlay surface err={}", .{err});
+                    };
+                    if (self.images.overlayUpdate(self.alloc, self.overlay)) |_| {
+                        self.overlay_features = critical.overlay_features;
+                        self.overlay_dirty = false;
+                    } else |err| {
+                        self.overlay_dirty = true;
+                        log.warn("error updating overlay images err={}", .{err});
+                    }
+                }
+
                 self.updateCustomShaderUniformsFromState();
+                self.terminal_state.dirty = if (rebuilt) |_| .false else |_| .full;
+
+                if (comptime @hasDecl(apprt.Surface, "checkAccessibility")) {
+                    if (caret_moved and state.accessibility_wake.load(.monotonic) == .idle and
+                        !self.needsDraw())
+                    {
+                        self.accessibility_dirty = true;
+                    }
+                }
             }
 
             // Start the display link now that the rebuilt frame is ready.
             self.syncDisplayLink(null, null);
+        }
+
+        /// Retry a nonvisual accessibility check if the app queue was full.
+        /// Only the render thread may call this.
+        pub fn flushAccessibility(self: *Self, state: *renderer.State) void {
+            if (comptime !@hasDecl(apprt.Surface, "checkAccessibility")) return;
+            if (!self.accessibility_dirty) return;
+
+            const wake = &state.accessibility_wake;
+            if (wake.cmpxchgStrong(.idle, .queued, .monotonic, .monotonic) != null) {
+                self.accessibility_dirty = false;
+                return;
+            }
+            if (self.surface_mailbox.push(.{ .accessibility_check = {} }, .instant) > 0) {
+                self.accessibility_dirty = false;
+            } else {
+                _ = wake.cmpxchgStrong(.queued, .idle, .monotonic, .monotonic);
+            }
+        }
+
+        /// Caller holds draw_mutex.
+        fn needsDraw(self: *Self) bool {
+            return self.frame_dirty or self.swap_chain == null or
+                self.reinitialize_shaders or self.customShaderAnimating() or
+                self.health.load(.monotonic) != .healthy or
+                self.presentationHealth() != self.drawn_presentation_health;
         }
 
         /// Draw the frame to the screen.
@@ -1743,13 +1860,21 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         ) !bool {
             // After the graphics API is complete (so we defer) we want to
             // update our scrollbar state.
-            defer if (self.scrollbar_dirty) {
-                // Fail instantly if the surface mailbox if full, we'll just
-                // get it on the next frame.
+            defer if (self.scrollbar_dirty.load(.monotonic)) {
+                // A full app mailbox keeps the notification pending for retry.
                 if (self.surface_mailbox.push(.{
                     .scrollbar = self.scrollbar,
-                }, .instant) > 0) self.scrollbar_dirty = false;
+                }, .instant) > 0) self.scrollbar_dirty.store(false, .monotonic);
             };
+
+            if (!self.display_realized) return false;
+
+            // OpenGL's viewport is changed only by setScreenSize. Metal's
+            // surface size may change independently of the renderer mailbox.
+            const needs_draw = sync or self.needsDraw();
+            if (comptime @hasDecl(GraphicsAPI, "setViewport")) {
+                if (!needs_draw) return true;
+            }
 
             // Let our graphics API do any bookkeeping, etc.
             // that it needs to do before / after `drawFrame`.
@@ -1763,50 +1888,26 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // then drawing is absurd, so we just return.
             if (surface_size.width == 0 or surface_size.height == 0) return false;
 
-            // If we have no graphics context we can't draw. This is
-            // only the case while unrealized (GTK) or after the render
-            // thread exits; displayRealized rebuilds the swap chain.
-            if (!self.display_realized) return false;
-
-            // Get our swap chain, rebuilding it if it was released
-            // while we were hidden. Rebuilding is deferred to draw
-            // time because resource creation must happen somewhere
-            // our graphics API allows it (OpenGL requires a current
-            // context, which drawFrame guarantees).
-            const swap_chain: *SwapChain, const swap_chain_rebuilt: bool =
-                if (self.swap_chain) |*sc| .{ sc, false } else rebuild: {
-                    self.swap_chain = try SwapChain.init(
-                        self.api,
-                        self.has_custom_shaders,
-                    );
-                    break :rebuild .{ &self.swap_chain.?, true };
-                };
-
             const size_changed =
                 self.size.screen.width != surface_size.width or
                 self.size.screen.height != surface_size.height;
 
-            // Conditions under which we need to draw the frame, otherwise we
-            // don't need to since the previous frame should be identical.
-            //
-            // While any animation is in progress (a pending animation wake)
-            // every draw must actually render.
-            const needs_redraw =
-                size_changed or
-                swap_chain_rebuilt or
-                self.cells_rebuilt or
-                self.images_rebuilt or
-                self.animationWake() != null or
-                sync;
-
-            if (!needs_redraw) {
+            if (!needs_draw and !size_changed) {
                 // Ask our caller to resync the display link once the draw
                 // mutex is released, because we can probably pause the
                 // display link at this point.
                 return true;
             }
-            self.cells_rebuilt = false;
-            self.images_rebuilt = false;
+            self.frame_dirty = false;
+            self.drawn_presentation_health = self.presentationHealth();
+            errdefer self.frame_dirty = true;
+
+            // A released swap chain can be recreated only with a current
+            // graphics context, which is guaranteed here.
+            if (self.swap_chain == null) {
+                self.swap_chain = try SwapChain.init(self.api, self.has_custom_shaders);
+            }
+            const swap_chain = &self.swap_chain.?;
 
             // Wait for a frame to be available.
             const frame = swap_chain.nextFrame();
@@ -1815,9 +1916,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // If we need to reinitialize our shaders, do so.
             if (self.reinitialize_shaders) {
-                self.reinitialize_shaders = false;
                 self.shaders.deinit(self.alloc);
                 try self.initShaders();
+                self.reinitialize_shaders = false;
             }
 
             // Our shaders should not be defunct at this point.
@@ -2190,7 +2291,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.font_shaper_cache.deinit(self.alloc);
             self.font_shaper_cache = font_shaper_cache;
 
-            // Set our new minimum contrast
+            self.frame_dirty = true;
             self.uniforms.min_contrast = config.min_contrast;
 
             // Set our new color space and blending
@@ -2253,6 +2354,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.draw_mutex.lockUncancelable(global.io());
             defer self.draw_mutex.unlock(global.io());
 
+            if (!std.meta.eql(self.size, size)) {
+                self.frame_dirty = true;
+                self.overlay_dirty = true;
+            }
             self.size = size;
             self.updateScreenSizeUniforms();
 
@@ -2344,11 +2449,28 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // We only need to do this if we have custom shaders.
             if (!self.has_custom_shaders) return;
 
-            // Only update when terminal state is dirty.
-            if (self.terminal_state.dirty == .false) return;
-
             const uniforms: *shadertoy.Uniforms = &self.custom_shader_uniforms;
             const colors: *const terminal.RenderState.Colors = &self.terminal_state.colors;
+
+            const visible: i32 = @intFromBool(self.terminal_state.cursor.visible);
+            const cursor_style: renderer.CursorStyle = .fromTerminal(self.terminal_state.cursor.visual_style);
+            const style: i32 = @intCast(@backingInt(cursor_style));
+            if (self.terminal_state.dirty != .false or uniforms.current_cursor_style != style) {
+                uniforms.previous_cursor_style = uniforms.current_cursor_style;
+                uniforms.current_cursor_style = style;
+                self.frame_dirty = true;
+            }
+            if (uniforms.cursor_visible != visible) {
+                uniforms.cursor_visible = visible;
+                self.frame_dirty = true;
+            }
+
+            self.updateShaderColor(&uniforms.background_color, colors.background);
+            self.updateShaderColor(&uniforms.foreground_color, colors.foreground);
+            if (colors.cursor) |color| self.updateShaderColor(&uniforms.cursor_color, color);
+
+            // Palette and config data only need refreshing on a dirty snapshot.
+            if (self.terminal_state.dirty == .false) return;
 
             // 256-color palette
             for (colors.palette, 0..) |color, i| {
@@ -2356,32 +2478,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     @as(f32, @floatFromInt(color.r)) / 255.0,
                     @as(f32, @floatFromInt(color.g)) / 255.0,
                     @as(f32, @floatFromInt(color.b)) / 255.0,
-                    1.0,
-                };
-            }
-
-            // Background color
-            uniforms.background_color = .{
-                @as(f32, @floatFromInt(colors.background.r)) / 255.0,
-                @as(f32, @floatFromInt(colors.background.g)) / 255.0,
-                @as(f32, @floatFromInt(colors.background.b)) / 255.0,
-                1.0,
-            };
-
-            // Foreground color
-            uniforms.foreground_color = .{
-                @as(f32, @floatFromInt(colors.foreground.r)) / 255.0,
-                @as(f32, @floatFromInt(colors.foreground.g)) / 255.0,
-                @as(f32, @floatFromInt(colors.foreground.b)) / 255.0,
-                1.0,
-            };
-
-            // Cursor color
-            if (colors.cursor) |cursor_color| {
-                uniforms.cursor_color = .{
-                    @as(f32, @floatFromInt(cursor_color.r)) / 255.0,
-                    @as(f32, @floatFromInt(cursor_color.g)) / 255.0,
-                    @as(f32, @floatFromInt(cursor_color.b)) / 255.0,
                     1.0,
                 };
             }
@@ -2419,14 +2515,18 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     1.0,
                 };
             }
+        }
 
-            // Cursor visibility
-            uniforms.cursor_visible = @intFromBool(self.terminal_state.cursor.visible);
-
-            // Cursor style
-            const cursor_style: renderer.CursorStyle = .fromTerminal(self.terminal_state.cursor.visual_style);
-            uniforms.previous_cursor_style = uniforms.current_cursor_style;
-            uniforms.current_cursor_style = @as(i32, @backingInt(cursor_style));
+        fn updateShaderColor(self: *Self, uniform: *[4]f32, color: terminal.color.RGB) void {
+            const value: [4]f32 = .{
+                @as(f32, @floatFromInt(color.r)) / 255.0,
+                @as(f32, @floatFromInt(color.g)) / 255.0,
+                @as(f32, @floatFromInt(color.b)) / 255.0,
+                1.0,
+            };
+            if (std.meta.eql(uniform.*, value)) return;
+            uniform.* = value;
+            self.frame_dirty = true;
         }
 
         /// Update per-frame custom shader uniforms.
@@ -2614,6 +2714,77 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             );
         }
 
+        const OverlayFeatures = struct {
+            items: [@typeInfo(std.meta.Tag(Overlay.Feature)).@"enum".field_names.len]Overlay.Feature = undefined,
+            len: usize = 0,
+
+            fn init(features: []const Overlay.Feature) OverlayFeatures {
+                var result: OverlayFeatures = .{ .len = features.len };
+                @memcpy(result.items[0..features.len], features);
+                return result;
+            }
+
+            fn slice(self: *const OverlayFeatures) []const Overlay.Feature {
+                return self.items[0..self.len];
+            }
+
+            fn eql(self: *const OverlayFeatures, other: *const OverlayFeatures) bool {
+                if (self.len != other.len) return false;
+                for (self.slice(), other.slice()) |a, b| {
+                    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+                }
+                return true;
+            }
+        };
+
+        fn cachePreedit(self: *Self, value: ?renderer.State.Preedit) Allocator.Error!bool {
+            const incoming: []const renderer.State.Preedit.Codepoint =
+                if (value) |preedit| preedit.codepoints else &.{};
+            if (incoming.len == self.preedit_text.items.len) equal: {
+                for (incoming, self.preedit_text.items) |a, b| {
+                    if (!std.meta.eql(a, b)) break :equal;
+                }
+                return false;
+            }
+
+            try self.preedit_text.resize(self.alloc, incoming.len);
+            @memcpy(self.preedit_text.items, incoming);
+            return true;
+        }
+
+        const CursorDescriptor = struct {
+            viewport: terminal.RenderState.Cursor.Viewport,
+            style: renderer.CursorStyle,
+            wide: @FieldType(terminal.page.Cell, "wide"),
+            color: terminal.color.RGB,
+            text_color: ?terminal.color.RGB,
+            alpha: u8,
+        };
+
+        fn cursorColor(
+            self: *const Self,
+            configured: ?configpkg.Config.TerminalColor,
+            fallback: terminal.color.RGB,
+        ) terminal.color.RGB {
+            const color = configured orelse return fallback;
+            if (color == .color) return color.color.toTerminalRGB();
+
+            const state = &self.terminal_state;
+            const vp = state.cursor.viewport.?;
+            const cell = state.row_data.items(.cells)[vp.y].get(vp.x);
+            const style: terminal.Style = if (cell.raw.hasStyling()) cell.style else .{};
+            const foreground = (color == .@"cell-foreground") != style.flags.inverse;
+
+            return if (foreground)
+                style.fg(.{
+                    .default = state.colors.foreground,
+                    .palette = &state.colors.palette,
+                    .bold = self.config.bold_color,
+                })
+            else
+                style.bg(&state.cursor.cell, &state.colors.palette) orelse state.colors.background;
+        }
+
         const PreeditRange = struct {
             y: terminal.size.CellCountInt,
             x: [2]terminal.size.CellCountInt,
@@ -2630,6 +2801,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         fn rebuildCells(
             self: *Self,
             preedit: ?renderer.State.Preedit,
+            preedit_changed: bool,
+            position: ?terminal.Coordinate,
             cursor_style_: ?renderer.CursorStyle,
             links: *const terminal.RenderState.CellSet,
         ) Allocator.Error!void {
@@ -2652,8 +2825,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             const rebuild = state.dirty == .full or grid_size_diff;
             if (rebuild) {
-                // If we are doing a full rebuild, then we clear the entire cell buffer.
                 self.cells.reset();
+                self.frame_dirty = true;
 
                 // We also reset our padding extension depending on the screen type
                 switch (self.config.padding_color) {
@@ -2683,6 +2856,40 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const row_dirty = row_data.items(.dirty);
             const row_selection = row_data.items(.selection);
             const row_highlights = row_data.items(.highlights);
+
+            // Cursor shaping and IME paint are tied to rows, not to a
+            // full viewport rebuild. A hidden sprite does not affect shaping.
+            if (self.config.font_shaping_break.cursor) {
+                invalidatePosition(row_dirty, self.cursor_position, position, false);
+            }
+            self.cursor_position = position;
+
+            const preedit_position = if (preedit != null) position else null;
+            invalidatePosition(row_dirty, self.preedit_position, preedit_position, preedit_changed);
+            self.preedit_position = preedit_position;
+
+            const descriptor: ?CursorDescriptor = cursor: {
+                if (preedit != null) break :cursor null;
+                const style = cursor_style_ orelse break :cursor null;
+                const viewport = state.cursor.viewport orelse break :cursor null;
+                break :cursor .{
+                    .viewport = viewport,
+                    .style = style,
+                    .wide = state.cursor.cell.wide,
+                    .color = state.colors.cursor orelse
+                        self.cursorColor(self.config.cursor_color, state.colors.foreground),
+                    .text_color = if (style == .block)
+                        self.cursorColor(self.config.cursor_text, state.colors.background)
+                    else
+                        null,
+                    .alpha = if (self.focused)
+                        @intFromFloat(@ceil(255 * self.config.cursor_opacity))
+                    else
+                        255,
+                };
+            };
+            const update_cursor = rebuild or !std.meta.eql(self.cursor_descriptor, descriptor) or
+                (descriptor != null and self.cells.getCursorGlyph() == null);
 
             // If our cell contents buffer is shorter than the screen viewport,
             // we render the rows that fit, starting from the bottom. If instead
@@ -2736,8 +2943,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     self.cells.clear(y);
                 }
 
-                // Unmark the dirty state in our render state.
                 dirty.* = false;
+                self.frame_dirty = true;
 
                 self.rebuildRow(
                     y,
@@ -2758,7 +2965,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
 
             // Setup our cursor rendering information.
-            cursor: {
+            if (update_cursor) cursor: {
+                self.frame_dirty = true;
+                self.cursor_descriptor = descriptor;
+
                 // Clear our cursor by default.
                 self.cells.setCursor(null, null);
                 self.uniforms.cursor_pos = .{
@@ -2766,84 +2976,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     std.math.maxInt(u16),
                 };
 
-                // If the cursor isn't visible on the viewport, don't show
-                // a cursor. Otherwise, get our cursor cell, because we may
-                // need it for styling.
-                const cursor_vp = state.cursor.viewport orelse break :cursor;
-                const cursor_style: terminal.Style = cursor_style: {
-                    const cells = state.row_data.items(.cells);
-                    const cell = cells[cursor_vp.y].get(cursor_vp.x);
-                    break :cursor_style if (cell.raw.hasStyling())
-                        cell.style
-                    else
-                        .{};
-                };
+                const d = descriptor orelse break :cursor;
+                self.addCursor(&state.cursor, d.style, d.color, d.alpha);
 
-                // If we have preedit text, we don't setup a cursor
-                if (preedit != null) break :cursor;
-
-                // If there isn't a cursor visual style requested then
-                // we don't render a cursor.
-                const style = cursor_style_ orelse break :cursor;
-
-                // Determine the cursor color.
-                const cursor_color = cursor_color: {
-                    // If an explicit cursor color was set by OSC 12, use that.
-                    if (state.colors.cursor) |v| break :cursor_color v;
-
-                    // Use our configured color if specified
-                    if (self.config.cursor_color) |v| switch (v) {
-                        .color => |color| break :cursor_color color.toTerminalRGB(),
-
-                        inline .@"cell-foreground",
-                        .@"cell-background",
-                        => |_, tag| {
-                            const fg_style = cursor_style.fg(.{
-                                .default = state.colors.foreground,
-                                .palette = &state.colors.palette,
-                                .bold = self.config.bold_color,
-                            });
-                            const bg_style = cursor_style.bg(
-                                &state.cursor.cell,
-                                &state.colors.palette,
-                            ) orelse state.colors.background;
-
-                            break :cursor_color switch (tag) {
-                                .color => unreachable,
-                                .@"cell-foreground" => if (cursor_style.flags.inverse)
-                                    bg_style
-                                else
-                                    fg_style,
-                                .@"cell-background" => if (cursor_style.flags.inverse)
-                                    fg_style
-                                else
-                                    bg_style,
-                            };
-                        },
-                    };
-
-                    break :cursor_color state.colors.foreground;
-                };
-
-                self.addCursor(
-                    &state.cursor,
-                    style,
-                    cursor_color,
-                );
-
-                // If the cursor is visible then we set our uniforms.
-                if (style == .block) {
-                    const wide = state.cursor.cell.wide;
+                // The text shader only recolors cells under a block cursor.
+                if (d.text_color) |text_color| {
+                    const wide = d.wide;
 
                     self.uniforms.cursor_pos = .{
                         // If we are a spacer tail of a wide cell, our cursor needs
                         // to move back one cell. The saturate is to ensure we don't
                         // overflow but this shouldn't happen with well-formed input.
                         switch (wide) {
-                            .narrow, .spacer_head, .wide => cursor_vp.x,
-                            .spacer_tail => cursor_vp.x -| 1,
+                            .narrow, .spacer_head, .wide => d.viewport.x,
+                            .spacer_tail => d.viewport.x -| 1,
                         },
-                        @intCast(cursor_vp.y),
+                        d.viewport.y,
                     };
 
                     self.uniforms.bools.cursor_wide = switch (wide) {
@@ -2851,44 +2999,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         .wide, .spacer_tail => true,
                     };
 
-                    const uniform_color = if (self.config.cursor_text) |txt| blk: {
-                        // If cursor-text is set, then compute the correct color.
-                        // Otherwise, use the background color.
-                        if (txt == .color) {
-                            // Use the color set by cursor-text, if any.
-                            break :blk txt.color.toTerminalRGB();
-                        }
-
-                        const fg_style = cursor_style.fg(.{
-                            .default = state.colors.foreground,
-                            .palette = &state.colors.palette,
-                            .bold = self.config.bold_color,
-                        });
-                        const bg_style = cursor_style.bg(
-                            &state.cursor.cell,
-                            &state.colors.palette,
-                        ) orelse state.colors.background;
-
-                        break :blk switch (txt) {
-                            // If the cell is reversed, use the opposite cell color instead.
-                            .@"cell-foreground" => if (cursor_style.flags.inverse)
-                                bg_style
-                            else
-                                fg_style,
-                            .@"cell-background" => if (cursor_style.flags.inverse)
-                                fg_style
-                            else
-                                bg_style,
-                            else => unreachable,
-                        };
-                    } else state.colors.background;
-
-                    self.uniforms.cursor_color = .{
-                        uniform_color.r,
-                        uniform_color.g,
-                        uniform_color.b,
-                        255,
-                    };
+                    self.uniforms.cursor_color = .{ text_color.r, text_color.g, text_color.b, 255 };
                 }
             }
 
@@ -2912,14 +3023,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     x += if (cp.wide) 2 else 1;
                 }
             }
-
-            // Update that our cells rebuilt
-            self.cells_rebuilt = true;
-
-            // Log some things
-            // log.debug("rebuildCells complete cached_runs={}", .{
-            //     self.font_shaper_cache.count(),
-            // });
         }
 
         fn rebuildRow(
@@ -3541,6 +3644,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             cursor_state: *const terminal.RenderState.Cursor,
             cursor_style: renderer.CursorStyle,
             cursor_color: terminal.color.RGB,
+            alpha: u8,
         ) void {
             const cursor_vp = cursor_state.viewport orelse return;
 
@@ -3556,11 +3660,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // If we're part of a wide character, we move the cursor back
                 // to the actual character.
                 break :cell .{ true, cursor_vp.x - 1 };
-            };
-
-            const alpha: u8 = if (!self.focused) 255 else alpha: {
-                const alpha = 255 * self.config.cursor_opacity;
-                break :alpha @intFromFloat(@ceil(alpha));
             };
 
             const render = switch (cursor_style) {

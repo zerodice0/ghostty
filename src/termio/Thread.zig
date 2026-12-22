@@ -33,10 +33,6 @@ const Coalesce = struct {
     resize: ?renderer.Size = null,
 };
 
-/// The number of milliseconds before we reset the synchronized output flag
-/// if the running program hasn't already.
-const sync_reset_ms = 1000;
-
 /// The number of milliseconds between each movement during selection scrolling.
 const selection_scroll_ms = 15;
 
@@ -71,7 +67,7 @@ coalesce_data: Coalesce = .{},
 /// the terminal doesn't freeze with a bad actor.
 sync_reset: xev.Timer,
 sync_reset_c: xev.Completion = .{},
-sync_reset_cancel_c: xev.Completion = .{},
+sync_reset_deadline: ?std.Io.Timestamp = null,
 
 flags: packed struct {
     /// This is set to true only when an abnormal exit is detected. It
@@ -301,16 +297,19 @@ fn drainMailbox(
         return;
     }
 
-    // This holds the mailbox lock for the duration of the drain. The
-    // expectation is that all our message handlers will be non-blocking
-    // ENOUGH to not mess up throughput on producers.
     var redraw: bool = false;
     while (mailbox.pop(global.io())) |message| {
-        // Writes to the pty don't change anything we draw, and whatever
-        // the child prints in response queues its own redraw.
+        // Only controls that can affect the renderer need their own wake.
+        // Protocol replies and watchdog requests are not frame boundaries.
         redraw = redraw or switch (message) {
-            .write_small, .write_stable, .write_alloc => false,
-            else => true,
+            .change_config,
+            .inspector,
+            .clear_screen,
+            .scroll_viewport,
+            .jump_to_prompt,
+            .focused,
+            => true,
+            else => false,
         };
 
         log.debug("mailbox message={s}", .{@tagName(message)});
@@ -338,7 +337,7 @@ fn drainMailbox(
                     self.stopScrollTimer();
                 }
             },
-            .jump_to_prompt => |v| try io.jumpToPrompt(v),
+            .jump_to_prompt => |v| io.jumpToPrompt(v),
             .kitty_clipboard_grant_read => |v| {
                 defer v.alloc.free(v.pw);
                 try io.kittyClipboardGrant(v.pw, .read);
@@ -371,19 +370,25 @@ fn drainMailbox(
         }
     }
 
-    // Trigger a redraw after we've drained so we don't waste cyces
-    // messaging a redraw.
+    // All controls drained above share one render notification.
     if (redraw) {
-        try io.renderer_wakeup.notify();
+        try io.notifyRenderer();
     }
 }
 
 fn startSynchronizedOutput(self: *Thread, cb: *CallbackData) void {
-    self.sync_reset.reset(
+    // An earlier completion will observe any extension of the deadline.
+    if (self.sync_reset_c.state() == .active) return;
+    self.armSynchronizedOutput(cb, null);
+}
+
+fn armSynchronizedOutput(self: *Thread, cb: *CallbackData, armed: ?std.Io.Timestamp) void {
+    const next = cb.io.synchronizedOutputWatchdog(armed) orelse return;
+    self.sync_reset_deadline = next.deadline;
+    self.sync_reset.run(
         &self.loop,
         &self.sync_reset_c,
-        &self.sync_reset_cancel_c,
-        sync_reset_ms,
+        next.delay_ms,
         CallbackData,
         cb,
         syncResetCallback,
@@ -416,7 +421,7 @@ fn syncResetCallback(
     r: xev.Timer.RunError!void,
 ) xev.CallbackAction {
     _ = r catch |err| switch (err) {
-        error.Canceled => {},
+        error.Canceled => return .disarm,
         else => {
             log.warn("error during sync reset callback err={}", .{err});
             return .disarm;
@@ -424,7 +429,8 @@ fn syncResetCallback(
     };
 
     const cb = cb_ orelse return .disarm;
-    cb.io.resetSynchronizedOutput();
+    const self = cb.self;
+    self.armSynchronizedOutput(cb, self.sync_reset_deadline);
     return .disarm;
 }
 

@@ -71,7 +71,25 @@ pub fn deinit(self: *A11y, alloc: Allocator) void {
 /// output in other splits is announced too.
 pub fn frameRendered(self: *A11y, surface: *Surface) void {
     self.unpainted_since = null;
+    self.scheduleCheck(surface);
+}
+
+pub fn checkWithoutFrame(self: *A11y, surface: *Surface) void {
+    const core = surface.core() orelse return;
+    const wake = &core.renderer_state.accessibility_wake;
+    if (wake.load(.monotonic) != .queued) return;
+
+    if (self.painted(surface)) {
+        self.scheduleCheck(surface);
+    } else {
+        wake.store(.idle, .monotonic);
+    }
+}
+
+fn scheduleCheck(self: *A11y, surface: *Surface) void {
     if (!self.active or self.check_source != null) return;
+    const core = surface.core() orelse return;
+    core.renderer_state.accessibility_wake.store(.scheduled, .monotonic);
 
     // The same priority as D-Bus, so a busy bus does not delay it.
     self.check_source = glib.idleAddFull(
@@ -100,6 +118,7 @@ fn checkFrame(ud: ?*anyopaque) callconv(.c) c_int {
     const surface: *Surface = @ptrCast(@alignCast(ud orelse return 0));
     const self = surface.a11y();
     self.check_source = null;
+    if (surface.core()) |core| core.renderer_state.accessibility_wake.store(.idle, .monotonic);
     self.notifyIfChanged(surface);
     return 0;
 }
@@ -205,7 +224,11 @@ fn caret(self: *A11y) c_uint {
 
 /// The cached snapshot, built first if needed.
 fn refreshCache(self: *A11y, surface: *Surface) ?*const a11y.text.Snapshot {
-    self.active = true;
+    if (!self.active) {
+        const core = surface.core() orelse return null;
+        self.active = true;
+        core.renderer_state.accessibility_wake.store(.idle, .monotonic);
+    }
 
     // While events are sent, GTK reads the snapshot being announced.
     if (self.emitting) return &self.cache;

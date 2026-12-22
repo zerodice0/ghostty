@@ -3,7 +3,6 @@ const builtin = @import("builtin");
 const assert = @import("../quirks.zig").inlineAssert;
 const Allocator = std.mem.Allocator;
 const global = @import("../global.zig");
-const xev = global.xev;
 const apprt = @import("../apprt.zig");
 const build_config = @import("../build_config.zig");
 const configpkg = @import("../config.zig");
@@ -32,13 +31,6 @@ pub const StreamHandler = struct {
 
     /// The shared render state
     renderer_state: *renderer.State,
-
-    /// The mailbox for notifying the renderer of things.
-    renderer_mailbox: *renderer.Thread.Mailbox,
-
-    /// A handle to wake up the renderer. This hints to the renderer that
-    /// a repaint should happen.
-    renderer_wakeup: xev.Async,
 
     /// The response to use for ENQ requests. The memory is owned by
     /// whoever owns StreamHandler.
@@ -88,6 +80,9 @@ pub const StreamHandler = struct {
     /// to wake up the termio thread.
     termio_messaged: bool = false,
 
+    /// The deadline of the latest DECSET 2026, protected by the renderer mutex.
+    synchronized_output_deadline: ?std.Io.Timestamp = null,
+
     /// This is set to true when we've seen a title escape sequence. We use
     /// this to determine if we need to default the window title.
     seen_title: bool = false,
@@ -108,13 +103,6 @@ pub const StreamHandler = struct {
             self.alloc.destroy(viewer);
             self.tmux_viewer = null;
         }
-    }
-
-    /// This queues a render operation with the renderer thread. The render
-    /// isn't guaranteed to happen immediately but it will happen as soon as
-    /// practical.
-    pub inline fn queueRender(self: *StreamHandler) !void {
-        try self.renderer_wakeup.notify();
     }
 
     /// Change the configuration for this handler.
@@ -150,38 +138,6 @@ pub const StreamHandler = struct {
     inline fn messageWriter(self: *StreamHandler, msg: termio.Message) void {
         self.termio_mailbox.send(msg, self.renderer_state.mutex);
         self.termio_messaged = true;
-    }
-
-    /// Send a renderer message and unlock the renderer state mutex
-    /// if necessary to ensure we don't deadlock.
-    ///
-    /// This assumes the renderer state mutex is locked.
-    inline fn rendererMessageWriter(
-        self: *StreamHandler,
-        msg: renderer.Message,
-    ) void {
-        // See termio.Mailbox.send for more details on how this works.
-
-        // Try instant first. If it works then we can return.
-        if (self.renderer_mailbox.push(msg, .{ .instant = {} }) > 0) {
-            return;
-        }
-
-        // Instant would have blocked. Release the renderer mutex,
-        // wake up the renderer to allow it to process the message,
-        // and then try again.
-        self.renderer_state.mutex.unlock(global.io());
-        defer self.renderer_state.mutex.lockUncancelable(global.io());
-        self.renderer_wakeup.notify() catch |err| {
-            // This is an EXTREMELY unlikely case. We still don't return
-            // and attempt to send the message because its most likely
-            // that everything is fine, but log in case a freeze happens.
-            log.warn(
-                "failed to notify renderer, may deadlock err={}",
-                .{err},
-            );
-        };
-        _ = self.renderer_mailbox.push(msg, .{ .forever = {} });
     }
 
     pub fn vt(
@@ -537,13 +493,7 @@ pub const StreamHandler = struct {
             },
 
             .glyph => |*glyph_req| {
-                const resp = self.terminal.glyphProtocol(self.alloc, glyph_req);
-                switch (glyph_req.*) {
-                    .register, .clear => try self.queueRender(),
-                    .support, .query => {},
-                }
-
-                if (resp) |r| {
+                if (self.terminal.glyphProtocol(self.alloc, glyph_req)) |r| {
                     var buf: [terminal.apc.glyph.Response.max_wire_bytes]u8 = undefined;
                     var writer: std.Io.Writer = .fixed(&buf);
                     try r.formatWire(&writer);
@@ -722,6 +672,12 @@ pub const StreamHandler = struct {
             // We need to start a timer to prevent the emulator being hung
             // forever.
             .synchronized_output => {
+                self.synchronized_output_deadline = if (enabled)
+                    std.Io.Timestamp.now(global.io(), .awake).addDuration(
+                        .fromMilliseconds(termio.Termio.synchronized_output_timeout_ms),
+                    )
+                else
+                    null;
                 if (enabled) self.messageWriter(.{ .start_synchronized_output = {} });
             },
 
@@ -941,6 +897,7 @@ pub const StreamHandler = struct {
         const was_132 = self.terminal.modes.get(.enable_mode_3) and
             self.terminal.modes.get(.@"132_column");
         self.terminal.fullReset();
+        self.synchronized_output_deadline = null;
         try self.setMouseShape(.text);
 
         // xterm goes back to 80 columns if DECCOLM had set 132.

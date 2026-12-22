@@ -33,6 +33,13 @@ preedit: ?Preedit = null,
 /// need about the mouse.
 mouse: Mouse = .{},
 
+/// A pending async notification covers all published output until the
+/// renderer begins draining the mailbox and taking its next snapshot.
+render_wake: RenderWake = .{},
+
+/// GTK enables this on the first accessibility text read.
+accessibility_wake: std.atomic.Value(AccessibilityWake) = .init(.inactive),
+
 /// The number of threads currently waiting to acquire `mutex` via
 /// `lockDemand`. This is not protected by the mutex; it is read by
 /// hot lock/unlock loops (the IO parse thread) in `yieldToDemand` to
@@ -43,6 +50,20 @@ demand: std.atomic.Value(u32) = .init(0),
 /// `unlockDemand` after a demanding waiter releases the mutex, so that
 /// `yieldToDemand` knows the waiter had its turn.
 handoff_gen: std.atomic.Value(u32) = .init(0),
+
+const AccessibilityWake = enum(u8) { inactive, idle, queued, scheduled };
+
+pub const RenderWake = struct {
+    pending: std.atomic.Value(bool) = .init(false),
+
+    pub fn publish(self: *RenderWake) bool {
+        return !self.pending.swap(true, .acq_rel);
+    }
+
+    pub fn begin(self: *RenderWake) void {
+        self.pending.store(false, .release);
+    }
+};
 
 /// How long `yieldToDemand` sleeps waiting for a demanding waiter to
 /// take its turn before giving up. This bounds how long the IO parse
@@ -195,6 +216,19 @@ pub const Preedit = struct {
         };
     }
 };
+
+test "render wake: publications after drain starts get a new edge" {
+    var wake: RenderWake = .{};
+    try std.testing.expect(wake.publish());
+    try std.testing.expect(!wake.publish());
+
+    wake.begin();
+    try std.testing.expect(wake.publish());
+    try std.testing.expect(!wake.publish());
+
+    wake.begin();
+    try std.testing.expect(wake.publish());
+}
 
 const test_hangul_ga: u21 = 0xAC00; // U+AC00 HANGUL SYLLABLE GA
 

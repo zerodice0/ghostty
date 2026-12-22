@@ -22,6 +22,10 @@ pub fn gobj(self: *Self) *Surface {
     return self.surface;
 }
 
+pub fn checkAccessibility(self: *Self) void {
+    self.surface.a11y().checkWithoutFrame(self.surface);
+}
+
 pub fn core(self: *Self) *CoreSurface {
     // This asserts the non-optional because libghostty should only
     // be calling this for initialized surfaces.
