@@ -78,6 +78,20 @@ pub const PageListSearch = struct {
         };
     }
 
+    /// Resume with only the newer context needed by previously unsearched
+    /// starts. In reverse order this context alone cannot produce a match.
+    pub fn resumeAfter(
+        self: *PageListSearch,
+        start: *PageList.List.Node,
+        covered: *PageList.List.Node,
+    ) Allocator.Error!void {
+        try self.window.loadReverseOverlap(covered, start.next, self.list.node_revision);
+        self.pin.node = covered;
+        self.pin.y = covered.rows() - 1;
+        self.pin.x = covered.cols() - 1;
+        self.pin.garbage = false;
+    }
+
     /// Modifies the PageList (to untrack a pin) so the caller must ensure
     /// that it is safe to do so.
     pub fn deinit(self: *PageListSearch) void {

@@ -188,6 +188,40 @@ pub const SlidingWindow = struct {
         self.data_offset = 0;
     }
 
+    /// Only consider reverse starts in the last `len` buffered bytes.
+    pub fn skipToSuffix(self: *SlidingWindow, len: usize) void {
+        self.data_offset = self.data.len() -| len;
+    }
+
+    /// Seed a reverse window with newer context. It is too short to match
+    /// on its own but allows starts in any subsequently appended page.
+    pub fn loadReverseOverlap(
+        self: *SlidingWindow,
+        first: ?*PageList.List.Node,
+        stop: ?*PageList.List.Node,
+        revision: u64,
+    ) Allocator.Error!void {
+        assert(self.direction == .reverse and self.needle.len > 0);
+        self.clearAndRetainCapacity();
+        self.direction = .forward;
+        defer self.direction = .reverse;
+
+        var rem = self.needle.len - 1;
+        var node_ = first;
+        while (node_) |node| : (node_ = node.next) {
+            if (rem == 0 or node == stop) break;
+            var preserved = try node.pagePreservingState(self.alloc);
+            defer preserved.deinit();
+            const page = preserved.page();
+            const wrapped = page.getRow(page.size.rows - 1).wrap;
+            rem -= (try self.appendPage(node, page, wrapped, revision, .prefix, rem)).content_len;
+        }
+
+        // The rings were just cleared, so their input is contiguous.
+        std.mem.reverse(u8, self.data.getPtrSlice(0, self.data.len())[0]);
+        std.mem.reverse(Meta, self.meta.getPtrSlice(0, self.meta.len())[0]);
+    }
+
     fn recycleMeta(self: *SlidingWindow, meta: *Meta) void {
         if (meta.cell_map.capacity > self.spare_cell_map.capacity) {
             std.mem.swap(std.ArrayList(point.Coordinate), &self.spare_cell_map, &meta.cell_map);
@@ -348,7 +382,7 @@ pub const SlidingWindow = struct {
 
         // Our data offset now moves to needle.len - 1 from the end so
         // that we can handle the overlap case.
-        self.data_offset = self.data.len() - self.needle.len + 1;
+        self.data_offset = self.data.len() - (self.needle.len - 1);
 
         self.assertIntegrity();
         return null;
@@ -622,7 +656,7 @@ pub const SlidingWindow = struct {
 
         const page = preserved.page();
         const last_row_wrapped = page.getRow(page.size.rows - 1).wrap;
-        return self.appendPage(node, page, last_row_wrapped, revision);
+        return self.appendPage(node, page, last_row_wrapped, revision, .full, 0);
     }
 
     /// Append a node only when its last row is soft wrapped.
@@ -640,7 +674,44 @@ pub const SlidingWindow = struct {
         const page = preserved.page();
         const last_row_wrapped = page.getRow(page.size.rows - 1).wrap;
         if (!last_row_wrapped) return null;
-        return try self.appendPage(node, page, last_row_wrapped, 0);
+        return try self.appendPage(node, page, last_row_wrapped, 0, .full, 0);
+    }
+
+    const PageRange = enum { full, prefix, suffix };
+
+    pub fn appendEditSuffix(
+        self: *SlidingWindow,
+        node: *PageList.List.Node,
+        revision: u64,
+        len: usize,
+        cross_hard: bool,
+    ) Allocator.Error!?usize {
+        var preserved = try node.pagePreservingState(self.alloc);
+        defer preserved.deinit();
+        const page = preserved.page();
+        const wrapped = page.getRow(page.size.rows - 1).wrap;
+        if (!wrapped and !cross_hard) return null;
+        return (try self.appendPage(node, page, wrapped, revision, .suffix, len)).content_len;
+    }
+
+    /// Load one candidate page and only the newer context it can use.
+    pub fn loadReversePage(
+        self: *SlidingWindow,
+        node: *PageList.List.Node,
+        stop: *PageList.List.Node,
+        revision: u64,
+        cross_hard: bool,
+    ) Allocator.Error!void {
+        var preserved = try node.pagePreservingState(self.alloc);
+        defer preserved.deinit();
+        const page = preserved.page();
+        const wrapped = page.getRow(page.size.rows - 1).wrap;
+        if (wrapped or cross_hard) {
+            try self.loadReverseOverlap(node.next, stop, revision);
+        } else {
+            self.clearAndRetainCapacity();
+        }
+        _ = try self.appendPage(node, page, wrapped, revision, .full, 0);
     }
 
     /// Copy one preserved page into the window's owned search buffers.
@@ -654,6 +725,8 @@ pub const SlidingWindow = struct {
         page: *const terminal.Page,
         last_row_wrapped: bool,
         revision: u64,
+        comptime range: PageRange,
+        limit: usize,
     ) Allocator.Error!AppendResult {
         var meta: Meta = .{
             .node = node,
@@ -668,28 +741,32 @@ pub const SlidingWindow = struct {
         const encoded = &self.encoded;
         encoded.clearRetainingCapacity();
 
-        // Encode the page into the buffer.
-        const formatter: PageFormatter = formatter: {
-            var formatter: PageFormatter = .init(page, .{
-                .emit = .plain,
-                .unwrap = true,
-            });
-            formatter.point_map = .{
-                .alloc = self.alloc,
-                .map = &meta.cell_map,
-            };
-            break :formatter formatter;
-        };
-        formatter.format(&encoded.writer) catch {
-            // writer uses anyerror but the only realistic error on
-            // an ArrayList is out of memory.
-            return error.OutOfMemory;
+        var formatter: PageFormatter = .init(page, .{ .emit = .plain, .unwrap = true });
+        formatter.point_map = .{ .alloc = self.alloc, .map = &meta.cell_map };
+
+        const complete_page = if (comptime range == .prefix) complete: {
+            // A truncated format is a prefix of the original stream. Grow
+            // the row range when it has not yet produced enough bytes.
+            const last_y = page.size.rows - 1;
+            var end_y: size.CellCountInt = 0;
+            while (true) {
+                formatter.end_y = end_y;
+                formatter.format(&encoded.writer) catch return error.OutOfMemory;
+                if (end_y == last_y) break :complete true;
+                if (encoded.written().len >= limit) break :complete false;
+                encoded.clearRetainingCapacity();
+                meta.cell_map.clearRetainingCapacity();
+                end_y = @intCast(@min(last_y, 2 * @as(usize, end_y) + 1));
+            }
+        } else complete: {
+            formatter.format(&encoded.writer) catch return error.OutOfMemory;
+            break :complete true;
         };
         assert(meta.cell_map.items.len == encoded.written().len);
 
         // If the node we're adding isn't soft-wrapped, we add the
         // trailing newline.
-        if (!last_row_wrapped) {
+        if (complete_page and !last_row_wrapped) {
             encoded.writer.writeByte('\n') catch return error.OutOfMemory;
             try meta.cell_map.append(
                 self.alloc,
@@ -702,7 +779,23 @@ pub const SlidingWindow = struct {
 
         // If our written data is empty, then there is nothing to
         // add to our data set.
-        const written = encoded.written();
+        const text = encoded.written();
+        const written = switch (range) {
+            .full => text,
+            .suffix => suffix: {
+                const skip = text.len -| limit;
+                if (skip == 0) break :suffix text;
+                const points = meta.cell_map.items;
+                std.mem.copyForwards(point.Coordinate, points[0 .. points.len - skip], points[skip..]);
+                meta.cell_map.shrinkRetainingCapacity(text.len - skip);
+                break :suffix text[skip..];
+            },
+            .prefix => prefix: {
+                const len = @min(limit, text.len);
+                meta.cell_map.shrinkRetainingCapacity(len);
+                break :prefix text[0..len];
+            },
+        };
         if (written.len == 0) {
             self.recycleMeta(&meta);
             self.assertIntegrity();

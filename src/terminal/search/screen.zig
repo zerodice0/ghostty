@@ -38,6 +38,8 @@ const reloadActive_tw = tripwire.module(enum {
 /// restart the full scrollback search.
 pub const ScreenSearch = struct {
     const LiveNodes = std.AutoHashMapUnmanaged(*PageList.List.Node, u64);
+    const max_edit_candidates = 4096;
+    const max_edit_pages = 32;
 
     const StoredHighlight = struct {
         const Chunks = std.MultiArrayList(FlattenedHighlight.Chunk);
@@ -150,6 +152,13 @@ pub const ScreenSearch = struct {
         /// to determine if we need to search more history.
         start_pin: *Pin,
 
+        /// A drained batch covers all starts in its fed pages. This
+        /// remembers that frontier while the next batch is still buffered.
+        covered: ?*PageList.List.Node = null,
+        edit_origin: ?*PageList.List.Node,
+        node_revision: u64,
+        resize_revision: u64,
+
         pub fn deinit(self: *HistorySearch, screen: *Screen) void {
             self.searcher.deinit();
             screen.pages.untrackPin(self.start_pin);
@@ -256,6 +265,89 @@ pub const ScreenSearch = struct {
     pub fn needle(self: *const ScreenSearch) []const u8 {
         assert(self.active.window.direction == .forward);
         return self.active.window.needle;
+    }
+
+    /// Reuse the immutable, searched portion of history for a longer prefix.
+    /// The caller must hold the terminal lock.
+    pub fn extend(self: *ScreenSearch, new_needle: []const u8) Allocator.Error!?ScreenSearch {
+        const old = self.needle();
+        if (new_needle.len <= old.len or
+            !std.ascii.eqlIgnoreCase(old, new_needle[0..old.len])) return null;
+
+        const history = if (self.history) |*h| h else return null;
+        const list = &self.screen.pages;
+        if (list.node_revision != history.node_revision or
+            list.resize_revision != history.resize_revision or
+            history.start_pin.garbage or history.searcher.pin.garbage) return null;
+
+        const seam = list.getTopLeft(.active).node;
+        if (history.edit_origin != seam or history.start_pin.node != seam) return null;
+        const covered = if (self.state == .history_feed)
+            history.searcher.pin.node
+        else
+            history.covered orelse return null;
+        if (covered == seam or self.history_results.len > max_edit_candidates) return null;
+
+        // Every new match starts where the old prefix matched. Re-search
+        // only pages with candidates, once per page, in newest-first order.
+        var candidates: [max_edit_pages]*PageList.List.Node = undefined;
+        var count: usize = 0;
+        for (0..self.history_results.len) |i| {
+            const nodes = self.history_results.atPtr(i).view().chunks.items(.node);
+            if (nodes[nodes.len - 1] == seam) continue;
+            if (count > 0 and candidates[count - 1] == nodes[0]) continue;
+            if (count == candidates.len) return null;
+            candidates[count] = nodes[0];
+            count += 1;
+        }
+
+        // For dense queries, formatting each candidate page and its
+        // overlap costs more than a single linear scan.
+        if (count > 4) {
+            var node = seam.prev.?;
+            for (1..count * 4) |_| {
+                if (node == covered) return null;
+                node = node.prev.?;
+            }
+        }
+
+        const alloc = self.allocator();
+        var replacement: ScreenSearch = try .init(alloc, self.screen, new_needle);
+        errdefer replacement.deinit();
+        const next_history = &replacement.history.?;
+        const window = &next_history.searcher.window;
+        const cross_hard = std.mem.indexOfScalar(u8, new_needle, '\n') != null;
+
+        // Re-search matches ending in the mutable seam. Keep just enough
+        // older bytes to cross it, and stop at the covered frontier.
+        window.skipToSuffix(new_needle.len - 1);
+        var rem = new_needle.len - 1;
+        var older = seam.prev.?;
+        while (rem > 0) : (older = older.prev.?) {
+            rem -= (try window.appendEditSuffix(older, list.node_revision, rem, cross_hard)) orelse break;
+            if (older == covered) break;
+        }
+        try replacement.collectEditMatches(window);
+
+        // These matches end strictly before the seam. A fixed-length
+        // match has the same ordering by start and by end in the stream.
+        for (candidates[0..count]) |node| {
+            try window.loadReversePage(node, seam, list.node_revision, cross_hard);
+            try replacement.collectEditMatches(window);
+        }
+
+        try next_history.searcher.resumeAfter(seam, covered);
+        replacement.state = .history_feed;
+        return replacement;
+    }
+
+    fn collectEditMatches(self: *ScreenSearch, window: *SlidingWindow) Allocator.Error!void {
+        const alloc = self.allocator();
+        while (window.next()) |hl| {
+            var stored = try StoredHighlight.init(alloc, hl);
+            errdefer stored.deinit(alloc);
+            try self.history_results.pushBack(alloc, stored);
+        }
     }
 
     /// Returns the total number of matches found so far.
@@ -368,6 +460,8 @@ pub const ScreenSearch = struct {
             self.state = .complete;
             return;
         };
+
+        if (self.state == .history_feed) self.history.?.covered = history.pin.node;
 
         // Future: we may want to feed multiple pages at once here to
         // lower the frequency of lock acquisitions.
@@ -529,6 +623,7 @@ pub const ScreenSearch = struct {
         // Try to consume all the loaded matches in one go, because
         // the search is generally fast for loaded data.
         const alloc = self.allocator();
+        errdefer history.edit_origin = null;
         while (history.searcher.next()) |hl| {
             // Ignore selections that are found within the starting
             // node since those are covered by the active area search.
@@ -636,6 +731,9 @@ pub const ScreenSearch = struct {
                 self.history = .{
                     .searcher = search,
                     .start_pin = pin,
+                    .edit_origin = history_node,
+                    .node_revision = list.node_revision,
+                    .resize_revision = list.resize_revision,
                 };
 
                 // We don't need to update any history since we had no history
@@ -885,6 +983,130 @@ pub const ScreenSearch = struct {
         return true;
     }
 };
+
+fn prependSearchRow(list: *PageList, text: []const u8, wrap: bool) !void {
+    var allocation = try list.allocatePage(.{ .cols = list.cols, .rows = 1 });
+    defer allocation.deinit();
+    const page = allocation.page();
+    page.size.rows = 1;
+    const row = page.getRow(0);
+    row.wrap = wrap;
+    row.blank = false;
+    const cells = page.getCells(row);
+    for (text, cells[0..text.len]) |c, *cell| cell.* = .init(c);
+    try allocation.finalize(.prepend, .{});
+}
+
+fn expectSameScreenMatches(cold: *const ScreenSearch, incremental: *const ScreenSearch) !void {
+    try testing.expectEqual(cold.matchesLen(), incremental.matchesLen());
+    for (0..cold.matchesLen()) |i| {
+        const a = cold.matchAt(i).?;
+        const b = incremental.matchAt(i).?;
+        try testing.expectEqual(a.top_x, b.top_x);
+        try testing.expectEqual(a.bot_x, b.bot_x);
+        try testing.expectEqual(a.chunks.len, b.chunks.len);
+        for (0..a.chunks.len) |j| try testing.expectEqual(a.chunks.get(j), b.chunks.get(j));
+    }
+}
+
+test "extending a search uses covered history and searches both seams" {
+    const alloc = testing.allocator;
+    var t: Terminal = try .init(testing.io, alloc, .{
+        .cols = 8,
+        .rows = 2,
+        .max_scrollback_bytes = std.math.maxInt(usize),
+    });
+    defer t.deinit(alloc);
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("xxxx\r\nABaBAx");
+
+    const screen = t.screens.active;
+    const list = &screen.pages;
+    try prependSearchRow(list, "aBA-AB", true);
+    try prependSearchRow(list, "ttABAB", true);
+    try prependSearchRow(list, "ABaBAX", false);
+
+    var old: ScreenSearch = try .init(alloc, screen, "ab");
+    defer old.deinit();
+    try old.tick();
+    try old.feed();
+    try old.tick();
+    // The last feed has loaded a page that the old query hasn't searched.
+    try old.feed();
+    try testing.expect(try old.select(.next));
+
+    stream.nextSlice("\x1b[HaBAx");
+    var incremental = (try old.extend("aBaBA")) orelse return error.TestUnexpectedResult;
+    defer incremental.deinit();
+    try incremental.searchAll();
+
+    var cold: ScreenSearch = try .init(alloc, screen, "aBaBA");
+    defer cold.deinit();
+    try cold.searchAll();
+    try testing.expect(cold.history_results.len >= 3);
+    try expectSameScreenMatches(&cold, &incremental);
+    try testing.expect(incremental.selected == null);
+
+    // Another edit can reuse the resulting coverage, including the tail.
+    var longer = (try incremental.extend("abABax")) orelse return error.TestUnexpectedResult;
+    defer longer.deinit();
+    try longer.searchAll();
+    var cold_longer: ScreenSearch = try .init(alloc, screen, "abABax");
+    defer cold_longer.deinit();
+    try cold_longer.searchAll();
+    try expectSameScreenMatches(&cold_longer, &longer);
+
+    var old_line: ScreenSearch = try .init(alloc, screen, "ax");
+    defer old_line.deinit();
+    try old_line.searchAll();
+
+    var across_line = (try old_line.extend("ax\ntt")) orelse return error.TestUnexpectedResult;
+    defer across_line.deinit();
+    try across_line.searchAll();
+
+    var cold_line: ScreenSearch = try .init(alloc, screen, "ax\ntt");
+    defer cold_line.deinit();
+    try cold_line.searchAll();
+    try testing.expectEqual(1, cold_line.history_results.len);
+    try expectSameScreenMatches(&cold_line, &across_line);
+}
+
+test "extending after a resize round trip searches newly hidden text" {
+    const alloc = testing.allocator;
+    var t: Terminal = try .init(testing.io, alloc, .{
+        .cols = 8,
+        .rows = 2,
+        .max_scrollback_bytes = std.math.maxInt(usize),
+    });
+    defer t.deinit(alloc);
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("first\r\nlast");
+
+    const screen = t.screens.active;
+    const list = &screen.pages;
+    try prependSearchRow(list, "bit", false);
+
+    var old: ScreenSearch = try .init(alloc, screen, "ab");
+    defer old.deinit();
+    try old.searchAll();
+    try testing.expectEqual(0, old.matchesLen());
+
+    const revision = list.node_revision;
+    try list.resize(.{ .rows = 3 });
+    const top = list.getTopLeft(.active);
+    const page = top.node.page();
+    for ("abc", 0..) |c, x| page.getRowAndCell(@intCast(x), top.y).cell.* = .init(c);
+    try list.resize(.{ .rows = 2 });
+    try testing.expectEqual(revision, list.node_revision);
+    try testing.expect((try old.extend("abc")) == null);
+
+    var cold: ScreenSearch = try .init(alloc, screen, "abc");
+    defer cold.deinit();
+    try cold.searchAll();
+    try testing.expectEqual(1, cold.matchesLen());
+}
 
 test "simple search" {
     const alloc = testing.allocator;

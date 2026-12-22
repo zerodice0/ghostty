@@ -17,8 +17,7 @@
 //! * `noop` parses the corpus but searches nothing. This is the process and
 //!   setup baseline for the other modes.
 //! * `typing` searches for every prefix of `--needle` in turn, starting a new
-//!   search for each one, as the search thread does when the needle changes
-//!   while a user types.
+//!   search for each one.
 //! * `report` runs `typing` and prints the timings of each prefix's search,
 //!   including the longest single history `feed`. It is intended for
 //!   inspecting a corpus rather than timing comparisons.
@@ -28,7 +27,7 @@
 //!   iteration, moving forward through the matches and then backward.
 //! * `live` keeps a `TerminalSearch` open. Each iteration writes `--live-lines`
 //!   deterministic lines, feeds the search, and runs it until it catches up.
-//! * `edit` runs a `TerminalSearch` for each UTF-8 code point added to or
+//! * `edit` updates a `TerminalSearch` for each UTF-8 code point added to or
 //!   deleted from the needle, ending each iteration with no active search.
 //!
 //! `--loops` is the number of iterations of the selected workload.
@@ -432,11 +431,8 @@ fn stepEdit(ptr: *anyopaque) Benchmark.Error!void {
 }
 
 fn changeNeedle(self: *ScrollbackSearch, active: *?TerminalSearch, needle: []const u8) !void {
-    if (active.*) |*s| s.deinit(&self.terminal);
-    active.* = null;
-    if (needle.len == 0) return;
-    active.* = try .init(self.alloc, needle);
-    try self.catchUp(&active.*.?, false);
+    _ = try TerminalSearch.changeNeedle(active, self.alloc, &self.terminal, needle);
+    if (active.*) |*s| try self.catchUp(s, false);
 }
 
 test ScrollbackSearch {

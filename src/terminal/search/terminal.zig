@@ -101,6 +101,42 @@ pub const TerminalSearch = struct {
         };
     }
 
+    /// Change the query, keeping any safely reusable history. A non-empty
+    /// replacement still needs an initial feed. The terminal must be locked.
+    pub fn changeNeedle(
+        active: *?TerminalSearch,
+        alloc: Allocator,
+        t: *Terminal,
+        query: []const u8,
+    ) Allocator.Error!bool {
+        if (active.*) |*search| {
+            if (std.ascii.eqlIgnoreCase(search.needle(), query)) return false;
+        } else if (query.len == 0) return false;
+
+        if (query.len == 0) {
+            active.*.?.deinit(t);
+            active.* = null;
+            return true;
+        }
+
+        var next: TerminalSearch = try .init(alloc, query);
+        errdefer next.deinit(t);
+
+        if (active.*) |*search| {
+            var it = search.screens.iterator();
+            while (it.next()) |entry| {
+                if (!search.screenIsValid(&t.screens, entry.key, entry.value)) continue;
+                const replacement = (try entry.value.extend(query)) orelse continue;
+                next.screens.put(entry.key, replacement);
+                next.screen_generations.put(entry.key, t.screens.generation(entry.key));
+            }
+            search.deinit(t);
+        }
+
+        active.* = next;
+        return true;
+    }
+
     /// Release all state. The terminal must be the same one given to
     /// every other call, or null if the terminal has already been
     /// deinitialized. When the terminal is alive this releases tracked

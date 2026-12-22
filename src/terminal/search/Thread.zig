@@ -285,47 +285,25 @@ fn select(self: *Thread, sel: ScreenSearch.Select) !void {
 fn changeNeedle(self: *Thread, needle: []const u8) !void {
     log.debug("changing search needle to '{s}'", .{needle});
 
-    // Stop the previous search
+    const had_search = self.search != null;
     if (self.search) |*s| {
-        // If our search is unchanged, do nothing.
         if (std.ascii.eqlIgnoreCase(s.needle(), needle)) return;
-
-        {
-            self.opts.mutex.lockUncancelable(global.io());
-            defer self.opts.mutex.unlock(global.io());
-            s.deinit(self.opts.terminal);
-        }
-        self.search = null;
-        self.notify_state = .{};
-
-        // When the search changes then we need to emit that it stopped.
-        if (self.opts.event_cb) |cb| {
-            cb(
-                .{ .total_matches = 0 },
-                self.opts.event_userdata,
-            );
-            cb(
-                .{ .selected_match = null },
-                self.opts.event_userdata,
-            );
-            cb(
-                .{ .viewport_matches = &.{} },
-                self.opts.event_userdata,
-            );
-        }
+    } else if (needle.len == 0) return;
+    {
+        self.opts.mutex.lockUncancelable(global.io());
+        defer self.opts.mutex.unlock(global.io());
+        if (!try TerminalSearch.changeNeedle(&self.search, self.alloc, self.opts.terminal, needle)) return;
+        if (self.search) |*search| self.feedLocked(search);
     }
 
-    // No needle means stop the search.
-    if (needle.len == 0) return;
-
-    // Setup our search state.
-    self.search = try .init(self.alloc, needle);
     self.notify_state = .{};
-
-    // We need to grab the terminal lock and do an initial feed.
-    self.opts.mutex.lockUncancelable(global.io());
-    defer self.opts.mutex.unlock(global.io());
-    self.feedLocked(&self.search.?);
+    if (had_search) {
+        if (self.opts.event_cb) |cb| {
+            cb(.{ .total_matches = 0 }, self.opts.event_userdata);
+            cb(.{ .selected_match = null }, self.opts.event_userdata);
+            cb(.{ .viewport_matches = &.{} }, self.opts.event_userdata);
+        }
+    }
 }
 
 /// Notify about any changes to the search state by diffing against

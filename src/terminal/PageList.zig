@@ -450,6 +450,9 @@ page_serial_epoch: u64,
 /// Adding a page without invalidating existing coordinates does not advance it.
 node_revision: u64 = 0,
 
+/// Resizes can make previously immutable history rows writable.
+resize_revision: u64 = 0,
+
 /// Byte size of the raw backing mappings owned by active page nodes. This is
 /// logical scrollback accounting and does not change while a mapping is
 /// decommitted. It excludes encoded storage and unused preheated pool items.
@@ -1348,6 +1351,11 @@ pub const Resize = struct {
 /// TODO: docs
 pub fn resize(self: *PageList, opts: Resize) Allocator.Error!void {
     defer self.assertIntegrity();
+    if ((opts.rows orelse self.rows) != self.rows or
+        (opts.cols orelse self.cols) != self.cols)
+    {
+        self.resize_revision += 1;
+    }
 
     // Resizing forces all nodes to be decompressed today so we need to
     // reschedule compression.
