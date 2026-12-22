@@ -16,10 +16,13 @@ const Health = @import("../../renderer.zig").Health;
 const log = std.log.scoped(.opengl);
 
 /// Options for beginning a frame.
-pub const Options = struct {};
+pub const Options = struct {
+    draw_framebuffer: gl.Framebuffer,
+};
 
 renderer: *Renderer,
 target: *Target,
+draw_framebuffer: gl.Framebuffer,
 
 /// Begin encoding a frame.
 pub fn begin(
@@ -30,11 +33,10 @@ pub fn begin(
     /// The target is presented via the provided renderer's API when completed.
     target: *Target,
 ) !Self {
-    _ = opts;
-
     return .{
         .renderer = renderer,
         .target = target,
+        .draw_framebuffer = opts.draw_framebuffer,
     };
 }
 
@@ -44,16 +46,18 @@ pub inline fn renderPass(
     self: *const Self,
     attachments: []const RenderPass.Options.Attachment,
 ) RenderPass {
-    _ = self;
-    return RenderPass.begin(.{ .attachments = attachments });
+    return RenderPass.begin(.{
+        .attachments = attachments,
+        .draw_framebuffer = self.draw_framebuffer,
+    });
 }
 
 /// Complete this frame and present the target.
 ///
 /// If `sync` is true, this will block until the frame is presented.
 ///
-/// NOTE: For OpenGL, `sync` is ignored and we never block, instead
-/// pushing the newly presented and exported frame to the frame queue.
+/// OpenGL always waits for GPU completion, but never waits for the
+/// app to present the exported frame.
 pub fn complete(self: *const Self, sync: bool) void {
     _ = sync;
 
@@ -67,6 +71,7 @@ pub fn complete(self: *const Self, sync: bool) void {
         const presentation_health = self.renderer.presentationHealth();
         const frame = self.renderer.api.present(
             self.target.*,
+            self.draw_framebuffer,
             presentation_health,
         ) catch |err| {
             log.warn("failed to present render target: err={}", .{err});

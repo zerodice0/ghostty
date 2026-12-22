@@ -1350,6 +1350,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 sc.deinit();
                 self.swap_chain = null;
             }
+            if (@hasDecl(GraphicsAPI, "releaseDrawTarget")) self.api.releaseDrawTarget();
             self.images.releaseKittyBuffers();
 
             // Release the shaders as well if we're unrealized.
