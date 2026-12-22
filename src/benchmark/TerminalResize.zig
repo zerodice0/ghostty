@@ -10,7 +10,9 @@
 //! ping-pongs the terminal between two sizes. A full cycle returns the
 //! terminal to its original dimensions so the state reaches a steady
 //! state after the first cycle and every iteration performs
-//! equivalent work.
+//! equivalent work. `--tracked-pins=N` adds pins spread over primary
+//! history during setup to measure the cost of tracking them through
+//! resize. With no history there are no extra pins to track.
 const TerminalResize = @This();
 
 const std = @import("std");
@@ -27,6 +29,7 @@ const log = std.log.scoped(.@"terminal-resize-bench");
 opts: Options,
 alloc: Allocator,
 terminal: Terminal,
+tracked_pins: []*terminalpkg.Pin = &.{},
 
 pub const Options = struct {
     /// The resize pattern to benchmark. See Mode.
@@ -35,6 +38,9 @@ pub const Options = struct {
     /// Multiplier on the number of resize cycles each step runs. This
     /// is useful to make a benchmark run long enough for profiling.
     loops: u32 = 1,
+
+    /// Extra tracked pins distributed over primary scrollback.
+    @"tracked-pins": u32 = 0,
 
     /// The initial size of the terminal. This is also the size that
     /// every resize cycle returns to.
@@ -113,6 +119,7 @@ pub fn create(
 }
 
 pub fn destroy(self: *TerminalResize, alloc: Allocator) void {
+    self.clearTrackedPins();
     self.terminal.deinit(alloc);
     alloc.destroy(self);
 }
@@ -143,6 +150,7 @@ fn targetRows(self: *const TerminalResize) u16 {
 
 fn setup(ptr: *anyopaque) Benchmark.Error!void {
     const self: *TerminalResize = @ptrCast(@alignCast(ptr));
+    self.clearTrackedPins();
 
     // Always reset our terminal state. Note this doesn't resize, but
     // create initializes (and steps return) the terminal to the
@@ -157,6 +165,10 @@ fn setup(ptr: *anyopaque) Benchmark.Error!void {
     // session.
     self.fill();
     try self.replayData();
+    self.trackPins() catch |err| {
+        log.warn("error tracking resize benchmark pins err={}", .{err});
+        return error.BenchmarkFailed;
+    };
 
     // Reflow only happens when wraparound mode is set (it is by
     // default). We only disable it after filling so the fill itself
@@ -164,6 +176,47 @@ fn setup(ptr: *anyopaque) Benchmark.Error!void {
     if (self.opts.mode == .@"cols-no-reflow") {
         self.terminal.modes.set(.wraparound, false);
     }
+}
+
+fn trackPins(self: *TerminalResize) Allocator.Error!void {
+    const count = self.opts.@"tracked-pins";
+    if (count == 0) return;
+
+    const pages = &self.terminal.screens.get(.primary).?.pages;
+    const scrollbar = pages.scrollbar();
+    const history_rows = scrollbar.total - scrollbar.len;
+    if (history_rows == 0) return;
+
+    const pins = try self.alloc.alloc(*terminalpkg.Pin, count);
+    errdefer self.alloc.free(pins);
+    var tracked: usize = 0;
+    errdefer {
+        for (pins[0..tracked]) |pin| pages.untrackPin(pin);
+    }
+
+    // Start each lookup at the last sampled row so the setup walks the
+    // page list only once, even when many rows are sampled.
+    var pos = pages.getTopLeft(.history);
+    var prev_row: usize = 0;
+    for (pins, 0..) |*pin, i| {
+        const row: usize = if (pins.len == 1)
+            history_rows / 2
+        else
+            @intCast(@as(u128, i) * (history_rows - 1) / (pins.len - 1));
+        pos = pos.down(row - prev_row).?;
+        pin.* = try pages.trackPin(pos);
+        tracked += 1;
+        prev_row = row;
+    }
+    self.tracked_pins = pins;
+}
+
+fn clearTrackedPins(self: *TerminalResize) void {
+    if (self.tracked_pins.len == 0) return;
+    const pages = &self.terminal.screens.get(.primary).?.pages;
+    for (self.tracked_pins) |pin| pages.untrackPin(pin);
+    self.alloc.free(self.tracked_pins);
+    self.tracked_pins = &.{};
 }
 
 /// Write deterministic synthetic content to the terminal. The goal is
@@ -354,4 +407,32 @@ test TerminalResize {
 
     const bench = impl.benchmark();
     _ = try bench.run(.once);
+}
+
+test "TerminalResize tracks pins across primary history" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const impl = try create(alloc, .{
+        .@"terminal-rows" = 4,
+        .@"terminal-cols" = 20,
+        .@"fill-lines" = 50,
+        .@"tracked-pins" = 3,
+    });
+    defer impl.destroy(alloc);
+
+    const pages = &impl.terminal.screens.get(.primary).?.pages;
+    const original_count = pages.countTrackedPins();
+    try setup(impl);
+
+    const history_rows = pages.total_rows - pages.rows;
+    try testing.expect(history_rows > 2);
+    try testing.expectEqual(original_count + 3, pages.countTrackedPins());
+    const top = pages.getTopLeft(.history);
+    const rows = [_]usize{ 0, (history_rows - 1) / 2, history_rows - 1 };
+    for (impl.tracked_pins, rows) |pin, row| {
+        try testing.expect(pin.eql(top.down(row).?));
+    }
+
+    try impl.resizeTerminal(impl.targetCols(), impl.terminal.rows);
+    try testing.expectEqual(original_count + 3, pages.countTrackedPins());
 }
