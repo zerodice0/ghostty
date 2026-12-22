@@ -487,6 +487,11 @@ const PlannedPlacement = struct {
     /// Where the root is pinned, or null when the root is virtual.
     root: ?RootPin,
 
+    const Resolution = struct {
+        root: ?RootPin,
+        depth: u32 = 0,
+    };
+
     const RootPin = struct {
         node: *Node,
 
@@ -496,6 +501,7 @@ const PlannedPlacement = struct {
 
         y: u16,
         x: u16,
+        viewport: bool,
     };
 };
 
@@ -682,35 +688,52 @@ pub const ScreenPlan = struct {
         // Page ordinals locate pinned roots: resident pages for
         // KITTY_IMAGE_STORAGE and history pages for
         // KITTY_IMAGE_PAGE_PLACEMENTS.
-        var ordinals: std.AutoHashMapUnmanaged(*Node, u32) = .empty;
-        defer ordinals.deinit(alloc);
-        const first_resident_node = screen.pages.getTopLeft(.active).node;
+        var positions: PagePositions = .empty;
+        defer positions.deinit(alloc);
+        const active_top = screen.pages.getTopLeft(.active);
+        const viewport_top = if (screen.pages.viewport == .active)
+            active_top
+        else
+            screen.pages.getTopLeft(.viewport);
         var first_resident: u32 = 0;
         {
             var node = screen.pages.pages.first;
-            var ordinal: u32 = 0;
+            var position: PagePosition = .{ .ordinal = 0, .row = 0 };
             while (node) |current| : ({
                 node = current.next;
-                ordinal += 1;
+                position.ordinal += 1;
+                position.row += current.rows();
             }) {
-                if (current == first_resident_node) first_resident = ordinal;
-                try ordinals.put(alloc, current, ordinal);
+                if (current == active_top.node) first_resident = position.ordinal;
+                try positions.put(alloc, current, position);
             }
         }
+        var viewport_start = positions.get(viewport_top.node).?;
+        viewport_start.row += viewport_top.y;
 
         var resident: std.ArrayList(PlannedPlacement) = .empty;
         defer resident.deinit(alloc);
         var history: std.ArrayList(PlannedPlacement) = .empty;
         defer history.deinit(alloc);
 
+        var resolved: PlacementRoots = .empty;
+        defer resolved.deinit(alloc);
         var it = storage.placements.iterator();
         while (it.next()) |entry| {
-            const planned = plan(
+            const resolution = try resolveRoot(
+                alloc,
                 storage,
-                &ordinals,
-                entry.key_ptr.*,
+                &positions,
+                viewport_start,
+                &resolved,
                 entry.value_ptr,
             ) orelse continue;
+            const planned: PlannedPlacement = .{
+                .key = entry.key_ptr.*,
+                .placement = entry.value_ptr,
+                .depth = resolution.depth,
+                .root = resolution.root,
+            };
             if (planned.root) |root| {
                 if (root.ordinal < first_resident) {
                     try history.append(alloc, planned);
@@ -724,7 +747,6 @@ pub const ScreenPlan = struct {
 
         const payloads = try planPayloads(
             alloc,
-            screen,
             images,
             resident.items,
             history.items,
@@ -790,49 +812,71 @@ pub const ScreenPlan = struct {
         return keyLessThan(lhs.key, rhs.key);
     }
 
-    /// Find one placement's root (see `PlannedPlacement`). Returns null
-    /// when the placement can't be located and is left out of the
-    /// snapshot: its root's pin was pruned, a parent is missing, or its
-    /// parents form a loop.
-    fn plan(
+    const PagePosition = struct { ordinal: u32, row: u64 };
+    const PagePositions = std.AutoHashMapUnmanaged(*Node, PagePosition);
+    const PlacementRoots = std.AutoHashMapUnmanaged(
+        *const Placement,
+        ?PlannedPlacement.Resolution,
+    );
+
+    /// Resolve an ancestor chain without recursion. A null memo entry
+    /// marks both a visit on the current walk and an unencodable chain;
+    /// either case invalidates all descendants of that entry.
+    fn resolveRoot(
+        alloc: Allocator,
         storage: *const ImageStorage,
-        ordinals: *const std.AutoHashMapUnmanaged(*Node, u32),
-        key: PlacementKey,
+        positions: *const PagePositions,
+        viewport_start: PagePosition,
+        resolved: *PlacementRoots,
         placement: *const Placement,
-    ) ?PlannedPlacement {
-        var depth: u32 = 0;
+    ) Allocator.Error!?PlannedPlacement.Resolution {
+        var added: u32 = 0;
         var current = placement;
-        while (true) switch (current.location) {
-            .relative => |rel| {
-                // A chain longer than the placement count must loop.
-                depth += 1;
-                if (depth > storage.placements.count()) return null;
-                current = storage.placements.getPtr(rel.parent) orelse
-                    return null;
-            },
-
-            .virtual => return .{
-                .key = key,
-                .placement = placement,
-                .depth = depth,
-                .root = null,
-            },
-
-            .pin => |pin| {
-                if (pin.garbage) return null;
-                return .{
-                    .key = key,
-                    .placement = placement,
-                    .depth = depth,
-                    .root = .{
-                        .node = pin.node,
-                        .ordinal = ordinals.get(pin.node) orelse return null,
-                        .y = pin.y,
-                        .x = pin.x,
-                    },
-                };
-            },
+        const base: PlannedPlacement.Resolution = while (true) {
+            switch (current.location) {
+                .relative => |rel| {
+                    const entry = try resolved.getOrPut(alloc, current);
+                    if (entry.found_existing) break entry.value_ptr.* orelse return null;
+                    entry.value_ptr.* = null;
+                    added += 1;
+                    current = storage.placements.getPtr(rel.parent) orelse return null;
+                },
+                .virtual => break .{ .root = null },
+                .pin => |pin| {
+                    if (pin.garbage) return null;
+                    const position = positions.get(pin.node) orelse return null;
+                    const row = position.row + pin.y;
+                    break .{
+                        .root = .{
+                            .node = pin.node,
+                            .ordinal = position.ordinal,
+                            .y = pin.y,
+                            .x = pin.x,
+                            // Viewport coordinates start at the viewport's top
+                            // but do not end at its bottom.
+                            .viewport = position.ordinal >= viewport_start.ordinal and
+                                row >= viewport_start.row and
+                                row - viewport_start.row <= std.math.maxInt(u32),
+                        },
+                    };
+                },
+            }
         };
+
+        // Walk just the newly visited links again to fill their memo slots
+        // with decreasing depths, leaving the already resolved tail alone.
+        const result: PlannedPlacement.Resolution = .{
+            .root = base.root,
+            .depth = base.depth + added,
+        };
+        var ancestor = result;
+        current = placement;
+        for (0..added) |_| {
+            resolved.getPtr(current).?.* = ancestor;
+            current = storage.placements.getPtr(current.location.relative.parent).?;
+            ancestor.depth -= 1;
+        }
+        return result;
     }
 
     /// Encode the KITTY_IMAGE_STORAGE record. Call this right after the
@@ -869,7 +913,6 @@ pub const ScreenPlan = struct {
     /// sorted into the order they are written. See `PlannedPayload`.
     fn planPayloads(
         alloc: Allocator,
-        screen: *const TerminalScreen,
         images: []const *const Image,
         resident: []const PlannedPlacement,
         history: []const PlannedPlacement,
@@ -897,12 +940,7 @@ pub const ScreenPlan = struct {
                     .node = null,
                     .ordinal = 0,
                 };
-                const pin: TerminalPageList.Pin = .{
-                    .node = root.node,
-                    .y = root.y,
-                    .x = root.x,
-                };
-                if (screen.pages.pointFromPin(.viewport, pin) != null) {
+                if (root.viewport) {
                     break :candidate .{ .stage = .viewport, .node = null, .ordinal = 0 };
                 }
                 break :candidate switch (group.stage) {
@@ -1214,15 +1252,14 @@ fn encodePayload(
     payload: PlannedPayload,
 ) EncodeError!void {
     const bytes = payload.bytes();
-    const writer = destination.begin(.kitty_image_payload);
-    errdefer destination.cancel();
-    try encodeKey(writer, key);
-    try io.writeInt(writer, u32, payload.image.id);
-    try io.writeInt(writer, u32, payload.frame);
-    try io.writeInt(writer, u64, bytes.len);
-    assert(writer.end == payload_header_len);
-    try writer.writeAll(bytes);
-    try destination.finish();
+    var header: [payload_header_len]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&header);
+    encodeKey(&writer, key) catch unreachable;
+    io.writeInt(&writer, u32, payload.image.id) catch unreachable;
+    io.writeInt(&writer, u32, payload.frame) catch unreachable;
+    io.writeInt(&writer, u64, bytes.len) catch unreachable;
+    assert(writer.end == header.len);
+    try destination.writeBorrowed(.kitty_image_payload, &header, bytes);
 }
 
 // ---------------------------------------------------------------------------

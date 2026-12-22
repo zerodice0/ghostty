@@ -325,6 +325,7 @@ pub const Decoded = struct {
 pub const Decoder = struct {
     source: *std.Io.Reader,
     state: State,
+    page_scratch: page.Scratch = .{},
 
     const State = union(enum) {
         /// `ready` has not been called.
@@ -435,6 +436,8 @@ pub const Decoder = struct {
     ) ReadyError!Decoded {
         assert(self.state == .start);
         errdefer self.state = .failed;
+        // The decoder owns inline scratch but may be abandoned between calls.
+        defer self.page_scratch.deinit(alloc);
         const reader = self.source;
 
         // Read the envelope, which is currently just a verification step.
@@ -487,12 +490,13 @@ pub const Decoder = struct {
         for (0..screen_count) |_| {
             // Decode the screen and move it into the slot for its key.
             const key = key: {
-                var decoded = try screen.decode(
+                var decoded = try screen.decodeWithScratch(
                     reader,
                     header,
                     io_,
                     alloc,
                     screen_options,
+                    &self.page_scratch,
                 );
                 errdefer decoded.deinit();
 
@@ -873,12 +877,14 @@ pub const Decoder = struct {
             // accumulated new history. Generation and width checks above keep
             // the destination compatible, while per-page finalization enforces
             // its current scrollback limits.
-            const rows = history.decodePage(
+            defer self.page_scratch.deinit(alloc);
+            const rows = history.decodePageWithScratch(
                 self.source,
                 header,
                 alloc,
                 restored,
                 state.page_options,
+                &self.page_scratch,
             ) catch |err| switch (err) {
                 // The page no longer fits the screen's scrollback limits,
                 // e.g. because post-cut output consumed the budget, so it

@@ -244,6 +244,19 @@ pub fn decodePage(
     terminal_screen: *TerminalScreen,
     options: DecodeOptions,
 ) DecodePageError!usize {
+    var scratch: page.Scratch = .{};
+    defer scratch.deinit(alloc);
+    return decodePageWithScratch(source, record_header, alloc, terminal_screen, options, &scratch);
+}
+
+pub fn decodePageWithScratch(
+    source: *std.Io.Reader,
+    record_header: record.Header,
+    alloc: Allocator,
+    terminal_screen: *TerminalScreen,
+    options: DecodeOptions,
+    scratch: *page.Scratch,
+) DecodePageError!usize {
     // PAGE exposes its exact capacity before decoding the payload, allowing
     // the destination PageList to allocate the final backing memory once.
     var decoder: page.Decoder = undefined;
@@ -252,7 +265,7 @@ pub fn decodePage(
         decoder.capacity(),
     );
     defer allocation.deinit();
-    try decoder.decode(allocation.page(), alloc);
+    try decoder.decodeWithScratch(allocation.page(), alloc, scratch);
 
     const rows = allocation.page().size.rows;
     const contains_prompt = hasSemanticPrompt(allocation.page());
@@ -319,14 +332,18 @@ pub const Decoder = struct {
             return error.ExistingHistory;
         }
 
+        var scratch: page.Scratch = .{};
+        defer scratch.deinit(alloc);
+
         // Native row totals remain derived from the actual PAGE dimensions.
         for (0..self.header.page_count) |_| {
-            _ = try decodePage(
+            _ = try decodePageWithScratch(
                 self.source,
                 try record.nextHeader(self.source),
                 alloc,
                 terminal_screen,
                 options,
+                &scratch,
             );
         }
 

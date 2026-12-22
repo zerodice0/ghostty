@@ -249,6 +249,17 @@ pub const Decoder = struct {
         destination: *TerminalPage,
         alloc: Allocator,
     ) DecodeError!void {
+        var scratch: Scratch = .{};
+        defer scratch.deinit(alloc);
+        try self.decodeWithScratch(destination, alloc, &scratch);
+    }
+
+    pub fn decodeWithScratch(
+        self: *Decoder,
+        destination: *TerminalPage,
+        alloc: Allocator,
+        scratch: *Scratch,
+    ) DecodeError!void {
         var expected = self.capacity();
         if (destination.capacity.rows < expected.rows) {
             return error.InvalidDestinationCapacity;
@@ -276,6 +287,7 @@ pub const Decoder = struct {
                 alloc,
                 destination,
                 self.header,
+                scratch,
             );
         } else if (remaining <= max_staged_payload) {
             // Stage the payload with one bulk read. The whole payload passes
@@ -293,6 +305,7 @@ pub const Decoder = struct {
                 alloc,
                 destination,
                 self.header,
+                scratch,
             );
             if (staged_reader.bufferedLen() != 0) {
                 return error.PayloadNotExhausted;
@@ -306,6 +319,7 @@ pub const Decoder = struct {
                 alloc,
                 destination,
                 self.header,
+                scratch,
             );
         }
         try self.record_reader.finish();
@@ -318,6 +332,18 @@ pub const Decoder = struct {
         if (comptime build_options.slow_runtime_safety) {
             try destination.verifyIntegrity(alloc);
         }
+    }
+};
+
+/// Reusable encoded ID remaps. The inline leaves require no allocator
+/// ownership; `deinit` releases any overflow allocated by a decode.
+pub const Scratch = struct {
+    styles: grid.StyleRemap = .empty,
+    hyperlinks: grid.HyperlinkRemap = .empty,
+
+    pub fn deinit(self: *Scratch, alloc: Allocator) void {
+        self.styles.deinit(alloc);
+        self.hyperlinks.deinit(alloc);
     }
 };
 
@@ -392,7 +418,9 @@ fn decodePayload(
     var page = TerminalPage.init(capacity) catch
         return error.OutOfMemory;
     errdefer page.deinit();
-    try decodePayloadBody(reader, alloc, &page, header);
+    var scratch: Scratch = .{};
+    defer scratch.deinit(alloc);
+    try decodePayloadBody(reader, alloc, &page, header, &scratch);
     return page;
 }
 
@@ -404,24 +432,14 @@ fn decodePayloadBody(
     alloc: Allocator,
     page: *TerminalPage,
     header: Header,
+    scratch: *Scratch,
 ) PayloadDecodeError!void {
     page.pauseIntegrityChecks(true);
     defer page.pauseIntegrityChecks(false);
-
-    // Pages without styles or hyperlinks, the common case for plain
-    // scrollback, skip the remap tables entirely: every encoded cell ID
-    // resolves to the default through the empty remap.
-    var style_remap: grid.StyleRemap = if (header.style_count > 0)
-        grid.StyleRemap.init(alloc) catch return error.OutOfMemory
-    else
-        .empty;
-    defer style_remap.deinit(alloc);
-
-    var hyperlink_remap: grid.HyperlinkRemap = if (header.hyperlink_count > 0)
-        grid.HyperlinkRemap.init(alloc) catch return error.OutOfMemory
-    else
-        .empty;
-    defer hyperlink_remap.deinit(alloc);
+    const style_remap = &scratch.styles;
+    defer style_remap.reset();
+    const hyperlink_remap = &scratch.hyperlinks;
+    defer hyperlink_remap.reset();
 
     // Styles. The complete fixed-size entry is parsed from the buffered
     // payload when possible so each entry costs no reader calls.
@@ -458,7 +476,7 @@ fn decodePayloadBody(
                 valid,
             ) catch 0;
         } else 0;
-        style_remap.put(native_id, decoded_id);
+        try style_remap.put(alloc, native_id, decoded_id);
     }
 
     // Hyperlinks
@@ -477,15 +495,15 @@ fn decodePayloadBody(
 
         // Zero records an ignored table entry. Grid decoding treats every
         // reference to it as no hyperlink.
-        hyperlink_remap.put(native_id, decoded_id);
+        try hyperlink_remap.put(alloc, native_id, decoded_id);
     }
 
     // Rows and cells
     try grid.decode(
         page,
         reader,
-        &style_remap,
-        &hyperlink_remap,
+        style_remap,
+        hyperlink_remap,
     );
 
     // Every accepted table entry took one reference through `add` so grid
@@ -495,21 +513,8 @@ fn decodePayloadBody(
     // which deduplicated to the same native ID each surrender their own
     // reference; unused entries then become dead and disappear from
     // canonical re-encoding.
-    var style_it = style_remap.seen.iterator(.{});
-    while (style_it.next()) |encoded_id| {
-        const id = style_remap.entries[encoded_id];
-        if (id != 0) page.styles.release(page.memory, id);
-    }
-
-    // Hyperlink insertion likewise creates one temporary reference for every
-    // accepted wire table entry. Release through the encoded-ID remap rather
-    // than the native set so duplicate values which deduplicated to the same
-    // native ID each surrender their own reference.
-    var hyperlink_it = hyperlink_remap.seen.iterator(.{});
-    while (hyperlink_it.next()) |encoded_id| {
-        const id = hyperlink_remap.entries[encoded_id];
-        if (id != 0) page.hyperlink_set.release(page.memory, id);
-    }
+    style_remap.releaseAll(&page.styles, page.memory);
+    hyperlink_remap.releaseAll(&page.hyperlink_set, page.memory);
 }
 
 /// The fixed logical dimensions, table counts, and allocation hints at the
@@ -1343,6 +1348,77 @@ test "decode accepts unordered sparse hyperlink IDs" {
             second_id,
         ).uri.slice(decoded.memory),
     );
+}
+
+test "reused page scratch keeps first sparse IDs and forgets previous pages" {
+    const testing = std.testing;
+    const high = std.math.maxInt(u16);
+    var scratch: Scratch = .{};
+    defer scratch.deinit(testing.allocator);
+
+    for ([_]bool{ true, false }) |has_tables| {
+        const header: Header = .{
+            .columns = 2,
+            .rows = 1,
+            .style_count = if (has_tables) 7 else 0,
+            .hyperlink_count = if (has_tables) 2 else 0,
+            .style_capacity = 8,
+            .hyperlink_capacity_bytes = 512,
+            .grapheme_capacity_bytes = 0,
+            .string_capacity_bytes = 128,
+        };
+        var body: [256]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&body);
+        if (has_tables) {
+            // The first mapping to zero still wins a duplicate. A second
+            // sparse style and five leaves exercise reuse of both stores.
+            try io.writeInt(&writer, u16, high);
+            try style.encode(.{}, &writer);
+            try io.writeInt(&writer, u16, high);
+            try style.encode(.{ .flags = .{ .italic = true } }, &writer);
+            for ([_]u16{ 0x1000, 0x2000, 0x3000, 0x4000, 0x5000 }) |id| {
+                try io.writeInt(&writer, u16, id);
+                try style.encode(.{ .flags = .{ .bold = true } }, &writer);
+            }
+            for ([_][]const u8{ "first", "second" }, 1..) |uri, id| {
+                try io.writeInt(&writer, u16, high);
+                try hyperlink.encode(.{ .id = .{ .implicit = @intCast(id) }, .uri = uri }, &writer);
+            }
+        }
+        try writer.writeByte(@bitCast(grid.Row{ .cell_width = .eight }));
+        try io.writeInt(&writer, u16, 2);
+        try io.writeInt(&writer, u64, @bitCast(grid.Cell{
+            .content = 'a',
+            .style_id = high,
+            .hyperlink_id = high,
+        }));
+        try io.writeInt(&writer, u64, @bitCast(grid.Cell{
+            .content = 'b',
+            .style_id = 0x5000,
+        }));
+        try io.writeInt(&writer, u32, 0);
+
+        var page = try TerminalPage.init(try header.pageCapacity());
+        defer page.deinit();
+        var reader: std.Io.Reader = .fixed(writer.buffered());
+        try decodePayloadBody(&reader, testing.allocator, &page, header, &scratch);
+        try page.verifyIntegrity(testing.allocator);
+        const cells = page.getCells(page.getRow(0));
+        try testing.expectEqual(@as(u16, 0), cells[0].style_id);
+        if (has_tables) {
+            try testing.expect(page.styles.get(page.memory, cells[1].style_id).flags.bold);
+            try testing.expectEqual(@as(usize, 1), page.styles.count());
+            const id = page.lookupHyperlink(&cells[0]).?;
+            try testing.expectEqualStrings(
+                "first",
+                page.hyperlink_set.get(page.memory, id).uri.slice(page.memory),
+            );
+            try testing.expectEqual(@as(usize, 1), page.hyperlink_set.count());
+        } else {
+            try testing.expectEqual(@as(u16, 0), cells[1].style_id);
+            try testing.expect(!cells[0].hyperlink);
+        }
+    }
 }
 
 test "decode defaults missing sparse cell references" {

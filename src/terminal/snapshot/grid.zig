@@ -233,6 +233,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const test_fixture = @import("fixture.zig");
 const io = @import("io.zig");
+const getOffset = @import("../size.zig").getOffset;
 const terminal_hyperlink = @import("../hyperlink.zig");
 const terminal_page = @import("../page.zig");
 const terminal_style = @import("../style.zig");
@@ -480,7 +481,6 @@ pub fn encode(
         // case, satisfy every pair rule vacuously. Trailing default cells
         // are narrow, so checking the encoded prefix against the full row
         // width covers every pair.
-        const wide_mask: u64 = comptime @bitCast(Cell{ .width = 3 });
         if (word_or & wide_mask != 0) {
             for (cells[0..count], 0..) |*cell, x| switch (cell.wide) {
                 .narrow => {},
@@ -529,9 +529,7 @@ pub fn encode(
                     continue;
                 },
                 .eight => {
-                    // Hyperlink IDs live in a native side table, but we
-                    // embed them in ours, so if we have any hyperlinks we
-                    // need to fall back to the loop below.
+                    // Only the unlinked row can be copied as one slice.
                     const witness: Cell = @bitCast(word_or);
                     if (!witness.hyperlink and witness.hyperlink_id == 0) {
                         const needed = 3 + count * 8;
@@ -571,13 +569,14 @@ pub fn encode(
             ),
 
             .eight => {
-                // Hyperlink IDs live in a native side table, but we embed
-                // them in ours, so if we have any hyperlinks we need
-                // to fallback to the loop below.
                 if (comptime bulk_codec) {
                     const witness: Cell = @bitCast(word_or);
-                    if (!witness.hyperlink and witness.hyperlink_id == 0) {
-                        try writer.writeAll(std.mem.sliceAsBytes(cells[0..count]));
+                    if (witness.hyperlink_id == 0) {
+                        if (witness.hyperlink) {
+                            try encodeLinkedCells(page, cells[0..count], writer);
+                        } else {
+                            try writer.writeAll(std.mem.sliceAsBytes(cells[0..count]));
+                        }
                         continue;
                     }
                 }
@@ -598,6 +597,58 @@ pub fn encode(
     }
 
     try encodeGraphemes(page, writer);
+}
+
+/// Write unlinked runs directly, and resolve the native map only for
+/// linked runs, whose wire words need the mapped ID.
+fn encodeLinkedCells(
+    page: *const TerminalPage,
+    cells: []const TerminalCell,
+    writer: *std.Io.Writer,
+) std.Io.Writer.Error!void {
+    const links = page.hyperlink_map.map(page.memory);
+    var start: usize = 0;
+    while (start < cells.len) {
+        const linked = cells[start].hyperlink;
+        var end = start + 1;
+        while (end < cells.len and cells[end].hyperlink == linked) : (end += 1) {}
+        const run = cells[start..end];
+        start = end;
+        if (!linked) {
+            try writer.writeAll(std.mem.sliceAsBytes(run));
+            continue;
+        }
+
+        const bytes = run.len * @sizeOf(u64);
+        if (writer.unusedCapacityLen() >= bytes) {
+            encodeLinkRun(page, &links, run, writer.unusedCapacitySlice()[0..bytes]);
+            writer.advance(bytes);
+            continue;
+        }
+
+        var remaining = run;
+        var buffer: [64 * @sizeOf(u64)]u8 = undefined;
+        while (remaining.len != 0) {
+            const count: usize = @min(remaining.len, buffer.len / @sizeOf(u64));
+            const out = buffer[0 .. count * @sizeOf(u64)];
+            encodeLinkRun(page, &links, remaining[0..count], out);
+            try writer.writeAll(out);
+            remaining = remaining[count..];
+        }
+    }
+}
+
+fn encodeLinkRun(
+    page: *const TerminalPage,
+    links: *const terminal_hyperlink.Map.Unmanaged,
+    run: []const TerminalCell,
+    out: []u8,
+) void {
+    for (run, 0..) |*cell, i| {
+        const offset = getOffset(TerminalCell, page.memory, cell);
+        const id = links.get(offset) orelse unreachable;
+        std.mem.writeInt(u64, out[i * 8 ..][0..8], cellBits(cell.*, id), .little);
+    }
 }
 
 /// The encoded cell count (through the last nonzero cell) and the bitwise
@@ -894,42 +945,55 @@ pub fn decode(
                 reader,
                 cells[0..count],
             ),
-            .four => _ = try decodeWordCells(
-                .four,
-                page,
-                row,
-                cells,
-                count,
-                reader,
-                style_remap,
-                hyperlink_remap,
-            ),
+            .four => {
+                const total = @as(usize, count) * 4;
+                if (comptime bulk_codec) {
+                    if (reader.bufferedLen() >= total) {
+                        const words = cellWords(cells[0..count]);
+                        copyFourWords(words, reader.buffered()[0..total]);
+                        reader.toss(total);
+                        normalizeBulk(
+                            .four,
+                            page,
+                            row,
+                            cells[0..count],
+                            style_remap,
+                            hyperlink_remap,
+                        );
+                        continue;
+                    }
+                }
+                try decodeWordCells(
+                    .four,
+                    page,
+                    row,
+                    cells,
+                    count,
+                    reader,
+                    style_remap,
+                    hyperlink_remap,
+                );
+            },
             .eight => {
                 if (comptime bulk_codec) {
                     // Read the encoded words directly into page storage,
                     // then normalize them in place. The raw words are only
                     // ever touched as integers until normalization makes
                     // them valid cells.
-                    const words: [*]u64 = @ptrCast(cells.ptr);
                     try reader.readSliceAll(
                         std.mem.sliceAsBytes(cells[0..count]),
                     );
-                    var row_or: u64 = 0;
-                    for (0..count) |x| {
-                        row_or |= words[x];
-                        applyCell(
-                            page,
-                            row,
-                            cells,
-                            x,
-                            words[x],
-                            style_remap,
-                            hyperlink_remap,
-                        );
-                    }
-                    normalizeWideRow(.eight, row, cells, count, row_or);
+                    normalizeBulk(
+                        .eight,
+                        page,
+                        row,
+                        cells[0..count],
+                        style_remap,
+                        hyperlink_remap,
+                    );
+                    continue;
                 } else {
-                    _ = try decodeWordCells(
+                    try decodeWordCells(
                         .eight,
                         page,
                         row,
@@ -1104,11 +1168,169 @@ inline fn widenValue(
     return value;
 }
 
-/// Decode one row of width-four or fallback full-width cells through the
-/// complete per-cell normalization path.
-///
-/// Returns the bitwise OR of every decoded wire word so callers can gate
-/// the trailing wide-pair resolution pass without a second scan.
+const WordVector = @Vector(4, u64);
+const VectorPtr = *align(@alignOf(u64)) WordVector;
+const wide_mask: u64 = @bitCast(Cell{ .width = 3 });
+
+fn cellWords(cells: []TerminalCell) []u64 {
+    return @as([*]u64, @ptrCast(cells.ptr))[0..cells.len];
+}
+
+fn copyFourWords(words: []u64, bytes: []const u8) void {
+    var i: usize = 0;
+    while (i + 4 <= words.len) : (i += 4) {
+        const src: *align(1) const @Vector(4, u32) = @ptrCast(bytes[i * 4 ..].ptr);
+        const dst: VectorPtr = @ptrCast(words[i..].ptr);
+        dst.* = @intCast(src.*);
+    }
+    while (i < words.len) : (i += 1) {
+        words[i] = std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little);
+    }
+}
+
+/// Normalize integer words before treating them as native cells. The
+/// canonical codepoint case only checks each vector; rare reserved values
+/// use the same field rules as the streaming codec.
+fn normalizeBulk(
+    comptime width: Cell.EncodedWidth,
+    page: *TerminalPage,
+    row: *TerminalRow,
+    cells: []TerminalCell,
+    style_remap: *const StyleRemap,
+    hyperlink_remap: *const HyperlinkRemap,
+) void {
+    const kind_mask: u64 = @bitCast(Cell{ .kind = 3 });
+    const semantic_mask: u64 = @bitCast(Cell{ .semantic_content = 3 });
+    const content_mask: u64 = @bitCast(Cell{ .content = 0xFFFFFF });
+    const scalar_max: u64 = @bitCast(Cell{ .content = 0x10FFFF });
+    const surrogate_mask: u64 = @bitCast(Cell{ .content = 0xFFF800 });
+    const surrogate: u64 = @bitCast(Cell{ .content = 0xD800 });
+    const kitty: u64 = @bitCast(Cell{ .content = kitty_virtual_placeholder });
+
+    const words = cellWords(cells);
+    var vector_or: WordVector = @splat(0);
+    var saw_kitty = false;
+    var i: usize = 0;
+    while (i + 4 <= words.len) : (i += 4) {
+        const lanes: VectorPtr = @ptrCast(words[i..].ptr);
+        const raw = lanes.*;
+        vector_or |= raw;
+        const content = raw & @as(WordVector, @splat(content_mask));
+        if (@reduce(.Or, (raw & @as(WordVector, @splat(kind_mask))) != @as(WordVector, @splat(0))) or
+            (width == .eight and @reduce(.Or, (raw & @as(WordVector, @splat(semantic_mask))) ==
+                @as(WordVector, @splat(semantic_mask)))) or
+            @reduce(.Or, content > @as(WordVector, @splat(scalar_max))) or
+            @reduce(.Or, (content & @as(WordVector, @splat(surrogate_mask))) ==
+                @as(WordVector, @splat(surrogate))))
+        {
+            for (words[i..][0..4]) |*word| normalizeWord(row, word);
+        } else {
+            saw_kitty = saw_kitty or @reduce(.Or, content == @as(WordVector, @splat(kitty)));
+        }
+    }
+    var row_or = @reduce(.Or, vector_or);
+    for (words[i..]) |*word| {
+        row_or |= word.*;
+        normalizeWord(row, word);
+    }
+    if (saw_kitty) row.kitty_virtual_placeholder = true;
+
+    const style_mask: u64 = @bitCast(Cell{ .style_id = std.math.maxInt(u16) });
+    if (row_or & style_mask != 0) {
+        var start: usize = 0;
+        while (start < words.len) {
+            const key = words[start] & style_mask;
+            var end = start + 1;
+            while (end < words.len and words[end] & style_mask == key) : (end += 1) {}
+            if (key != 0) {
+                const wire: Cell = @bitCast(key);
+                const id = style_remap.get(wire.style_id);
+                if (id != 0) {
+                    page.styles.useMultiple(page.memory, id, @intCast(end - start));
+                    row.styled = true;
+                }
+                if (id != wire.style_id) {
+                    const mapped: u64 = @bitCast(Cell{ .style_id = id });
+                    for (words[start..end]) |*word| word.* = (word.* & ~style_mask) | mapped;
+                }
+            }
+            start = end;
+        }
+    }
+
+    if (comptime width == .eight) {
+        const link_id_mask: u64 = @bitCast(Cell{ .hyperlink_id = std.math.maxInt(u16) });
+        const link_flag: u64 = @bitCast(Cell{ .hyperlink = true });
+        const link_mask = link_id_mask | link_flag;
+        if (row_or & link_mask != 0) {
+            var free = page.hyperlinkCellsFree();
+            var start: usize = 0;
+            while (start < words.len) {
+                const key = words[start] & link_id_mask;
+                var end = start + 1;
+                while (end < words.len and words[end] & link_id_mask == key) : (end += 1) {}
+                const wire: Cell = @bitCast(key);
+                const id = if (free != 0 and key != 0) hyperlink_remap.get(wire.hyperlink_id) else 0;
+                const linked = if (id != 0) @min(free, end - start) else 0;
+                for (words[start..][0..linked]) |*word| word.* = (word.* & ~link_mask) | link_flag;
+                if (linked != 0) page.setHyperlinkRun(row, cells[start..][0..linked], id);
+                free -= linked;
+                for (words[start + linked .. end]) |*word| word.* &= ~link_mask;
+                start = end;
+            }
+        }
+        if (row_or & wide_mask != 0) normalizeWideBulk(words, row.wrap and cells.len == page.size.cols);
+    }
+}
+
+fn normalizeWord(row: *TerminalRow, word: *u64) void {
+    var wire: Cell = @bitCast(word.*);
+    normalizeCellFields(row, &wire);
+    word.* = @bitCast(wire);
+}
+
+/// Wide pairs are valid exactly when the adjacent wire width agrees.
+/// Carry the original previous width across vector blocks even if it
+/// was degraded in the preceding store.
+fn normalizeWideBulk(words: []u64, allow_final_head: bool) void {
+    const wide: u64 = @bitCast(Cell{ .width = 1 });
+    const tail: u64 = @bitCast(Cell{ .width = 2 });
+    const head: u64 = @bitCast(Cell{ .width = 3 });
+    const zero: WordVector = @splat(0);
+    const vwide: WordVector = @splat(wide);
+    const vtail: WordVector = @splat(tail);
+
+    var i: usize = 0;
+    var previous: u64 = 0;
+    while (i + 4 < words.len) : (i += 4) {
+        const lanes: VectorPtr = @ptrCast(words[i..].ptr);
+        const raw = lanes.*;
+        const widths = raw & @as(WordVector, @splat(wide_mask));
+        const before = @shuffle(u64, widths, @as(WordVector, @splat(previous)), @Vector(4, i32){ -1, 0, 1, 2 });
+        const after = @shuffle(u64, widths, @as(WordVector, @splat(words[i + 4] & wide_mask)), @Vector(4, i32){ 1, 2, 3, -1 });
+        const missing_tail = @select(u64, widths == vwide, after ^ vtail, zero);
+        const missing_wide = @select(u64, widths == vtail, before ^ vwide, zero);
+        const misplaced_head = @select(u64, widths == @as(WordVector, @splat(head)), widths, zero);
+        const invalid = (missing_tail | missing_wide | misplaced_head) != zero;
+        if (@reduce(.Or, invalid)) {
+            lanes.* = raw & ~@select(u64, invalid, @as(WordVector, @splat(wide_mask)), zero);
+        }
+        previous = widths[3];
+    }
+    while (i < words.len) : (i += 1) {
+        const current = words[i] & wide_mask;
+        const valid = switch (current) {
+            wide => i + 1 < words.len and words[i + 1] & wide_mask == tail,
+            tail => previous == wide,
+            head => allow_final_head and i + 1 == words.len,
+            else => true,
+        };
+        if (!valid) words[i] &= ~wide_mask;
+        previous = current;
+    }
+}
+
+/// Decode one row that cannot use the native bulk codec.
 fn decodeWordCells(
     comptime width: Cell.EncodedWidth,
     page: *TerminalPage,
@@ -1118,7 +1340,7 @@ fn decodeWordCells(
     reader: *std.Io.Reader,
     style_remap: *const StyleRemap,
     hyperlink_remap: *const HyperlinkRemap,
-) DecodeError!u64 {
+) DecodeError!void {
     const size = comptime width.size();
     var row_or: u64 = 0;
 
@@ -1145,7 +1367,7 @@ fn decodeWordCells(
         }
         reader.toss(total);
         normalizeWideRow(width, row, cells, count, row_or);
-        return row_or;
+        return;
     }
 
     // Streaming sources fall back to per-cell reads.
@@ -1163,7 +1385,6 @@ fn decodeWordCells(
         );
     }
     normalizeWideRow(width, row, cells, count, row_or);
-    return row_or;
 }
 
 /// Resolve wide-pair relationships for one decoded row.
@@ -1181,7 +1402,6 @@ inline fn normalizeWideRow(
     row_or: u64,
 ) void {
     if (comptime width != .eight) return;
-    const wide_mask: u64 = comptime @bitCast(Cell{ .width = 3 });
     if (row_or & wide_mask == 0) return;
     for (0..count) |x| normalizeWide(row, cells, x);
 }
@@ -1225,6 +1445,33 @@ fn applyCell(
     wire.hyperlink_id = 0;
     wire.hyperlink = false;
 
+    normalizeCellFields(row, &wire);
+
+    // IDs belong to the encoded page. The table owns one reference and
+    // each decoded cell owns one additional reference.
+    if (wire.style_id != 0) {
+        wire.style_id = style_remap.get(wire.style_id);
+        if (wire.style_id != 0) {
+            page.styles.use(page.memory, wire.style_id);
+            row.styled = true;
+        }
+    }
+
+    storeCell(cell, @bitCast(wire));
+
+    if (link_encoded != 0) link: {
+        const link_native = hyperlink_remap.get(link_encoded);
+        if (link_native == 0) break :link;
+
+        // A full map leaves this cell unlinked.
+        page.hyperlink_set.use(page.memory, link_native);
+        page.setHyperlink(row, cell, link_native) catch {
+            page.hyperlink_set.release(page.memory, link_native);
+        };
+    }
+}
+
+fn normalizeCellFields(row: *TerminalRow, wire: *Cell) void {
     switch (@as(Cell.Kind, @fromBackingInt(wire.kind))) {
         // Kind 1 differs from 0 only by declaring a grapheme suffix section
         // entry, which reattaches through the native grapheme APIs later.
@@ -1232,10 +1479,7 @@ fn applyCell(
             wire.kind = @backingInt(Cell.Kind.codepoint);
             if (!validScalar(wire.content)) wire.content = 0xFFFD;
 
-            // Kitty image and placement state is not part of this snapshot
-            // version, but the placeholder is still a valid Unicode scalar.
-            // Preserve it and derive the native row hint so later row
-            // operations remain correct.
+            // The native row hint is derived from the placeholder scalar.
             if (wire.content == kitty_virtual_placeholder) {
                 row.kitty_virtual_placeholder = true;
             }
@@ -1253,32 +1497,6 @@ fn applyCell(
         TerminalCell.SemanticContent,
         wire.semantic_content,
     ) orelse .output);
-
-    // IDs belong to the encoded page. Translate them to IDs assigned by the
-    // destination page before storing them on cells. The table owns one
-    // reference and each decoded cell owns one additional reference.
-    if (wire.style_id != 0) {
-        wire.style_id = style_remap.get(wire.style_id);
-        if (wire.style_id != 0) {
-            page.styles.use(page.memory, wire.style_id);
-            row.styled = true;
-        }
-    }
-
-    storeCell(cell, @bitCast(wire));
-
-    if (link_encoded != 0) link: {
-        const link_native = hyperlink_remap.get(link_encoded);
-        if (link_native == 0) break :link;
-
-        // setHyperlink records the cell mapping but intentionally does not
-        // increment the set's reference count. If its map is full, undo our
-        // reference and leave this cell unlinked.
-        page.hyperlink_set.use(page.memory, link_native);
-        page.setHyperlink(row, cell, link_native) catch {
-            page.hyperlink_set.release(page.memory, link_native);
-        };
-    }
 }
 
 /// Resolve wide-pair relationships for the cell at `x` against its already
@@ -1516,65 +1734,97 @@ fn storeCell(cell: *TerminalCell, bits: u64) void {
 ///
 /// Build this by inserting each decoded table entry into the page, then
 /// recording the encoded ID and the ID returned by the page's set. ID zero
-/// is implicit and does not need an entry. Lookup must be cheap because the
-/// grid decoder consults it for every styled or linked cell, so this is a
-/// direct-indexed table rather than a hash map.
+/// is implicit. The two bytes index a directory and a leaf, so a sparse
+/// high ID needs no more space than a low one.
 fn Remap(comptime Id: type) type {
+    comptime assert(@bitSizeOf(Id) == 16);
     return struct {
         const Self = @This();
+        const slots = 256;
+        const inline_leaves = 4;
+        const Bits = std.bit_set.Static(slots);
+        const Leaf = struct {
+            seen: Bits,
+            entries: [slots]Id,
+        };
 
-        /// One slot for every possible encoded ID.
-        pub const capacity = std.math.maxInt(Id) + 1;
+        populated: Bits = .empty,
+        directory: [slots]u8 = undefined,
+        local: [inline_leaves]Leaf = undefined,
+        overflow: std.ArrayList(Leaf) = .empty,
+        used: u16 = 0,
 
-        /// Indexed by encoded ID; zero means unmapped or default.
-        entries: []Id,
-
-        /// Tracks IDs that received an entry, including ones mapped to the
-        /// default, so callers can give duplicate table entries first-wins
-        /// semantics.
-        seen: std.bit_set.Dynamic,
-
-        /// A remap with no entries at all: every lookup is unmapped. Use
-        /// this instead of `init` when the encoded table is empty so pages
-        /// without styles or hyperlinks allocate nothing.
-        pub const empty: Self = .{ .entries = &.{}, .seen = .{} };
-
-        pub fn init(alloc: Allocator) Allocator.Error!Self {
-            const entries = try alloc.alloc(Id, capacity);
-            errdefer alloc.free(entries);
-            @memset(entries, 0);
-            const seen = try std.bit_set.Dynamic.initEmpty(
-                alloc,
-                capacity,
-            );
-            return .{ .entries = entries, .seen = seen };
-        }
+        pub const empty: Self = .{};
 
         pub fn deinit(self: *Self, alloc: Allocator) void {
-            if (self.entries.len != 0) {
-                alloc.free(self.entries);
-                self.seen.deinit(alloc);
-            }
-            self.* = undefined;
+            self.overflow.deinit(alloc);
+            self.overflow = .empty;
         }
 
-        /// Record one encoded-to-native mapping. Illegal on `empty`.
-        pub fn put(self: *Self, encoded: Id, native: Id) void {
-            assert(!self.seen.isSet(encoded));
-            self.entries[encoded] = native;
-            self.seen.set(encoded);
+        /// Invalidate the directory; a recycled leaf is cleared when assigned.
+        pub fn reset(self: *Self) void {
+            self.populated = .empty;
+            self.used = 0;
+            self.overflow.clearRetainingCapacity();
         }
 
-        /// Whether the encoded ID already has an entry, even a default
-        /// one. Illegal on `empty`.
+        fn leafAt(self: *const Self, index: u8) *const Leaf {
+            return if (index < inline_leaves)
+                &self.local[index]
+            else
+                &self.overflow.items[index - inline_leaves];
+        }
+
+        /// Record one encoded-to-native mapping. Presence is independent
+        /// of the value so a mapping to default still wins over duplicates.
+        pub fn put(self: *Self, alloc: Allocator, encoded: Id, native: Id) Allocator.Error!void {
+            const hi = encoded >> 8;
+            const lo: u8 = @truncate(encoded);
+            const leaf = if (self.populated.isSet(hi))
+                @constCast(self.leafAt(self.directory[hi]))
+            else new: {
+                const index: u8 = @intCast(self.used);
+                const new_leaf = if (index < inline_leaves)
+                    &self.local[index]
+                else
+                    try self.overflow.addOne(alloc);
+                new_leaf.seen = .empty;
+                self.directory[hi] = index;
+                self.populated.set(hi);
+                self.used += 1;
+                break :new new_leaf;
+            };
+            assert(!leaf.seen.isSet(lo));
+            leaf.entries[lo] = native;
+            leaf.seen.set(lo);
+        }
+
+        fn entry(self: *const Self, encoded: Id) ?Id {
+            const hi = encoded >> 8;
+            if (!self.populated.isSet(hi)) return null;
+            const lo: u8 = @truncate(encoded);
+            const leaf = self.leafAt(self.directory[hi]);
+            return if (leaf.seen.isSet(lo)) leaf.entries[lo] else null;
+        }
+
         pub fn contains(self: *const Self, encoded: Id) bool {
-            return self.seen.isSet(encoded);
+            return self.entry(encoded) != null;
         }
 
-        /// The native ID for an encoded ID, or zero when unmapped.
         pub inline fn get(self: *const Self, encoded: Id) Id {
-            if (self.entries.len == 0) return 0;
-            return self.entries[encoded];
+            return self.entry(encoded) orelse 0;
+        }
+
+        pub fn releaseAll(self: *const Self, set: anytype, memory: anytype) void {
+            var leaves = self.populated.iterator(.{});
+            while (leaves.next()) |hi| {
+                const leaf = self.leafAt(self.directory[hi]);
+                var entries = leaf.seen.iterator(.{});
+                while (entries.next()) |lo| {
+                    const id = leaf.entries[lo];
+                    if (id != 0) set.release(memory, id);
+                }
+            }
         }
     };
 }
@@ -1746,10 +1996,8 @@ test "grid golden encoding and decoding" {
 
     var destination = try TerminalPage.init(capacity);
     defer destination.deinit();
-    var style_remap = try StyleRemap.init(std.testing.allocator);
-    defer style_remap.deinit(std.testing.allocator);
-    var hyperlink_remap = try HyperlinkRemap.init(std.testing.allocator);
-    defer hyperlink_remap.deinit(std.testing.allocator);
+    const style_remap: StyleRemap = .empty;
+    const hyperlink_remap: HyperlinkRemap = .empty;
 
     // Decode the checked-in reference through a one-byte reader buffer.
     var fixture_reader: std.Io.Reader = .fixed(&test_golden_fixture);
@@ -1880,10 +2128,9 @@ test "grid elides trailing default cells" {
 
     var destination = try TerminalPage.init(.{ .cols = 80, .rows = 3 });
     defer destination.deinit();
-    var style_remap = try StyleRemap.init(testing.allocator);
+    var style_remap: StyleRemap = .empty;
     defer style_remap.deinit(testing.allocator);
-    var hyperlink_remap = try HyperlinkRemap.init(testing.allocator);
-    defer hyperlink_remap.deinit(testing.allocator);
+    const hyperlink_remap: HyperlinkRemap = .empty;
 
     var reader: std.Io.Reader = .fixed(writer.buffered());
     try decode(&destination, &reader, &style_remap, &hyperlink_remap);
@@ -1905,10 +2152,9 @@ test "grid rejects a row cell count above the column count" {
     const testing = std.testing;
     var page = try TerminalPage.init(.{ .cols = 2, .rows = 1 });
     defer page.deinit();
-    var style_remap = try StyleRemap.init(testing.allocator);
+    var style_remap: StyleRemap = .empty;
     defer style_remap.deinit(testing.allocator);
-    var hyperlink_remap = try HyperlinkRemap.init(testing.allocator);
-    defer hyperlink_remap.deinit(testing.allocator);
+    const hyperlink_remap: HyperlinkRemap = .empty;
 
     var payload: [64]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&payload);
@@ -1952,10 +2198,8 @@ test "grid normalizes incomplete wide cells" {
 
         var destination = try TerminalPage.init(capacity);
         defer destination.deinit();
-        var style_remap = try StyleRemap.init(testing.allocator);
-        defer style_remap.deinit(testing.allocator);
-        var hyperlink_remap = try HyperlinkRemap.init(testing.allocator);
-        defer hyperlink_remap.deinit(testing.allocator);
+        const style_remap: StyleRemap = .empty;
+        const hyperlink_remap: HyperlinkRemap = .empty;
 
         var payload_reader: std.Io.Reader = .fixed(
             payload_writer.buffered(),
@@ -1987,10 +2231,9 @@ test "grid normalizes incomplete wide cells" {
     // also normalized, and the trailing cells stay default.
     var page = try TerminalPage.init(.{ .cols = 4, .rows = 1 });
     defer page.deinit();
-    var style_remap = try StyleRemap.init(testing.allocator);
+    var style_remap: StyleRemap = .empty;
     defer style_remap.deinit(testing.allocator);
-    var hyperlink_remap = try HyperlinkRemap.init(testing.allocator);
-    defer hyperlink_remap.deinit(testing.allocator);
+    const hyperlink_remap: HyperlinkRemap = .empty;
 
     var payload: [64]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&payload);
@@ -2012,14 +2255,144 @@ test "grid normalizes incomplete wide cells" {
     try testing.expect(page.getRowAndCell(1, 0).cell.isZero());
 }
 
+test "grid wide and managed runs match scalar normalization and encoding" {
+    const testing = std.testing;
+    const cols = 117;
+    const style_key = 0xFFFF;
+    const link_a = 0xFFFE;
+    const link_b = 0xD001;
+    const count = cols - 1;
+
+    var prng = std.Random.DefaultPrng.init(0x47524944);
+    const random = prng.random();
+    var wire_words: [count]u64 = undefined;
+    for (&wire_words, 0..) |*word, x| {
+        const wire: Cell = .{
+            .kind = if (x < 90) 0 else random.int(u2),
+            .content = if (x < 90) 0x4E00 + @as(u24, @intCast(x)) else random.int(u24),
+            .width = if (x == 13)
+                0 // Missing tail inside a styled, linked run.
+            else if (x < 90)
+                @as(u2, @intCast(x % 2)) + 1
+            else
+                random.int(u2),
+            .style_id = if (x < 95) style_key else if (x % 2 == 0) 1 else 0,
+            .protected = x == count - 1,
+            .hyperlink = random.boolean(),
+            .semantic_content = if (x < 90) 0 else random.int(u2),
+            .hyperlink_id = if (x < 80) link_a else if (x < 99) 0 else link_b,
+        };
+        word.* = @bitCast(wire);
+    }
+
+    for ([_]u16{ 8, cols }) |link_capacity| {
+        const capacity: terminal_page.Capacity = .{
+            .cols = cols,
+            .rows = 1,
+            .styles = 8,
+            .hyperlink_bytes = 512,
+            .hyperlink_cells = link_capacity,
+            .string_bytes = 128,
+        };
+        var actual = try TerminalPage.init(capacity);
+        defer actual.deinit();
+        var expected = try TerminalPage.init(capacity);
+        defer expected.deinit();
+
+        var styles: StyleRemap = .empty;
+        defer styles.deinit(testing.allocator);
+        var links: HyperlinkRemap = .empty;
+        defer links.deinit(testing.allocator);
+        for ([_]*TerminalPage{ &actual, &expected }, 0..) |page, i| {
+            const style = try page.styles.add(page.memory, .{ .flags = .{ .bold = true } });
+            const a = try page.insertHyperlink(.{ .id = .{ .implicit = 1 }, .uri = "first" });
+            const b = try page.insertHyperlink(.{ .id = .{ .implicit = 2 }, .uri = "second" });
+            if (i == 0) {
+                try styles.put(testing.allocator, style_key, style);
+                try links.put(testing.allocator, link_a, a);
+                try links.put(testing.allocator, link_b, b);
+            }
+        }
+
+        var payload: [3 + count * 8 + 4]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&payload);
+        try writer.writeByte(@bitCast(Row{ .cell_width = .eight, .wrap = true }));
+        try io.writeInt(&writer, u16, count);
+        for (wire_words) |word| try io.writeInt(&writer, u64, word);
+        try io.writeInt(&writer, u32, 0);
+        var source: std.Io.Reader = .fixed(writer.buffered());
+        {
+            actual.pauseIntegrityChecks(true);
+            defer actual.pauseIntegrityChecks(false);
+            try decode(&actual, &source, &styles, &links);
+        }
+
+        const expected_row = expected.getRow(0);
+        expected_row.wrap = true;
+        const expected_cells = expected.getCells(expected_row);
+        {
+            expected.pauseIntegrityChecks(true);
+            defer expected.pauseIntegrityChecks(false);
+            for (wire_words, 0..) |word, x| {
+                applyCell(&expected, expected_row, expected_cells, x, word, &styles, &links);
+            }
+            for (0..count + 1) |x| normalizeWide(expected_row, expected_cells, x);
+        }
+
+        for ([_]*TerminalPage{ &actual, &expected }) |page| {
+            styles.releaseAll(&page.styles, page.memory);
+            links.releaseAll(&page.hyperlink_set, page.memory);
+            try page.verifyIntegrity(testing.allocator);
+        }
+        const actual_row = actual.getRow(0);
+        const actual_cells = actual.getCells(actual_row);
+        try testing.expectEqual(TerminalCell.Wide.narrow, actual_cells[12].wide);
+        try testing.expectEqual(TerminalCell.Wide.narrow, actual_cells[13].wide);
+        try testing.expectEqual(@as(u64, @bitCast(expected_row.*)), @as(u64, @bitCast(actual_row.*)));
+        for (expected_cells, actual_cells) |*want, *got| {
+            try testing.expectEqual(@as(u64, @bitCast(want.*)), @as(u64, @bitCast(got.*)));
+            try testing.expectEqual(expected.lookupHyperlink(want), actual.lookupHyperlink(got));
+        }
+        const native_style = actual_cells[0].style_id;
+        try testing.expectEqual(95, actual.styles.refCount(actual.memory, native_style));
+        for ([_]usize{ 0, 99 }) |x| {
+            const id = expected.lookupHyperlink(&expected_cells[x]) orelse continue;
+            try testing.expectEqual(
+                expected.hyperlink_set.refCount(expected.memory, id),
+                actual.hyperlink_set.refCount(actual.memory, id),
+            );
+        }
+
+        // The scalar encoder's wire words include the mapped ID on each
+        // linked cell, with ordinary words in between and no trailing NUL.
+        var scalar: [3 + count * 8 + 4]u8 = undefined;
+        var reference: std.Io.Writer = .fixed(&scalar);
+        try reference.writeByte(@bitCast(Row{ .cell_width = .eight, .wrap = true }));
+        try io.writeInt(&reference, u16, count);
+        for (expected_cells[0..count]) |*cell| {
+            const id = if (cell.hyperlink) expected.lookupHyperlink(cell).? else 0;
+            try io.writeInt(&reference, u64, cellBits(cell.*, id));
+        }
+        try io.writeInt(&reference, u32, 0);
+        var encoded: [scalar.len]u8 = undefined;
+        var output: std.Io.Writer = .fixed(&encoded);
+        try encode(&actual, &output);
+        try testing.expectEqualSlices(u8, reference.buffered(), output.buffered());
+
+        var growing: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer growing.deinit();
+        try encode(&actual, &growing.writer);
+        try testing.expectEqualSlices(u8, reference.buffered(), growing.written());
+    }
+}
+
 test "grid normalizes reserved cell values" {
     const testing = std.testing;
     var page = try TerminalPage.init(.{ .cols = 3, .rows = 1 });
     defer page.deinit();
-    var style_remap = try StyleRemap.init(testing.allocator);
+    var style_remap: StyleRemap = .empty;
     defer style_remap.deinit(testing.allocator);
-    var hyperlink_remap = try HyperlinkRemap.init(testing.allocator);
-    defer hyperlink_remap.deinit(testing.allocator);
+    const hyperlink_remap: HyperlinkRemap = .empty;
 
     var payload: [64]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&payload);
@@ -2090,10 +2463,9 @@ test "grid drops undeliverable grapheme entries" {
         .grapheme_bytes = 64,
     });
     defer page.deinit();
-    var style_remap = try StyleRemap.init(testing.allocator);
+    var style_remap: StyleRemap = .empty;
     defer style_remap.deinit(testing.allocator);
-    var hyperlink_remap = try HyperlinkRemap.init(testing.allocator);
-    defer hyperlink_remap.deinit(testing.allocator);
+    const hyperlink_remap: HyperlinkRemap = .empty;
 
     var payload: [128]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&payload);
@@ -2163,10 +2535,9 @@ test "grid drops a complete grapheme that exceeds capacity" {
         .grapheme_bytes = 512,
     });
     defer page.deinit();
-    var style_remap = try StyleRemap.init(testing.allocator);
+    var style_remap: StyleRemap = .empty;
     defer style_remap.deinit(testing.allocator);
-    var hyperlink_remap = try HyperlinkRemap.init(testing.allocator);
-    defer hyperlink_remap.deinit(testing.allocator);
+    const hyperlink_remap: HyperlinkRemap = .empty;
 
     var payload: [2048]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&payload);
@@ -2224,10 +2595,9 @@ test "grid restores graphemes that fill the capacity" {
         .grapheme_bytes = 512,
     });
     defer page.deinit();
-    var style_remap = try StyleRemap.init(testing.allocator);
+    var style_remap: StyleRemap = .empty;
     defer style_remap.deinit(testing.allocator);
-    var hyperlink_remap = try HyperlinkRemap.init(testing.allocator);
-    defer hyperlink_remap.deinit(testing.allocator);
+    const hyperlink_remap: HyperlinkRemap = .empty;
 
     var payload: [2048]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&payload);
@@ -2281,10 +2651,9 @@ test "grid caps a grapheme entry at the native cluster length" {
         .grapheme_bytes = 512,
     });
     defer page.deinit();
-    var style_remap = try StyleRemap.init(testing.allocator);
+    var style_remap: StyleRemap = .empty;
     defer style_remap.deinit(testing.allocator);
-    var hyperlink_remap = try HyperlinkRemap.init(testing.allocator);
-    defer hyperlink_remap.deinit(testing.allocator);
+    const hyperlink_remap: HyperlinkRemap = .empty;
 
     var payload: [1024]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&payload);
@@ -2404,14 +2773,13 @@ test "grid encodes rows at their narrowest width" {
         .styles = 8,
     });
     defer destination.deinit();
-    var style_remap = try StyleRemap.init(testing.allocator);
+    var style_remap: StyleRemap = .empty;
     defer style_remap.deinit(testing.allocator);
-    var hyperlink_remap = try HyperlinkRemap.init(testing.allocator);
-    defer hyperlink_remap.deinit(testing.allocator);
+    const hyperlink_remap: HyperlinkRemap = .empty;
     const native_style = try destination.styles.add(destination.memory, .{
         .flags = .{ .bold = true },
     });
-    style_remap.put(style_id, native_style);
+    try style_remap.put(testing.allocator, style_id, native_style);
 
     var reader: std.Io.Reader = .fixed(bytes);
     try decode(&destination, &reader, &style_remap, &hyperlink_remap);
@@ -2444,10 +2812,9 @@ test "grid decodes non-canonical cell widths" {
     const testing = std.testing;
     var page = try TerminalPage.init(.{ .cols = 2, .rows = 1 });
     defer page.deinit();
-    var style_remap = try StyleRemap.init(testing.allocator);
+    var style_remap: StyleRemap = .empty;
     defer style_remap.deinit(testing.allocator);
-    var hyperlink_remap = try HyperlinkRemap.init(testing.allocator);
-    defer hyperlink_remap.deinit(testing.allocator);
+    const hyperlink_remap: HyperlinkRemap = .empty;
 
     // A bare ASCII row encoded at the full width is wasteful but valid.
     var payload: [64]u8 = undefined;
@@ -2481,10 +2848,9 @@ test "grid normalizes surrogates in two-byte cells" {
     const testing = std.testing;
     var page = try TerminalPage.init(.{ .cols = 2, .rows = 1 });
     defer page.deinit();
-    var style_remap = try StyleRemap.init(testing.allocator);
+    var style_remap: StyleRemap = .empty;
     defer style_remap.deinit(testing.allocator);
-    var hyperlink_remap = try HyperlinkRemap.init(testing.allocator);
-    defer hyperlink_remap.deinit(testing.allocator);
+    const hyperlink_remap: HyperlinkRemap = .empty;
 
     var payload: [16]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&payload);
@@ -2515,10 +2881,9 @@ test "grid four-byte cells run full normalization" {
         .styles = 8,
     });
     defer page.deinit();
-    var style_remap = try StyleRemap.init(testing.allocator);
+    var style_remap: StyleRemap = .empty;
     defer style_remap.deinit(testing.allocator);
-    var hyperlink_remap = try HyperlinkRemap.init(testing.allocator);
-    defer hyperlink_remap.deinit(testing.allocator);
+    const hyperlink_remap: HyperlinkRemap = .empty;
 
     var payload: [32]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&payload);

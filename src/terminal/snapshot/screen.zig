@@ -347,6 +347,19 @@ pub fn decode(
     alloc: Allocator,
     options: TerminalScreen.Options,
 ) DecodeError!Decoded {
+    var scratch: page.Scratch = .{};
+    defer scratch.deinit(alloc);
+    return decodeWithScratch(source, record_header, io_, alloc, options, &scratch);
+}
+
+pub fn decodeWithScratch(
+    source: *std.Io.Reader,
+    record_header: record.Header,
+    io_: std.Io,
+    alloc: Allocator,
+    options: TerminalScreen.Options,
+    scratch: *page.Scratch,
+) DecodeError!Decoded {
     // Decode and finish the self-contained SCREEN record before consuming any
     // of the PAGE records which follow it.
     var record_reader: record.Reader = undefined;
@@ -415,7 +428,7 @@ pub fn decode(
                 else
                     capacity,
             );
-            try decoder.decode(native_page, alloc);
+            try decoder.decodeWithScratch(native_page, alloc, scratch);
         }
 
         // Finishing validates that the decoded suffix covers the active area

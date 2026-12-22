@@ -362,17 +362,47 @@ pub const Writer = struct {
         var checksum: Checksum = .init(tag, payload_len);
         checksum.writer().writeAll(payload) catch unreachable;
 
+        const header = headerBytes(tag, payload_len, checksum.final());
+        try self.destination.writeAll(&header);
+        try self.destination.writeAll(payload);
+    }
+
+    /// Emit a record whose complete payload is available as two borrowed
+    /// slices. A length error emits nothing; a destination failure may
+    /// have emitted a prefix.
+    pub fn writeBorrowed(
+        self: *Writer,
+        tag: Tag,
+        prefix: []const u8,
+        data: []const u8,
+    ) FinishError!void {
+        assert(self.active_tag == null);
+        assert(self.scratch.writer.end == 0);
+        const payload_len = std.math.add(
+            u32,
+            std.math.cast(u32, prefix.len) orelse return error.PayloadTooLarge,
+            std.math.cast(u32, data.len) orelse return error.PayloadTooLarge,
+        ) catch return error.PayloadTooLarge;
+
+        var checksum: Checksum = .init(tag, payload_len);
+        checksum.writer().writeAll(prefix) catch unreachable;
+        checksum.writer().writeAll(data) catch unreachable;
+
+        const header = headerBytes(tag, payload_len, checksum.final());
+        var slices = [_][]const u8{ &header, prefix, data };
+        try self.destination.writeVecAll(&slices);
+    }
+
+    fn headerBytes(tag: Tag, payload_len: u32, crc32c: u32) [Header.len]u8 {
         const header: Header = .{
             .tag = tag,
             .payload_len = payload_len,
-            .crc32c = checksum.final(),
+            .crc32c = crc32c,
         };
-        var header_bytes: [Header.len]u8 = undefined;
-        var header_writer: std.Io.Writer = .fixed(&header_bytes);
-        header.encode(&header_writer) catch unreachable;
-
-        try self.destination.writeAll(&header_bytes);
-        try self.destination.writeAll(payload);
+        var bytes: [Header.len]u8 = undefined;
+        var writer_: std.Io.Writer = .fixed(&bytes);
+        header.encode(&writer_) catch unreachable;
+        return bytes;
     }
 
     /// Discard the active record without emitting any bytes.
@@ -774,6 +804,37 @@ test "record writer buffers a payload and appends framing" {
         try record_reader.payloadReader().take(7),
     );
     try record_reader.finish();
+}
+
+test "borrowed record matches staged framing and checksum" {
+    const testing = std.testing;
+    const prefix = "image metadata";
+    const pattern: [127][4]u8 = @splat("\xff\x00\x77\xaa".*);
+    const pixels: []const u8 = @ptrCast(&pattern);
+    const len = Header.len + prefix.len + @sizeOf(@TypeOf(pattern));
+    var reference: [len]u8 = undefined;
+    var expected: std.Io.Writer = .fixed(&reference);
+    var staged: Writer = .init(testing.allocator, &expected);
+    defer staged.deinit();
+    const payload = staged.begin(.kitty_image_payload);
+    errdefer staged.cancel();
+    try payload.writeAll(prefix);
+    try payload.writeAll(pixels);
+    try staged.finish();
+
+    var actual: [len]u8 = undefined;
+    var destination: std.Io.Writer = .fixed(&actual);
+    var borrowed: Writer = .init(testing.failing_allocator, &destination);
+    defer borrowed.deinit();
+    try borrowed.writeBorrowed(.kitty_image_payload, prefix, pixels);
+    try testing.expectEqualSlices(u8, expected.buffered(), destination.buffered());
+
+    var short_bytes: [Header.len + prefix.len + 1]u8 = undefined;
+    var short: std.Io.Writer = .fixed(&short_bytes);
+    var limited: Writer = .init(testing.failing_allocator, &short);
+    defer limited.deinit();
+    try testing.expectError(error.WriteFailed, limited.writeBorrowed(.kitty_image_payload, prefix, pixels));
+    try testing.expectEqualSlices(u8, expected.buffered()[0..short_bytes.len], short.buffered());
 }
 
 test "record writer cancel preserves preceding bytes" {
