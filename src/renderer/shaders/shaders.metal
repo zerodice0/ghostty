@@ -448,8 +448,56 @@ fragment float4 bg_image_fragment(
 //-------------------------------------------------------------------
 #pragma mark - Cell BG Shader
 
+struct CellBgVertexOut {
+  float4 position [[position]];
+};
+
+// Each instance is a row, drawn as a quad which spans its first through
+// last cell with a background. The fragment shader picks the cell colors.
+vertex CellBgVertexOut cell_bg_vertex(
+  uint vid [[vertex_id]],
+  uint row [[instance_id]],
+  constant Uniforms& uniforms [[buffer(1)]],
+  constant uchar4 *cells [[buffer(2)]]
+) {
+  CellBgVertexOut out;
+  uint2 grid_size = uint2(uniforms.grid_size);
+
+  uint start = row * grid_size.x;
+  uint left = 0u;
+  while (left < grid_size.x && cells[start + left].a == 0) left += 1u;
+
+  // Rows without backgrounds leave the layers below untouched.
+  if (left == grid_size.x) {
+    out.position = float4(2.0f, 2.0f, 0.0f, 1.0f);
+    return out;
+  }
+
+  uint2 edge = uint2(left, row + (vid >> 1u));
+  if (vid & 1u) {
+    edge.x = grid_size.x;
+    while (cells[start + edge.x - 1u].a == 0) edge.x -= 1u;
+  }
+
+  // Edges may extend in to the padding on sides.
+  float2 screen_size = uniforms.screen_size;
+  float2 pos = uniforms.grid_padding.wx + uniforms.cell_size * float2(edge);
+  uint8_t extend = uniforms.padding_extend;
+  if (edge.x == 0u && (extend & EXTEND_LEFT)) pos.x = 0.0f;
+  if (edge.x == grid_size.x && (extend & EXTEND_RIGHT)) pos.x = screen_size.x;
+  if (edge.y == 0u && (extend & EXTEND_UP)) pos.y = 0.0f;
+  if (edge.y == grid_size.y && (extend & EXTEND_DOWN)) pos.y = screen_size.y;
+
+  // Snap to whole pixels so that rows share edges exactly. A pixel center
+  // on an edge belongs to the cell on its right or below.
+  pos = clamp(ceil(pos - 0.5f), float2(0.0f), screen_size);
+  float2 clip = (pos / screen_size) * 2.0f - 1.0f;
+  out.position = float4(clip.x, -clip.y, 0.0f, 1.0f);
+  return out;
+}
+
 fragment float4 cell_bg_fragment(
-  FullScreenVertexOut in [[stage_in]],
+  CellBgVertexOut in [[stage_in]],
   constant Uniforms& uniforms [[buffer(1)]],
   constant uchar4 *cells [[buffer(2)]]
 ) {

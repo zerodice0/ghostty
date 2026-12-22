@@ -2073,12 +2073,21 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .kitty_below_bg,
                 );
 
-                // Then we draw any opaque cell backgrounds.
+                // Cell backgrounds blend over the base background and images.
+                const bg_rows: usize = if (self.cells.bg_cells.len == 0) 0 else self.cells.size.rows;
                 pass.step(.{
                     .pipeline = self.shaders.pipelines.cell_bg,
                     .uniforms = frame.uniforms.buffer,
                     .buffers = &.{ null, frame.cells_bg.buffer },
-                    .draw = .{ .type = .triangle, .vertex_count = 3 },
+                    .draw = .{
+                        .type = .triangle_strip,
+                        .vertex_count = if (bg_rows == 0) 0 else 4,
+                        // OpenGL clears on the first step, even with no vertices.
+                        .instance_count = if (comptime @hasDecl(GraphicsAPI, "setViewport"))
+                            @max(1, bg_rows)
+                        else
+                            bg_rows,
+                    },
                 });
 
                 // Kitty images between cell backgrounds and text.
