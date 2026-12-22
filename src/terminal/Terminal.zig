@@ -632,11 +632,11 @@ fn printSliceOf(self: *Terminal, comptime Cp: type, cps: []const Cp) !void {
         // Only the main display is supported.
         if (self.status_display != .main) break :fast false;
 
-        // Modes that require per-codepoint handling in print().
-        // Wraparound is required (its the default) so that our
-        // row-fill logic below can assume soft-wrap semantics. Insert
-        // mode shifts cells per print.
-        if (self.modes.get(.insert)) break :fast false;
+        if (self.modes.get(.insert)) {
+            return @call(.never_inline, printSliceInsert, .{ self, Cp, cps });
+        }
+
+        // The replace-mode row fill assumes soft-wrap semantics.
         if (!self.modes.get(.wraparound)) break :fast false;
 
         // Single shifts require per-codepoint charset handling.
@@ -657,6 +657,114 @@ fn printSliceOf(self: *Terminal, comptime Cp: type, cps: []const Cp) !void {
         return @call(.never_inline, printSliceBatched, .{ self, true, Cp, cps });
     }
     return @call(.always_inline, printSliceBatched, .{ self, false, Cp, cps });
+}
+
+fn printSliceInsert(self: *Terminal, comptime Cp: type, cps: []const Cp) !void {
+    const grapheme_cluster = self.modes.get(.grapheme_cluster);
+    var i: usize = 0;
+    while (i < cps.len) {
+        const consumed = self.printSliceInsertRun(Cp, cps[i..], grapheme_cluster);
+        if (consumed == 0) {
+            try self.print(@intCast(cps[i]));
+            i += 1;
+        } else {
+            i += consumed;
+        }
+    }
+}
+
+/// Batch narrow characters that all insert within this row, without wrapping.
+fn printSliceInsertRun(
+    self: *Terminal,
+    comptime Cp: type,
+    cps: []const Cp,
+    grapheme_cluster: bool,
+) usize {
+    const screen = self.screens.active;
+    const cursor = &screen.cursor;
+    const region = self.scrolling_region;
+    if (cursor.pending_wrap or cursor.x < region.left or cursor.x >= region.right or
+        cursor.hyperlink_id != 0 or cursor.page_row.hyperlink or cursor.page_row.grapheme or
+        screen.charset.single_shift != null) return 0;
+    switch (screen.charset.charsets.get(screen.charset.gl)) {
+        .utf8, .ascii => {},
+        else => return 0,
+    }
+
+    // Leave the right margin (including the physical last column) to print.
+    const limit = @min(cps.len, @as(usize, region.right - cursor.x));
+    if (limit < 2) return 0;
+    const count = if (comptime Cp == u8) ascii: {
+        if (comptime std.debug.runtime_safety) {
+            for (cps[0..limit]) |cp| assert(cp >= 0x20 and cp <= 0x7F);
+        }
+        break :ascii limit;
+    } else run: {
+        for (cps[0..limit], 0..) |cp, i| {
+            if (cp <= 0xFF) {
+                if (cp < 0x10) break :run i;
+                continue;
+            }
+            if (!printSliceEligible(cp, .narrow)) break :run i;
+            if (!grapheme_cluster) continue;
+
+            const prev: u21 = if (i > 0)
+                @intCast(cps[i - 1])
+            else if (cursor.x == 0)
+                continue
+            else prev: {
+                const immediate = screen.cursorCellLeft(1);
+                const cell = if (immediate.wide == .spacer_tail)
+                    screen.cursorCellLeft(2)
+                else
+                    immediate;
+                break :prev cell.codepoint();
+            };
+            if (prev == 0) continue;
+            var state: uucode.grapheme.BreakState = .default;
+            if (!unicode.graphemeBreak(
+                unicode.table.get(prev).grapheme_break,
+                unicode.table.get(@intCast(cp)).grapheme_break,
+                &state,
+            )) break :run i;
+        }
+        break :run limit;
+    };
+    if (count < 2) return 0;
+
+    const row = cursor.page_row;
+    const cells: [*]Cell = @ptrCast(cursor.page_cell);
+    const style_id = cursor.style_id;
+    const last_drop_styled = if (style_id == style.default_id and row.styled) last: {
+        // The first discarded cell is the one discarded by the last
+        // scalar insert. Any wide half there has been cleared by then.
+        const last_drop = cells[region.right - cursor.x + 1 - count];
+        break :last last_drop.wide == .narrow and last_drop.style_id != style.default_id;
+    } else false;
+
+    // A wide pair split at an intermediate cut is entirely discarded,
+    // unless it crosses the final cut, which insertBlanks clears.
+    self.insertBlanks(count);
+
+    const page = cursor.page_pin.node.pageAssumeResident();
+    if (style_id != style.default_id) {
+        page.styles.useMultiple(page.memory, style_id, @intCast(count));
+        row.styled = true;
+    } else if (row.styled and !last_drop_styled) {
+        // An unstyled last drop lets clearCells clear a stale styled flag.
+        page.updateRowStyledFlag(row);
+    }
+
+    const template: Cell = .{
+        .style_id = style_id,
+        .protected = cursor.protected,
+        .semantic_content = cursor.semantic_content,
+    };
+    printSliceStoreRun(cells, Cp, cps.ptr, 0, count, @bitCast(template), null);
+    row.markWritten();
+    self.previous_char = @intCast(cps[count - 1]);
+    screen.cursorRight(@intCast(count));
+    return count;
 }
 
 /// The batched part of printSlice, specialized on whether a hyperlink is
@@ -4130,96 +4238,37 @@ pub fn deleteLines(self: *Terminal, count: usize) void {
 ///
 /// The inserted cells are colored according to the current SGR state.
 pub fn insertBlanks(self: *Terminal, count: usize) void {
-    // Unset pending wrap state without wrapping. Note: this purposely
-    // happens BEFORE the scroll region check below, because that's what
-    // xterm does.
-    self.screens.active.cursor.pending_wrap = false;
+    const screen = self.screens.active;
+    const cursor = &screen.cursor;
 
-    // If we're given a zero then we do nothing. The rest of this function
-    // assumes count > 0 and will crash if zero so return early. Note that
-    // this shouldn't be possible with real CSI sequences because the value
-    // is clamped to 1 min.
+    // Unset pending wrap even if the cursor is outside the margins.
+    cursor.pending_wrap = false;
     if (count == 0) return;
+    if (cursor.x < self.scrolling_region.left or cursor.x > self.scrolling_region.right) return;
 
-    // If our cursor is outside the margins then do nothing. We DO reset
-    // wrap state still so this must remain below the above logic.
-    if (self.screens.active.cursor.x < self.scrolling_region.left or
-        self.screens.active.cursor.x > self.scrolling_region.right) return;
+    const left: [*]Cell = @ptrCast(cursor.page_cell);
+    const page = cursor.page_pin.node.page();
+    const row = cursor.page_row;
 
-    // If our count is larger than the remaining amount, we just erase right.
-    // We only do this if we can erase the entire line (no right margin).
-    // if (right_limit == self.cols and
-    //     count > right_limit - self.screens.active.cursor.x)
-    // {
-    //     self.eraseLine(.right, false);
-    //     return;
-    // }
-
-    // left is just the cursor position but as a multi-pointer
-    const left: [*]Cell = @ptrCast(self.screens.active.cursor.page_cell);
-    var page = self.screens.active.cursor.page_pin.node.page();
-
-    // If our X is a wide spacer tail then we need to erase the
-    // previous cell too so we don't split a multi-cell character.
-    if (self.screens.active.cursor.page_cell.wide == .spacer_tail) {
-        assert(self.screens.active.cursor.x > 0);
-        self.screens.active.clearCells(page, self.screens.active.cursor.page_row, (left - 1)[0..2]);
+    // Split wide cells at the left and right edges of the shift.
+    if (left[0].wide == .spacer_tail) {
+        assert(cursor.x > 0);
+        screen.clearCells(page, row, (left - 1)[0..2]);
+    }
+    const end = self.scrolling_region.right + 1;
+    const rem = end - cursor.x;
+    if (left[rem - 1].wide == .wide) {
+        screen.clearCells(page, row, left[rem - 1 ..][0..2]);
     }
 
-    // Remaining cols from our cursor to the right margin.
-    const rem = self.scrolling_region.right - self.screens.active.cursor.x + 1;
-
-    // If the cell at the right margin is wide, its spacer tail is
-    // outside the scroll region and would be orphaned by either the
-    // shift or the clear. Clean up both halves up front.
-    {
-        const right_cell: *Cell = @ptrCast(left + (rem - 1));
-        if (right_cell.wide == .wide) self.screens.active.clearCells(
-            page,
-            self.screens.active.cursor.page_row,
-            @as([*]Cell, @ptrCast(right_cell))[0..2],
-        );
-    }
-
-    // We can only insert blanks up to our remaining cols
     const adjusted_count = @min(count, rem);
-
-    // This is the amount of space at the right of the scroll region
-    // that will NOT be blank, so we need to shift the correct cols right.
-    // "scroll_amount" is the number of such cols.
-    const scroll_amount = rem - adjusted_count;
-    if (scroll_amount > 0) {
-        page.pauseIntegrityChecks(true);
-        defer page.pauseIntegrityChecks(false);
-
-        var x: [*]Cell = left + (scroll_amount - 1);
-
-        // If our last cell we're shifting is wide, then we need to clear
-        // it to be empty so we don't split the multi-cell char.
-        const end: *Cell = @ptrCast(x);
-        if (end.wide == .wide) {
-            const end_multi: [*]Cell = @ptrCast(end);
-            assert(end_multi[1].wide == .spacer_tail);
-            self.screens.active.clearCells(
-                page,
-                self.screens.active.cursor.page_row,
-                end_multi[0..2],
-            );
-        }
-
-        // We work backwards so we don't overwrite data.
-        while (@intFromPtr(x) >= @intFromPtr(left)) : (x -= 1) {
-            const src: *Cell = @ptrCast(x);
-            const dst: *Cell = @ptrCast(x + adjusted_count);
-            page.swapCells(src, dst);
-        }
+    const kept = rem - adjusted_count;
+    if (kept > 0 and left[kept - 1].wide == .wide) {
+        assert(left[kept].wide == .spacer_tail);
+        screen.clearCells(page, row, left[kept - 1 ..][0..2]);
     }
-
-    // Insert blanks. The blanks preserve the background color.
-    self.screens.active.clearCells(page, self.screens.active.cursor.page_row, left[0..adjusted_count]);
-
-    // Our row is always dirty
-    self.screens.active.cursorMarkDirty();
+    page.shiftCells(row, cursor.x, end, adjusted_count, .right, screen.blankCell());
+    screen.cursorMarkDirty();
 }
 
 /// Removes amount characters from the current cursor position to the right.
@@ -4233,51 +4282,20 @@ pub fn insertBlanks(self: *Terminal, count: usize) void {
 pub fn deleteChars(self: *Terminal, count_req: usize) void {
     if (count_req == 0) return;
 
-    // If our cursor is outside the margins then do nothing. We DO reset
-    // wrap state still so this must remain below the above logic.
-    if (self.screens.active.cursor.x < self.scrolling_region.left or
-        self.screens.active.cursor.x > self.scrolling_region.right) return;
+    const screen = self.screens.active;
+    const cursor = &screen.cursor;
+    if (cursor.x < self.scrolling_region.left or cursor.x > self.scrolling_region.right) return;
 
-    // left is just the cursor position but as a multi-pointer
-    const left: [*]Cell = @ptrCast(self.screens.active.cursor.page_cell);
-    var page = self.screens.active.cursor.page_pin.node.page();
+    const end = self.scrolling_region.right + 1;
+    const count: size.CellCountInt = @intCast(@min(count_req, end - cursor.x));
+    screen.splitCellBoundary(cursor.x);
+    screen.splitCellBoundary(cursor.x + count);
+    screen.splitCellBoundary(end);
 
-    // Remaining cols from our cursor to the right margin.
-    const rem = self.scrolling_region.right - self.screens.active.cursor.x + 1;
-
-    // We can only insert blanks up to our remaining cols
-    const count = @min(count_req, rem);
-
-    self.screens.active.splitCellBoundary(self.screens.active.cursor.x);
-    self.screens.active.splitCellBoundary(self.screens.active.cursor.x + count);
-    self.screens.active.splitCellBoundary(self.scrolling_region.right + 1);
-
-    // This is the amount of space at the right of the scroll region
-    // that will NOT be blank, so we need to shift the correct cols right.
-    // "scroll_amount" is the number of such cols.
-    const scroll_amount = rem - count;
-    var x: [*]Cell = left;
-    if (scroll_amount > 0) {
-        page.pauseIntegrityChecks(true);
-        defer page.pauseIntegrityChecks(false);
-
-        const right: [*]Cell = left + (scroll_amount - 1);
-
-        while (@intFromPtr(x) <= @intFromPtr(right)) : (x += 1) {
-            const src: *Cell = @ptrCast(x + count);
-            const dst: *Cell = @ptrCast(x);
-            page.swapCells(src, dst);
-        }
-    }
-
-    // Insert blanks. The blanks preserve the background color.
-    self.screens.active.clearCells(page, self.screens.active.cursor.page_row, x[0 .. rem - scroll_amount]);
-
-    // Our row's soft-wrap is always reset.
-    self.screens.active.cursorResetWrap();
-
-    // Our row is always dirty
-    self.screens.active.cursorMarkDirty();
+    const page = cursor.page_pin.node.page();
+    page.shiftCells(cursor.page_row, cursor.x, end, count, .left, screen.blankCell());
+    screen.cursorResetWrap();
+    screen.cursorMarkDirty();
 }
 
 /// DECIC - Insert Column. Inserts count blank columns at the cursor
@@ -14102,6 +14120,211 @@ test "Terminal: DECALN resets graphemes with protected mode" {
     }
 }
 
+const ShiftTest = struct {
+    const Direction = enum { insert, delete };
+
+    fn scalar(t: *Terminal, direction: Direction, requested: usize) void {
+        const screen = t.screens.active;
+        const cursor = &screen.cursor;
+        if (direction == .insert) cursor.pending_wrap = false;
+        if (requested == 0 or cursor.x < t.scrolling_region.left or
+            cursor.x > t.scrolling_region.right) return;
+
+        const left: [*]Cell = @ptrCast(cursor.page_cell);
+        const page = cursor.page_pin.node.page();
+        const row = cursor.page_row;
+        const rem = t.scrolling_region.right - cursor.x + 1;
+        const count: size.CellCountInt = @intCast(@min(requested, rem));
+        const kept = rem - count;
+
+        switch (direction) {
+            .insert => {
+                if (left[0].wide == .spacer_tail) screen.clearCells(page, row, (left - 1)[0..2]);
+                if (left[rem - 1].wide == .wide) screen.clearCells(page, row, left[rem - 1 ..][0..2]);
+                if (kept > 0 and left[kept - 1].wide == .wide) {
+                    screen.clearCells(page, row, left[kept - 1 ..][0..2]);
+                }
+            },
+            .delete => {
+                screen.splitCellBoundary(cursor.x);
+                screen.splitCellBoundary(cursor.x + count);
+                screen.splitCellBoundary(t.scrolling_region.right + 1);
+            },
+        }
+
+        {
+            page.pauseIntegrityChecks(true);
+            defer page.pauseIntegrityChecks(false);
+            switch (direction) {
+                .insert => {
+                    for (0..kept) |k| {
+                        const i = kept - k - 1;
+                        page.swapCells(&left[i], &left[i + count]);
+                    }
+                },
+                .delete => for (0..kept) |i| page.swapCells(&left[i + count], &left[i]),
+            }
+        }
+
+        const gap = if (direction == .insert) left else left + kept;
+        screen.clearCells(page, row, gap[0..count]);
+        if (direction == .delete) screen.cursorResetWrap();
+        screen.cursorMarkDirty();
+    }
+
+    fn scalarColumns(t: *Terminal, direction: Direction, count: usize) void {
+        if (!t.cursorInScrollingRegion()) return;
+        const screen = t.screens.active;
+        const x = screen.cursor.x;
+        const y = screen.cursor.y;
+        defer screen.cursorAbsolute(x, y);
+        var row = t.scrolling_region.top;
+        while (row <= t.scrolling_region.bottom) : (row += 1) {
+            screen.cursorAbsolute(x, row);
+            scalar(t, direction, count);
+        }
+    }
+
+    fn fill(t: *Terminal, rand: std.Random) !void {
+        const screen = t.screens.active;
+        for (0..t.rows) |y| {
+            t.setCursorPos(y + 1, 1);
+            var x: usize = 0;
+            while (x < t.cols) {
+                try t.setAttribute(.unset);
+                switch (rand.uintLessThan(u8, 4)) {
+                    0 => try t.setAttribute(.bold),
+                    1 => try t.setAttribute(.{ .@"8_bg" = .red }),
+                    else => {},
+                }
+                t.setProtectedMode(if (rand.boolean()) .dec else .off);
+
+                const link = y % 3 == 0 and rand.uintLessThan(u8, 3) == 0;
+                if (link) try screen.startHyperlink("https://example.com/", "shift");
+                const wide = x + 1 < t.cols and rand.uintLessThan(u8, 3) == 0;
+                try t.print(if (wide) '橋' else 'a' + rand.uintLessThan(u8, 26));
+                if (y % 3 == 1 and !wide and rand.uintLessThan(u8, 3) == 0) {
+                    try t.print(0x0301);
+                }
+                if (link) screen.endHyperlink();
+                x += if (wide) @as(usize, 2) else 1;
+            }
+        }
+        for (0..t.rows - 1) |y| {
+            if (!rand.boolean()) continue;
+            const pin = screen.pages.pin(.{ .active = .{ .y = @intCast(y) } }).?;
+            pin.rowAndCell().row.wrap = true;
+            pin.down(1).?.rowAndCell().row.wrap_continuation = true;
+        }
+        t.clearDirty();
+    }
+
+    fn expectSame(a: *Terminal, b: *Terminal) !void {
+        const ca = &a.screens.active.cursor;
+        const cb = &b.screens.active.cursor;
+        try testing.expectEqual(ca.x, cb.x);
+        try testing.expectEqual(ca.y, cb.y);
+        try testing.expectEqual(ca.pending_wrap, cb.pending_wrap);
+        try testing.expectEqual(ca.style_id, cb.style_id);
+        try testing.expectEqual(a.previous_char, b.previous_char);
+
+        // Includes packed cells, hyperlinks, and integrity on every page.
+        try testPrintSliceExpectSameLinks(a, b);
+        var na = a.screens.active.pages.pages.first;
+        var nb = b.screens.active.pages.pages.first;
+        while (na) |node| : ({
+            na = node.next;
+            nb = nb.?.next;
+        }) {
+            const pa = node.page();
+            const pb = nb.?.page();
+            try testing.expectEqual(pa.styles.layout.cap, pb.styles.layout.cap);
+            for (1..pa.styles.layout.cap) |id| {
+                try testing.expectEqual(
+                    pa.styles.refCount(pa.memory, @intCast(id)),
+                    pb.styles.refCount(pb.memory, @intCast(id)),
+                );
+            }
+        }
+
+        var y: u32 = 0;
+        while (a.screens.active.pages.pin(.{ .screen = .{ .y = y } })) |p| : (y += 1) {
+            const q = b.screens.active.pages.pin(.{ .screen = .{ .y = y } }).?;
+            try testing.expectEqual(
+                @as(u64, @bitCast(p.rowAndCell().row.*)),
+                @as(u64, @bitCast(q.rowAndCell().row.*)),
+            );
+            for (p.cells(.all), q.cells(.all)) |*c, *d| {
+                if (c.hasGrapheme()) try testing.expectEqualSlices(
+                    u21,
+                    p.node.page().lookupGrapheme(c).?,
+                    q.node.page().lookupGrapheme(d).?,
+                );
+            }
+        }
+    }
+};
+
+test "Terminal: cell and column shifts match scalar swaps" {
+    const alloc = testing.allocator;
+    const opts: Options = .{ .cols = 13, .rows = 4 };
+    var prng = std.Random.DefaultPrng.init(0x4943_4844_4348);
+    const rand = prng.random();
+    for (0..64) |i| {
+        var actual = try init(testing.io, alloc, opts);
+        defer actual.deinit(alloc);
+        var expected = try init(testing.io, alloc, opts);
+        defer expected.deinit(alloc);
+
+        const seed = rand.int(u64);
+        const left = rand.intRangeAtMost(u16, 0, opts.cols / 2);
+        const right = rand.intRangeAtMost(u16, opts.cols / 2, opts.cols - 1);
+        const top = rand.intRangeAtMost(u16, 0, 1);
+        const bottom = rand.intRangeAtMost(u16, 2, opts.rows - 1);
+        const x = if (i % 3 == 0)
+            rand.uintLessThan(u16, opts.cols)
+        else
+            rand.intRangeAtMost(u16, left, right);
+        const y = if (i % 3 == 0)
+            rand.uintLessThan(u16, opts.rows)
+        else
+            rand.intRangeAtMost(u16, top, bottom);
+        const count = rand.intRangeAtMost(usize, 0, opts.cols + 2);
+        const pending = rand.boolean();
+
+        for ([_]*Terminal{ &actual, &expected }) |t| {
+            var setup = std.Random.DefaultPrng.init(seed);
+            try ShiftTest.fill(t, setup.random());
+            t.scrolling_region = .{ .left = left, .right = right, .top = top, .bottom = bottom };
+            t.screens.active.cursorAbsolute(x, y);
+            t.screens.active.cursor.pending_wrap = pending;
+            try t.setAttribute(.unset);
+            if (i % 2 == 0) try t.setAttribute(.{ .@"8_bg" = .blue });
+        }
+
+        switch (i % 4) {
+            0 => {
+                actual.insertBlanks(count);
+                ShiftTest.scalar(&expected, .insert, count);
+            },
+            1 => {
+                actual.deleteChars(count);
+                ShiftTest.scalar(&expected, .delete, count);
+            },
+            2 => {
+                actual.insertColumns(count);
+                ShiftTest.scalarColumns(&expected, .insert, count);
+            },
+            3 => {
+                actual.deleteColumns(count);
+                ShiftTest.scalarColumns(&expected, .delete, count);
+            },
+            else => unreachable,
+        }
+        try ShiftTest.expectSame(&actual, &expected);
+    }
+}
+
 test "Terminal: insertBlanks zero" {
     const alloc = testing.allocator;
     const io_impl = testing.io;
@@ -16353,6 +16576,76 @@ test "Terminal: printSliceAscii matches printSlice" {
                 try testing.expectEqual(@as(u64, @bitCast(a)), @as(u64, @bitCast(b)));
             }
         }
+    }
+}
+
+test "Terminal: printSlice insert mode batches across wide cuts" {
+    const alloc = testing.allocator;
+    const opts: Options = .{ .cols = 10, .rows = 2 };
+    var actual = try init(testing.io, alloc, opts);
+    defer actual.deinit(alloc);
+    var expected = try init(testing.io, alloc, opts);
+    defer expected.deinit(alloc);
+
+    for ([_]*Terminal{ &actual, &expected }) |t| {
+        for ([_]u21{ 'A', '橋', 'B', 'C', '橋', 'D', 'E' }) |cp| {
+            try t.setAttribute(if (cp == '橋' or cp == 'E') .bold else .unset);
+            try t.print(cp);
+        }
+        try t.setAttribute(.unset);
+        t.setProtectedMode(.dec);
+        t.scrolling_region.left = 1;
+        t.scrolling_region.right = 8;
+        t.setCursorPos(1, 3);
+        t.modes.set(.insert, true);
+        t.modes.set(.grapheme_cluster, true);
+    }
+
+    const cps = [_]u32{ 'x', 0x0430, 'y', 0x0301, 'z' };
+    const consumed = actual.printSliceInsertRun(u32, &cps, true);
+    try testing.expectEqual(@as(usize, 3), consumed);
+    for (cps[0..consumed]) |cp| try expected.print(@intCast(cp));
+    try ShiftTest.expectSame(&actual, &expected);
+
+    try actual.printSlice(cps[consumed..]);
+    for (cps[consumed..]) |cp| try expected.print(@intCast(cp));
+    try ShiftTest.expectSame(&actual, &expected);
+}
+
+test "Terminal: printSliceAscii insert mode matches sequential printing" {
+    const alloc = testing.allocator;
+    const opts: Options = .{ .cols = 13, .rows = 4 };
+    var prng = std.Random.DefaultPrng.init(0x4952_4D);
+    const rand = prng.random();
+    for (0..24) |i| {
+        var actual = try init(testing.io, alloc, opts);
+        defer actual.deinit(alloc);
+        var expected = try init(testing.io, alloc, opts);
+        defer expected.deinit(alloc);
+
+        const seed = rand.int(u64);
+        const left = rand.intRangeAtMost(u16, 0, 3);
+        const right = rand.intRangeAtMost(u16, 6, opts.cols - 1);
+        const x = rand.uintLessThan(u16, opts.cols);
+        const y = rand.uintLessThan(u16, opts.rows);
+        for ([_]*Terminal{ &actual, &expected }) |t| {
+            var setup = std.Random.DefaultPrng.init(seed);
+            try ShiftTest.fill(t, setup.random());
+            t.scrolling_region.left = left;
+            t.scrolling_region.right = right;
+            t.screens.active.cursorAbsolute(x, y);
+            t.modes.set(.insert, true);
+            t.modes.set(.wraparound, i % 2 == 0);
+            try t.setAttribute(.unset);
+            if (i % 3 == 0) try t.setAttribute(.{ .@"8_bg" = .red });
+        }
+
+        var bytes: [19]u8 = undefined;
+        const len = rand.intRangeAtMost(usize, 1, bytes.len);
+        for (bytes[0..len]) |*b| b.* = 0x20 + rand.uintLessThan(u8, 0x60);
+        try actual.printSliceAscii(bytes[0..len]);
+        for (bytes[0..len]) |b| try expected.print(b);
+        try ShiftTest.expectSame(&actual, &expected);
     }
 }
 

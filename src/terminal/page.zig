@@ -1303,6 +1303,57 @@ pub const Page = struct {
         }
     }
 
+    /// Shift cells within [left, end), dropping `count` and filling the
+    /// vacated cells with `blank`. The caller must split wide cells at
+    /// the boundaries before shifting.
+    pub fn shiftCells(
+        self: *Page,
+        row: *Row,
+        left: usize,
+        end: usize,
+        count: usize,
+        comptime direction: enum { left, right },
+        blank: Cell,
+    ) void {
+        const cells = row.cells.ptr(self.memory)[left..end];
+        assert(count > 0 and count <= cells.len);
+        const kept = cells.len - count;
+        if (kept == 0 or row.blank) return self.clearCells(row, left, end, blank);
+
+        const gap_start = if (direction == .left) kept else 0;
+        if (row.grapheme or row.hyperlink) {
+            {
+                self.pauseIntegrityChecks(true);
+                defer self.pauseIntegrityChecks(false);
+
+                if (comptime direction == .left) {
+                    for (0..kept) |i| self.swapCells(&cells[i + count], &cells[i]);
+                } else {
+                    var i = kept;
+                    while (i > 0) {
+                        i -= 1;
+                        self.swapCells(&cells[i], &cells[i + count]);
+                    }
+                }
+            }
+
+            self.clearCells(row, left + gap_start, left + gap_start + count, blank);
+            return;
+        }
+
+        // Style IDs move with the cells; only the discarded cells lose
+        // references. The copies left in the gap do not own references.
+        const src = if (direction == .left) cells[count..] else cells[0..kept];
+        const dst = if (direction == .left) cells[0..kept] else cells[count..];
+        if (row.styled) {
+            const discarded = if (direction == .left) cells[0..count] else cells[kept..];
+            self.releaseCells(row, discarded, false);
+        }
+        fastmem.move(Cell, dst, src);
+        @memset(cells[gap_start..][0..count], blank);
+        self.assertIntegrity();
+    }
+
     /// Swap two cells within the same row as quickly as possible.
     pub inline fn swapCells(
         self: *Page,
