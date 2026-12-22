@@ -139,6 +139,22 @@ pub const PageEntry = struct {
         return copy;
     }
 
+    /// Check the separate, contiguous URI and explicit ID allocations
+    /// that dupe would make, leaving the allocator unchanged.
+    pub fn dupeFits(self: *const PageEntry, dst: *Page) bool {
+        const uri = dst.string_alloc.alloc(u8, dst.memory, self.uri.len) catch return false;
+        defer dst.string_alloc.free(dst.memory, uri);
+
+        switch (self.id) {
+            .implicit => {},
+            .explicit => |v| {
+                const id = dst.string_alloc.alloc(u8, dst.memory, v.len) catch return false;
+                dst.string_alloc.free(dst.memory, id);
+            },
+        }
+        return true;
+    }
+
     pub fn hash(self: *const PageEntry, base: anytype) u64 {
         var hasher = Wyhash.init(0);
         autoHash(&hasher, std.meta.activeTag(self.id));

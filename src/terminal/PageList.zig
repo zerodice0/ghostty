@@ -1370,7 +1370,7 @@ pub fn resize(self: *PageList, opts: Resize) Allocator.Error!void {
         .gt => {
             // We grow rows after cols so that we can do our unwrapping/reflow
             // before we do a no-reflow grow.
-            try self.resizeCols(cols, opts);
+            try self.resizeCols(cols, opts, self.pool.alloc);
             try self.resizeWithoutReflow(opts);
         },
 
@@ -1394,7 +1394,7 @@ pub fn resize(self: *PageList, opts: Resize) Allocator.Error!void {
                 if (screen_y >= new_active_top) c.y = @intCast(screen_y - new_active_top);
             }
 
-            try self.resizeCols(cols, cols_opts);
+            try self.resizeCols(cols, cols_opts, self.pool.alloc);
         },
     }
 
@@ -1419,6 +1419,7 @@ fn resizeCols(
     self: *PageList,
     cols: size.CellCountInt,
     opts: Resize,
+    pin_alloc: Allocator,
 ) Allocator.Error!void {
     assert(cols != self.cols);
     const cursor = opts.cursor;
@@ -1488,6 +1489,10 @@ fn resizeCols(
         if (c.untrack) self.untrackPin(c.tracked_pin);
     };
 
+    var inline_pins: [4]ReflowPins.Entry = undefined;
+    var pins = ReflowPins.init(pin_alloc, self.tracked_pins.keys(), &inline_pins);
+    defer pins.deinit(pin_alloc);
+
     // Update our cols. We have to do this early because grow() that we
     // may call below relies on this to calculate the proper page size, but
     // after preserved_cursor so that the cursor pin can resolve coordinates in
@@ -1518,19 +1523,13 @@ fn resizeCols(
         break :node node;
     };
 
-    // We need to grab our rowIterator now before we rewrite our
-    // linked list below.
-    var it = self.rowIterator(
-        .right_down,
-        .{ .screen = .{} },
-        null,
-    );
+    var source = self.pages.first;
     errdefer {
         // If an error occurs, we're in a pretty disastrous broken state,
         // but we should still try to clean up our leaked memory. Free
         // any of the remaining orphaned pages from before. If we reflowed
         // successfully this will be null.
-        var node_: ?*Node = if (it.chunk) |chunk| chunk.node else null;
+        var node_ = source;
         while (node_) |node| {
             node_ = node.next;
             self.destroyNode(node);
@@ -1559,46 +1558,48 @@ fn resizeCols(
         var blank_start: ?*const Pin = if (opts.blank) |b| b.start else null;
         var blanking = false;
 
-        while (it.next()) |row| {
-            // A wrap flag can be left over from older output, so a line
-            // also ends at a row without a prompt mark.
-            if (blanking and opts.blank.?.extent == .line and
-                row.rowAndCell().row.semantic_prompt == .none) blanking = false;
+        while (source) |node| {
+            const page = node.page();
+            const rows = page.rows.ptr(page.memory)[0..page.size.rows];
+            const has_pins = pins.startPage(node);
+            reflow_cursor.startSource(page);
 
-            if (blank_start) |p| {
-                if (p.node == row.node and p.y == row.y) {
-                    blanking = true;
-                    blank_start = null;
+            if (!has_pins and blank_start == null and !blanking) {
+                if (page.styles.count() == 0 and page.hyperlinkCount() == 0 and page.graphemeCount() == 0) {
+                    for (rows) |*row| try reflow_cursor.reflowRow(.unmanaged, self, page, row, {}, null);
+                } else {
+                    for (rows) |*row| try reflow_cursor.reflowRow(.managed, self, page, row, {}, null);
+                }
+            } else {
+                const cursor_pin = if (preserved_cursor) |c| c.tracked_pin else null;
+                for (rows, 0..) |*row, y| {
+                    var row_pins = pins.takeRow(.{ .node = node, .y = @intCast(y) });
+
+                    // A wrap flag can be left over from older output, so a
+                    // line also ends at a row without a prompt mark.
+                    if (blanking and opts.blank.?.extent == .line and
+                        row.semantic_prompt == .none) blanking = false;
+
+                    if (blank_start) |p| {
+                        if (p.node == node and p.y == y) {
+                            blanking = true;
+                            blank_start = null;
+                        }
+                    }
+
+                    if (blanking) {
+                        try reflow_cursor.reflowBlankRow(self, page, row, &row_pins);
+                        if (opts.blank.?.extent == .line) blanking = row.wrap;
+                    } else try reflow_cursor.reflowRow(.pinned, self, page, row, &row_pins, cursor_pin);
                 }
             }
 
-            if (blanking) {
-                try reflow_cursor.reflowBlankRow(self, row);
-                switch (opts.blank.?.extent) {
-                    .line => blanking = row.rowAndCell().row.wrap,
-                    .to_bottom => {},
-                }
-            } else try reflow_cursor.reflowRow(
-                self,
-                row,
-                if (preserved_cursor) |c| c.tracked_pin else null,
-            );
-
-            // Once we're done reflowing a page, we're done with it, so
-            // make it available for reuse (or destroy it). Making it
-            // immediately available frees memory and makes it more
-            // likely in memory constrained environments that the next
-            // reflow will work.
-            if (row.y == row.node.rows() - 1) destroy_node: {
-                if (self.recycle_node != null or
-                    row.node.owned != .pool or
-                    row.node.data != .resident)
-                {
-                    self.destroyNode(row.node);
-                    break :destroy_node;
-                }
-
-                self.recycle_node = row.node;
+            // Only completed source pages are eligible for destination reuse.
+            source = node.next;
+            if (self.recycle_node == null and node.owned == .pool and node.data == .resident) {
+                self.recycle_node = node;
+            } else {
+                self.destroyNode(node);
             }
         }
 
@@ -1680,6 +1681,121 @@ fn resizeCols(
     }
 }
 
+const ReflowPins = struct {
+    entries: []Entry = &.{},
+    heap: bool = false,
+    fallback: []const *Pin = &.{},
+    remaining: []Entry = &.{},
+
+    const Entry = struct {
+        pin: *Pin,
+        node: *Node,
+        y: size.CellCountInt,
+
+        fn lessThan(_: void, a: Entry, b: Entry) bool {
+            if (a.node != b.node) return @intFromPtr(a.node) < @intFromPtr(b.node);
+            return a.y < b.y;
+        }
+
+        fn lessThanX(_: void, a: Entry, b: Entry) bool {
+            return a.pin.x < b.pin.x;
+        }
+    };
+
+    fn init(alloc: Allocator, keys: []const *Pin, buf: []Entry) ReflowPins {
+        const heap = keys.len > buf.len;
+        const entries = if (!heap) buf[0..keys.len] else alloc.alloc(Entry, keys.len) catch return .{ .fallback = keys };
+        for (keys, entries) |p, *e| e.* = .{ .pin = p, .node = p.node, .y = p.y };
+
+        // The initial per-row adjustments depend on the original order.
+        std.mem.sort(Entry, entries, {}, Entry.lessThan);
+        return .{ .entries = entries, .heap = heap };
+    }
+
+    fn deinit(self: ReflowPins, alloc: Allocator) void {
+        if (self.heap) alloc.free(self.entries);
+    }
+
+    fn startPage(self: *ReflowPins, node: *Node) bool {
+        if (self.fallback.len != 0) return true;
+        // Source list order is independent of node address order.
+        var lo: usize = 0;
+        var hi = self.entries.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (@intFromPtr(self.entries[mid].node) < @intFromPtr(node)) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        self.remaining = self.entries[lo..];
+        return self.remaining.len != 0 and self.remaining[0].node == node;
+    }
+
+    fn takeRow(self: *ReflowPins, row: Pin) RowPins {
+        var end: usize = 0;
+        while (end < self.remaining.len) : (end += 1) {
+            const entry = self.remaining[end];
+            if (entry.node != row.node or entry.y != row.y) break;
+        }
+        const entries = self.remaining[0..end];
+        self.remaining = self.remaining[end..];
+        return .{ .entries = entries, .fallback = self.fallback, .source = row };
+    }
+
+    const RowPins = struct {
+        entries: []Entry,
+        fallback: []const *Pin,
+        source: Pin,
+
+        const Iterator = struct {
+            row: *const RowPins,
+            index: usize = 0,
+
+            fn next(self: *Iterator) ?*Pin {
+                const row = self.row;
+                if (row.fallback.len == 0) {
+                    if (self.index == row.entries.len) return null;
+                    const p = row.entries[self.index].pin;
+                    self.index += 1;
+                    return p;
+                }
+                while (self.index < row.fallback.len) {
+                    const p = row.fallback[self.index];
+                    self.index += 1;
+                    if (p.node == row.source.node and p.y == row.source.y) return p;
+                }
+                return null;
+            }
+        };
+
+        fn iterator(self: *const RowPins) Iterator {
+            return .{ .row = self };
+        }
+
+        fn moveAt(self: *RowPins, x: usize, cursor: *const ReflowCursor) void {
+            if (self.fallback.len != 0) {
+                var it = self.iterator();
+                while (it.next()) |p| {
+                    if (p.x == x) move(p, cursor);
+                }
+                return;
+            }
+            while (self.entries.len > 0 and self.entries[0].pin.x == x) {
+                move(self.entries[0].pin, cursor);
+                self.entries = self.entries[1..];
+            }
+        }
+
+        fn move(p: *Pin, cursor: *const ReflowCursor) void {
+            p.node = cursor.node;
+            p.x = cursor.x;
+            p.y = cursor.y;
+        }
+    };
+};
+
 // We use a cursor to track where we are in the src/dst. This is very
 // similar to Screen.Cursor, so see that for docs on individual fields.
 // We don't use a Screen because we don't need all the same data and we
@@ -1697,36 +1813,16 @@ const ReflowCursor = struct {
     /// This is the final row count of the reflowed pages.
     total_rows: usize,
 
-    /// Memoizes the most recent source-to-destination style id
-    /// mapping. Styled cells come in long runs sharing the same style
-    /// so this lets writeCell bump the destination ref count directly
-    /// instead of performing a set lookup for every styled cell.
-    ///
-    /// The destination id is only valid for the current destination
-    /// page, which is why this lives on the cursor: every destination
-    /// page change goes through init() which resets this.
-    style_cache: StyleCache,
+    ids: Page.ManagedIdCache,
 
-    /// Memoizes the capacity adjustment for new destination pages
-    /// (see reflowRow). It only depends on the source page so this is
-    /// keyed by the source page pointer, which reflow visits
-    /// sequentially and never revisits.
-    cap_memo: ?struct {
-        src_page: *const Page,
-        cap: Capacity,
-    },
+    /// Successful duplicate-space checks are valid until another link
+    /// is interned or either page changes.
+    link_dupable: Page.IdCache(hyperlink.Id),
 
-    const StyleCache = struct {
-        src_page: ?*const Page,
-        src_id: stylepkg.Id,
-        dst_id: stylepkg.Id,
-
-        const invalid: StyleCache = .{
-            .src_page = null,
-            .src_id = stylepkg.default_id,
-            .dst_id = stylepkg.default_id,
-        };
-    };
+    /// Layout calculation is only needed when allocating a destination page.
+    source_cap: ?Capacity,
+    source_uniform_link: bool,
+    source_link_id: hyperlink.Id,
 
     fn init(node: *List.Node) ReflowCursor {
         const page = node.page();
@@ -1744,80 +1840,55 @@ const ReflowCursor = struct {
             // Initially whatever size our input node is.
             .total_rows = node.rows(),
 
-            .style_cache = .invalid,
-            .cap_memo = null,
+            .ids = .{},
+            .link_dupable = .{},
+            .source_cap = null,
+            .source_uniform_link = false,
+            .source_link_id = 0,
         };
     }
+
+    fn startSource(self: *ReflowCursor, page: *const Page) void {
+        self.ids = .{};
+        self.link_dupable = .{};
+        self.source_cap = null;
+        self.source_uniform_link = page.hyperlink_set.count() == 1;
+        self.source_link_id = 0;
+    }
+
+    fn resetDestination(self: *ReflowCursor, node: *Node) void {
+        const source_cap = self.source_cap;
+        const source_uniform_link = self.source_uniform_link;
+        const source_link_id = self.source_link_id;
+        self.* = .init(node);
+        self.source_cap = source_cap;
+        self.source_uniform_link = source_uniform_link;
+        self.source_link_id = source_link_id;
+    }
+
+    const RowMode = enum { unmanaged, managed, pinned };
 
     /// Reflow the provided row in to this cursor.
     fn reflowRow(
         self: *ReflowCursor,
+        comptime mode: RowMode,
         list: *PageList,
-        row: Pin,
+        src_page: *const Page,
+        src_row: *const Row,
+        pins: if (mode == .pinned) *ReflowPins.RowPins else void,
         cursor_pin: ?*Pin,
     ) Allocator.Error!void {
-        const src_page: *Page = row.node.page();
-        const src_row = row.rowAndCell().row;
-        const src_y = row.y;
         const cells = src_row.cells.ptr(src_page.memory)[0..src_page.size.cols];
 
         // Calculate the columns in this row. First up we trim non-semantic
         // rightmost blanks.
-        var cols_len = src_page.size.cols;
-        if (!src_row.wrap) {
-            while (cols_len > 0) {
-                if (!cells[cols_len - 1].isEmpty()) break;
-                cols_len -= 1;
-            }
+        var cols_len = if (src_row.wrap) cells.len else pagepkg.Cell.nonEmptyPrefixLen(cells);
+        if (cols_len == 0 and src_row.semantic_prompt != .none) cols_len = 1;
 
-            // If the row has a semantic prompt then the blank row is meaningful
-            // so we just consider pretend the first cell of the row isn't empty.
-            if (cols_len == 0 and src_row.semantic_prompt != .none) cols_len = 1;
-        }
-
-        // Handle tracked pin adjustments. We also note whether any
-        // tracked pin is on this row at all so that the per-cell loop
-        // below can skip pin scans entirely for the overwhelmingly
-        // common case of a row with no pins. Note we compare nodes
-        // rather than pages since a node owns exactly one page; this
-        // is cheaper and avoids `page()` restoring unrelated
-        // compressed nodes purely for a comparison.
-        var row_has_pins = false;
-        {
-            // Deferred line breaks and pending wrap reset the destination column.
-            const dst_x = if (self.new_rows > 0 or self.pending_wrap) 0 else self.x;
-
-            const pin_keys = list.tracked_pins.keys();
-            for (pin_keys) |p| {
-                if (p.node != row.node or p.y != src_y) continue;
-
-                // This row has pins
-                row_has_pins = true;
-
-                if (cursor_pin != null and p == cursor_pin.?) continue;
-
-                // If this pin is in the blanks on the right and past the end
-                // of the dst col width then we move it to the end of the dst
-                // col width instead.
-                if (p.x >= cols_len) p.x = @min(
-                    p.x,
-                    self.page.size.cols - 1 - dst_x,
-                );
-
-                // We increase our col len to at least include this pin.
-                // This ensures that blank rows with pins are processed,
-                // so that the pins can be properly remapped.
-                cols_len = @max(cols_len, p.x + 1);
-            }
-        }
-
-        // If the cursor is after blanks on the right, those cells are still
-        // before the next write and must reflow with it.
-        if (cursor_pin) |p| {
-            if (p.node == row.node and p.y == src_y) {
-                cols_len = @max(cols_len, p.x + 1);
-            }
-        }
+        const row_has_pins = if (mode == .pinned)
+            self.prepareRowPins(pins, cursor_pin, &cols_len)
+        else
+            false;
 
         // Defer processing of blank rows so that blank rows
         // at the end of the page list are never written.
@@ -1829,22 +1900,9 @@ const ReflowCursor = struct {
             return;
         }
 
-        // Inherit increased styles or grapheme bytes from the src page
-        // we're reflowing from for new pages.
-        //
-        // This only depends on the source page, which we process row
-        // by row, so memoize it: computing the adjustment requires a
-        // full page layout calculation which is much too expensive to
-        // do for every row.
-        const cap: Capacity = if (self.cap_memo) |memo| cap: {
-            if (memo.src_page == src_page) break :cap memo.cap;
-            // Source page changed, fall through to recompute.
-            break :cap self.computeAndMemoizeCap(src_page);
-        } else self.computeAndMemoizeCap(src_page);
-
         // Our row isn't blank, write any new rows we deferred.
         while (self.new_rows > 0) {
-            try self.cursorScrollOrNewPage(list, cap);
+            try self.cursorScrollOrNewPage(list, src_page);
             self.new_rows -= 1;
         }
 
@@ -1872,7 +1930,7 @@ const ReflowCursor = struct {
         while (x < cols_len) {
             if (self.pending_wrap) {
                 self.page_row.wrap = true;
-                try self.cursorScrollOrNewPage(list, cap);
+                try self.cursorScrollOrNewPage(list, src_page);
                 self.copyRowMetadata(src_row);
                 self.page_row.wrap_continuation = true;
 
@@ -1888,46 +1946,41 @@ const ReflowCursor = struct {
                 }
             }
 
-            // Fast path: bulk-copy a run of simple cells directly
-            // into the destination row. The vast majority of cells
-            // are narrow cells or complete wide pairs, have no
-            // managed memory (graphemes, hyperlinks), and share a
-            // single style in long runs, so this avoids the
-            // per-cell state machine below for most of the work.
-            // Rows with tracked pins take the slow path so pin
-            // remapping behaves identically.
-            if (!row_has_pins) {
-                const max_run = @min(
-                    cols_len - x,
-                    @as(usize, self.page.size.cols) - self.x,
-                );
+            if (mode == .pinned and row_has_pins) pins.moveAt(x, self);
+
+            // Runs stop before the next pin so its position can be mapped
+            // after any wrap or page move caused by cells to its left.
+            if (if (mode == .pinned) pins.fallback.len == 0 else true) {
+                const pin_end = if (mode == .pinned)
+                    (if (pins.entries.len != 0) pins.entries[0].pin.x else cols_len)
+                else
+                    cols_len;
+                const max_run = @min(pin_end - x, @as(usize, self.page.size.cols) - self.x);
                 const window = cells[x..][0..max_run];
-                const run = bulkRunLength(window);
-                if (run > 0 and self.copyRun(window[0..run], src_page)) {
+                const run = if (mode != .unmanaged and window[0].hyperlink)
+                    self.copyLinkedRun(window, src_page)
+                else unlinked: {
+                    const n = bulkRunLength(.unlinked, window);
+                    if (n == 0) break :unlinked 0;
+                    if (mode == .unmanaged) {
+                        self.copyRawRun(window[0..n]);
+                    } else if (!self.copyRun(window[0..n], src_page, 0)) {
+                        break :unlinked 0;
+                    }
+                    break :unlinked n;
+                };
+                if (run != 0) {
                     x += run;
                     continue;
                 }
             }
 
-            // Move any tracked pins from the source.
-            if (row_has_pins) {
-                const pin_keys = list.tracked_pins.keys();
-                for (pin_keys) |p| {
-                    if (p.node != row.node or
-                        p.y != src_y or
-                        p.x != x) continue;
-
-                    p.node = self.node;
-                    p.x = self.x;
-                    p.y = self.y;
-                }
-            }
-
-            if (self.writeCell(
-                list,
-                &cells[x],
-                src_page,
-            )) |result| switch (result) {
+            const written = @call(
+                if (mode == .unmanaged) .always_inline else .auto,
+                writeCell,
+                .{ self, mode != .unmanaged, list, &cells[x], src_page },
+            );
+            if (written) |result| switch (result) {
                 // Wrote the cell, move to the next.
                 .success => x += 1,
 
@@ -1936,15 +1989,7 @@ const ReflowCursor = struct {
                 .skip_next => {
                     // Remap any tracked pins at the skipped position (x+1)
                     // since we won't process that cell in the loop.
-                    if (row_has_pins) for (list.tracked_pins.keys()) |p| {
-                        if (p.node != row.node or
-                            p.y != src_y or
-                            p.x != x + 1) continue;
-
-                        p.node = self.node;
-                        p.x = self.x;
-                        p.y = self.y;
-                    };
+                    if (mode == .pinned and row_has_pins) pins.moveAt(x + 1, self);
 
                     x += 2;
                 },
@@ -1968,7 +2013,7 @@ const ReflowCursor = struct {
                     self.cursorForward();
                 } else {
                     // Move our last row to a new page.
-                    try self.moveLastRowToNewPage(list, cap);
+                    try self.moveLastRowToNewPage(list, self.sourceCapacity(src_page));
 
                     // The failed write may have left managed memory
                     // in the destination cell, for example a grapheme
@@ -2000,6 +2045,34 @@ const ReflowCursor = struct {
         }
     }
 
+    fn prepareRowPins(
+        self: *ReflowCursor,
+        pins: *ReflowPins.RowPins,
+        cursor_pin: ?*Pin,
+        cols_len: *usize,
+    ) bool {
+        // Deferred line breaks and pending wrap reset the destination column.
+        const dst_x = if (self.new_rows > 0 or self.pending_wrap) 0 else self.x;
+        var has_pins = false;
+        var pin_it = pins.iterator();
+        while (pin_it.next()) |p| {
+            has_pins = true;
+            if (cursor_pin != null and p == cursor_pin.?) continue;
+
+            // Blank padding tracked by an ordinary pin is clamped to the
+            // new width; only the cursor can keep it past the new edge.
+            if (p.x >= cols_len.*) p.x = @min(p.x, self.page.size.cols - 1 - dst_x);
+            cols_len.* = @max(cols_len.*, p.x + 1);
+        }
+        if (cursor_pin) |p| {
+            if (p.node == pins.source.node and p.y == pins.source.y) cols_len.* = @max(cols_len.*, p.x + 1);
+        }
+        if (pins.entries.len > 1) {
+            std.mem.sortUnstable(ReflowPins.Entry, pins.entries, {}, ReflowPins.Entry.lessThanX);
+        }
+        return has_pins;
+    }
+
     /// Reflow the provided row in to this cursor as one blank row that
     /// ends its line (see Resize.blank). The row keeps only its prompt
     /// mark and its tracked pins. Its text is dropped, so it never wraps
@@ -2007,11 +2080,10 @@ const ReflowCursor = struct {
     fn reflowBlankRow(
         self: *ReflowCursor,
         list: *PageList,
-        row: Pin,
+        src_page: *const Page,
+        src_row: *const Row,
+        pins: *const ReflowPins.RowPins,
     ) Allocator.Error!void {
-        const src_page: *Page = row.node.page();
-        const src_row = row.rowAndCell().row;
-
         // If this row continued a line that isn't blanked, then that line
         // now ends at the row before this one.
         if (self.new_rows == 0 and (self.x > 0 or self.pending_wrap)) {
@@ -2024,21 +2096,15 @@ const ReflowCursor = struct {
         // same as in reflowRow.
         keep: {
             if (src_row.semantic_prompt != .none) break :keep;
-            for (list.tracked_pins.keys()) |p| {
-                if (p.node == row.node and p.y == row.y) break :keep;
-            }
+            var pin_it = pins.iterator();
+            if (pin_it.next() != null) break :keep;
 
             self.new_rows += 1;
             return;
         }
 
-        // Write any rows we deferred. See reflowRow for the capacity.
-        const cap: Capacity = if (self.cap_memo) |memo| cap: {
-            if (memo.src_page == src_page) break :cap memo.cap;
-            break :cap self.computeAndMemoizeCap(src_page);
-        } else self.computeAndMemoizeCap(src_page);
         while (self.new_rows > 0) {
-            try self.cursorScrollOrNewPage(list, cap);
+            try self.cursorScrollOrNewPage(list, src_page);
             self.new_rows -= 1;
         }
 
@@ -2048,8 +2114,8 @@ const ReflowCursor = struct {
         // the cursor. Unlike reflowRow, we don't keep the blank cells
         // before the cursor, because they could wrap this row onto a
         // second row.
-        for (list.tracked_pins.keys()) |p| {
-            if (p.node != row.node or p.y != row.y) continue;
+        var pin_it = pins.iterator();
+        while (pin_it.next()) |p| {
             p.node = self.node;
             p.y = self.y;
             p.x = @min(p.x, self.page.size.cols - 1);
@@ -2058,12 +2124,12 @@ const ReflowCursor = struct {
         self.new_rows += 1;
     }
 
-    /// Compute and memoize the new-page capacity for the given source
-    /// page. See the call site in reflowRow for details.
-    fn computeAndMemoizeCap(
+    /// Compute the new-page capacity on the first allocation for a source page.
+    fn sourceCapacity(
         self: *ReflowCursor,
         src_page: *const Page,
     ) Capacity {
+        if (self.source_cap) |cap| return cap;
         const cap = src_page.capacity.adjust(
             .{ .cols = self.page.size.cols },
         ) catch |err| err: {
@@ -2077,7 +2143,7 @@ const ReflowCursor = struct {
             break :err cap;
         };
 
-        self.cap_memo = .{ .src_page = src_page, .cap = cap };
+        self.source_cap = cap;
         return cap;
     }
 
@@ -2152,15 +2218,16 @@ const ReflowCursor = struct {
     /// scan uses masked compares of the raw cell bits (see
     /// BulkRunMask), which is significantly cheaper than the
     /// field-wise predicate for this hot loop.
-    fn bulkRunLength(cells: []const pagepkg.Cell) usize {
+    fn bulkRunLength(comptime kind: enum { unlinked, linked }, cells: []const pagepkg.Cell) usize {
         if (cells.len == 0) return 0;
         const first = cells[0];
 
-        // A run may start on a bulk-copyable narrow cell or on a wide pair.
-        const pair_start = first.content_tag == .codepoint and
-            first.wide == .wide and
-            !first.hyperlink;
-        if (!pair_start and !bulkCopyable(first)) return 0;
+        if (kind == .unlinked) {
+            const pair_start = first.content_tag == .codepoint and first.wide == .wide and !first.hyperlink;
+            if (!pair_start and !bulkCopyable(first)) return 0;
+        } else {
+            assert(linkedRunCell(first, first));
+        }
 
         // Patterns for each cell shape admitted to the run.
         var proto = first;
@@ -2216,15 +2283,24 @@ const ReflowCursor = struct {
                     continue;
                 }
 
-                // Wide pairs are consumed atomically so the run
-                // (or window) end can never split a pair.
-                if (len + 1 < cells.len and
+                // Consume wide pairs atomically. Scan full groups of
+                // pairs before continuing through a mixed-width tail.
+                if (kind == .unlinked and len + 1 < cells.len and
                     BulkRunMask.eqlScalar(cell, wide_pattern) and
                     BulkRunMask.eqlScalar(cells[len + 1], tail_pattern))
                 {
                     len += 2;
-                    // Re-enter the vectorized loop: narrow groups
-                    // commonly follow a stretch of pairs.
+                    while (cells.len - len >= bulk_group_len and
+                        BulkRunMask.eqlAlternating(cells, len, wide_pattern, tail_pattern))
+                    {
+                        len += bulk_group_len;
+                    }
+                    while (len + 1 < cells.len and
+                        BulkRunMask.eqlScalar(cells[len], wide_pattern) and
+                        BulkRunMask.eqlScalar(cells[len + 1], tail_pattern))
+                    {
+                        len += 2;
+                    }
                     continue :outer;
                 }
 
@@ -2237,10 +2313,51 @@ const ReflowCursor = struct {
         return len;
     }
 
-    /// Copy a run of bulk-copyable cells (see bulkCopyable) sharing
-    /// one style into the destination row at the current position,
-    /// then advance the cursor. The run must fit in the remaining
-    /// columns of the destination row.
+    fn linkedRunCell(first: pagepkg.Cell, cell: pagepkg.Cell) bool {
+        if (cell.content_tag != .codepoint or cell.wide != .narrow or
+            !cell.hyperlink or cell.style_id != first.style_id) return false;
+        if (comptime build_options.kitty_graphics) {
+            if (cell.content.codepoint.data == kitty.graphics.unicode.placeholder) return false;
+        }
+        return true;
+    }
+
+    inline fn sourceLinkId(self: *ReflowCursor, src_page: *const Page, cell: *const pagepkg.Cell) hyperlink.Id {
+        if (self.source_link_id != 0) return self.source_link_id;
+        const id = src_page.lookupHyperlink(cell).?;
+        if (self.source_uniform_link) self.source_link_id = id;
+        return id;
+    }
+
+    fn copyLinkedRun(self: *ReflowCursor, cells: []const pagepkg.Cell, src_page: *const Page) usize {
+        if (cells.len < 2 or !linkedRunCell(cells[0], cells[0])) return 0;
+        // First uses stay scalar so a possible style-set failure happens
+        // after the first cell's hyperlink has been installed.
+        const style_id = cells[0].style_id;
+        if (style_id != stylepkg.default_id and self.ids.styles.get(style_id) == null) return 0;
+        const src_id = self.sourceLinkId(src_page, &cells[0]);
+        const dst_id = self.ids.links.get(src_id) orelse return 0;
+        const limit = @min(cells.len, self.page.hyperlinkCellsFree());
+        if (limit < 2) return 0;
+
+        // In the scalar path a duplicate has to fit even if it will
+        // resolve to an existing link. Do not skip the resize that
+        // would occur at this cell if the duplicate did not fit.
+        if (self.link_dupable.get(src_id) == null) {
+            if (!src_page.hyperlink_set.get(src_page.memory, src_id).dupeFits(self.page)) return 0;
+            self.link_dupable.put(src_id, src_id);
+        }
+        // With just one live hyperlink, the cell flag proves its ID.
+        const len = if (self.source_uniform_link)
+            bulkRunLength(.linked, cells[0..limit])
+        else
+            src_page.hyperlinkRunLength(cells[0..limit], src_id, linkedRunCell);
+        if (len < 2 or !self.copyRun(cells[0..len], src_page, dst_id)) return 0;
+        return len;
+    }
+
+    /// Copy a run with uniform style and hyperlink IDs and advance the
+    /// cursor. The run fits in the row and the hyperlink map.
     ///
     /// Returns false without any state change if the style could not
     /// be mapped into the destination page without a capacity
@@ -2250,63 +2367,18 @@ const ReflowCursor = struct {
         self: *ReflowCursor,
         src_cells: []const pagepkg.Cell,
         src_page: *const Page,
+        dst_link_id: hyperlink.Id,
     ) bool {
         assert(!self.pending_wrap);
         assert(src_cells.len >= 1);
         assert(src_cells.len <= self.page.size.cols - self.x);
 
         const style_id = src_cells[0].style_id;
-        const n: u16 = @intCast(src_cells.len);
+        const n: size.CellCountInt = @intCast(src_cells.len);
 
-        // Resolve the destination style id for this run and take one
-        // reference per cell. This mirrors the per-cell style logic
-        // in writeCell, including the memoization (see StyleCache).
-        const dst_style_id: stylepkg.Id = if (style_id == stylepkg.default_id)
-            stylepkg.default_id
-        else dst: {
-            if (self.style_cache.src_page == @as(?*const Page, src_page) and
-                self.style_cache.src_id == style_id)
-            {
-                const id = self.style_cache.dst_id;
-                self.page.styles.useMultiple(self.page.memory, id, n);
-                break :dst id;
-            }
+        const dst_style_id = if (style_id == stylepkg.default_id) style_id else self.page.cloneStyleRun(src_page, &self.ids, style_id, n) catch return false;
 
-            const style = src_page.styles.get(
-                src_page.memory,
-                style_id,
-            ).*;
-
-            // Any error here (set full or needs rehash) is handled
-            // by falling back to the slow path, which grows capacity.
-            // No state has been modified yet at this point.
-            const id = (self.page.styles.addWithId(
-                self.page.memory,
-                style,
-                style_id,
-            ) catch return false) orelse style_id;
-
-            // addWithId took one reference, take the rest.
-            if (n > 1) self.page.styles.useMultiple(
-                self.page.memory,
-                id,
-                n - 1,
-            );
-
-            self.style_cache = .{
-                .src_page = src_page,
-                .src_id = style_id,
-                .dst_id = id,
-            };
-
-            break :dst id;
-        };
-
-        // Copy the raw cell contents.
-        const dst_cells: []pagepkg.Cell = @as(
-            [*]pagepkg.Cell,
-            @ptrCast(self.page_cell),
-        )[0..src_cells.len];
+        const dst_cells = self.writableRun(n);
         @memcpy(dst_cells, src_cells);
 
         // If the style resolved to a different id in the destination
@@ -2315,21 +2387,36 @@ const ReflowCursor = struct {
             for (dst_cells) |*cell| cell.style_id = dst_style_id;
         }
         if (dst_style_id != stylepkg.default_id) self.page_row.styled = true;
+        if (dst_link_id != 0) self.page.setHyperlinkRun(self.page_row, dst_cells, dst_link_id);
 
-        // Advance the cursor, matching what repeated cursorForward
-        // calls after each cell write would have done.
+        self.forwardRun(n);
+        return true;
+    }
+
+    inline fn writableRun(self: *const ReflowCursor, n: size.CellCountInt) []pagepkg.Cell {
+        assert(n > 0 and n <= self.page.size.cols - self.x);
+        const cells: [*]pagepkg.Cell = @ptrCast(self.page_cell);
+        return cells[0..n];
+    }
+
+    inline fn copyRawRun(self: *ReflowCursor, cells: []const pagepkg.Cell) void {
+        const n: size.CellCountInt = @intCast(cells.len);
+        @memcpy(self.writableRun(n), cells);
+        self.forwardRun(n);
+    }
+
+    inline fn forwardRun(self: *ReflowCursor, n: size.CellCountInt) void {
         const cols = self.page.size.cols;
-        const cell_ptr: [*]pagepkg.Cell = @ptrCast(self.page_cell);
-        if (self.x + n == cols) {
+        const cells: [*]pagepkg.Cell = @ptrCast(self.page_cell);
+        const end = self.x + n;
+        if (end == cols) {
             self.x = cols - 1;
-            self.page_cell = @ptrCast(cell_ptr + n - 1);
+            self.page_cell = &cells[n - 1];
             self.pending_wrap = true;
         } else {
-            self.x += n;
-            self.page_cell = @ptrCast(cell_ptr + n);
+            self.x = end;
+            self.page_cell = &cells[n];
         }
-
-        return true;
     }
 
     /// Write a cell. On error, this will not unwrite the cell but
@@ -2346,6 +2433,7 @@ const ReflowCursor = struct {
     /// coherent state even on error.
     fn writeCell(
         self: *ReflowCursor,
+        comptime managed: bool,
         list: *PageList,
         cell: *const pagepkg.Cell,
         src_page: *const Page,
@@ -2431,12 +2519,13 @@ const ReflowCursor = struct {
                 },
             }
 
-            // These will create issues by trying to clone managed memory that
-            // isn't set if the current dst row needs to be moved to a new page.
-            // They'll be fixed once we do properly copy the relevant memory.
-            self.page_cell.content_tag = .codepoint;
-            self.page_cell.hyperlink = false;
-            self.page_cell.style_id = stylepkg.default_id;
+            if (managed) {
+                // A capacity change may move the incomplete row before
+                // this cell's managed memory is installed.
+                self.page_cell.content_tag = .codepoint;
+                self.page_cell.hyperlink = false;
+                self.page_cell.style_id = stylepkg.default_id;
+            }
 
             if (comptime build_options.kitty_graphics) {
                 // Copy Kitty virtual placeholder status
@@ -2446,16 +2535,10 @@ const ReflowCursor = struct {
             }
         }
 
-        // std.log.warn("\nsrc_y={} src_x={} dst_y={} dst_x={} dst_cols={} cp={X} wide={} page_cell_wide={}", .{
-        //     src_y,
-        //     x,
-        //     self.y,
-        //     self.x,
-        //     self.page.size.cols,
-        //     cell.content.codepoint,
-        //     cell.wide,
-        //     self.page_cell.wide,
-        // });
+        if (!managed) {
+            self.cursorForward();
+            return .success;
+        }
 
         // From this point on we're moving on to failable, managed memory.
         // If we reach an error, we do the minimal cleanup necessary to
@@ -2520,22 +2603,79 @@ const ReflowCursor = struct {
 
         // Copy hyperlink data.
         if (cell.hyperlink) hyperlink: {
-            const src_id = src_page.lookupHyperlink(cell).?;
-            const src_link = src_page.hyperlink_set.get(src_page.memory, src_id);
-
-            // If our page can't support an additional cell
-            // with a hyperlink then we increase capacity.
-            if (self.page.hyperlinkCount() >= self.page.hyperlinkCapacity()) {
+            const src_id = self.sourceLinkId(src_page, cell);
+            if (self.page.hyperlinkCellsFree() == 0) {
                 try self.increaseCapacity(list, .hyperlink_cells);
             }
 
-            // Ensure that the string alloc has sufficient capacity
-            // to dupe the link (and the ID if it's not implicit).
-            // Grow our capacity until the hyperlink fits.
-            while (!self.hyperlinkStringsFit(src_link)) {
-                try self.increaseCapacity(list, .string_bytes);
+            if (self.link_dupable.get(src_id) == null) {
+                const entry = src_page.hyperlink_set.get(src_page.memory, src_id);
+                while (!entry.dupeFits(self.page)) {
+                    try self.increaseCapacity(list, .string_bytes);
+                }
+                self.link_dupable.put(src_id, src_id);
             }
 
+            const dst_id = if (self.ids.links.get(src_id)) |id| cached: {
+                self.page.hyperlink_set.use(self.page.memory, id);
+                break :cached id;
+            } else (try self.internHyperlink(list, src_page, src_id)) orelse break :hyperlink;
+
+            self.page.setHyperlink(
+                self.page_row,
+                self.page_cell,
+                dst_id,
+            ) catch |err| {
+                log.err(
+                    "setHyperlink failed after capacity increase err={}",
+                    .{err},
+                );
+                if (comptime std.debug.runtime_safety) unreachable;
+
+                self.page.hyperlink_set.release(self.page.memory, dst_id);
+                self.page_cell.hyperlink = false;
+                break :hyperlink;
+            };
+            self.ids.links.put(src_id, dst_id);
+        }
+
+        if (cell.hasStyling()) style: {
+            const id = self.page.cloneStyleRun(src_page, &self.ids, cell.style_id, 1) catch |err| id: {
+                try self.increaseCapacity(list, switch (err) {
+                    error.StyleSetOutOfMemory => .styles,
+                    error.StyleSetNeedsRehash => null,
+                    else => unreachable,
+                });
+
+                break :id self.page.cloneStyleRun(src_page, &self.ids, cell.style_id, 1) catch |err2| {
+                    log.err("adding style failed after capacity increase err={}", .{err2});
+                    if (comptime std.debug.runtime_safety) unreachable;
+
+                    self.page_cell.style_id = stylepkg.default_id;
+                    break :style;
+                };
+            };
+
+            self.page_row.styled = true;
+            self.page_cell.style_id = id;
+        }
+
+        self.cursorForward();
+        return .success;
+    }
+
+    /// Take the initial reference to a link after its duplicate-space
+    /// check. Inserting it can invalidate previous space checks.
+    fn internHyperlink(
+        self: *ReflowCursor,
+        list: *PageList,
+        src_page: *const Page,
+        src_id: hyperlink.Id,
+    ) IncreaseCapacityError!?hyperlink.Id {
+        self.link_dupable = .{};
+        const src_link = src_page.hyperlink_set.get(src_page.memory, src_id);
+        var retry = false;
+        while (true) {
             const dst_link = src_link.dupe(
                 src_page,
                 self.page,
@@ -2548,181 +2688,33 @@ const ReflowCursor = struct {
                     unreachable;
                 }
 
-                break :hyperlink;
+                return null;
             };
-
-            const dst_id = self.page.hyperlink_set.addWithIdContext(
+            const id = self.page.hyperlink_set.addWithIdContext(
                 self.page.memory,
                 dst_link,
                 src_id,
                 .{ .page = self.page },
-            ) catch |err| id: {
-                // Always free our original link in case the increaseCap
-                // call fails so we aren't leaking memory.
+            ) catch |err| {
                 dst_link.free(self.page);
+                if (retry) {
+                    log.err("addWithIdContext failed after capacity increase err={}", .{err});
+                    if (comptime std.debug.runtime_safety) unreachable;
+                    return null;
+                }
 
-                // If the add failed then the set needs to grow, which
-                // increasing the hyperlink cap does. `NeedsRehash` only
-                // happens if the set's bookkeeping is wrong (safe builds
-                // panic instead), and increasing capacity with no
-                // actual change rebuilds it.
                 try self.increaseCapacity(list, switch (err) {
                     error.OutOfMemory => .hyperlink_bytes,
                     error.NeedsRehash => null,
                 });
-
-                // The increaseCapacity call above swapped self.page
-                // for a new page, so the string capacity check done
-                // before the first dupe no longer applies. Re-establish
-                // it against the current page before duping again.
-                while (!self.hyperlinkStringsFit(src_link)) {
+                while (!src_link.dupeFits(self.page)) {
                     try self.increaseCapacity(list, .string_bytes);
                 }
-
-                // We need to recreate the link into the new page.
-                const dst_link2 = src_link.dupe(
-                    src_page,
-                    self.page,
-                ) catch |err2| {
-                    // This shouldn't fail since we did a capacity
-                    // check above.
-                    log.err("link dupe failed with capacity check err={}", .{err2});
-                    if (comptime std.debug.runtime_safety) {
-                        // Force a crash with safe builds.
-                        unreachable;
-                    }
-
-                    break :hyperlink;
-                };
-
-                // We assume this one will succeed. We dupe the link
-                // again, and don't have to worry about the other one
-                // because increasing the capacity naturally clears up
-                // any managed memory not associated with a cell yet.
-                break :id self.page.hyperlink_set.addWithIdContext(
-                    self.page.memory,
-                    dst_link2,
-                    src_id,
-                    .{ .page = self.page },
-                ) catch |err2| {
-                    // This shouldn't happen since we increased capacity
-                    // above so we handle it like the other similar
-                    // cases and log it, crash in safe builds, and
-                    // remove the hyperlink in unsafe builds.
-                    log.err(
-                        "addWithIdContext failed after capacity increase err={}",
-                        .{err2},
-                    );
-                    if (comptime std.debug.runtime_safety) {
-                        // Force a crash with safe builds.
-                        unreachable;
-                    }
-
-                    dst_link2.free(self.page);
-                    break :hyperlink;
-                };
-            } orelse src_id;
-
-            // We expect this to succeed due to the hyperlinkCapacity
-            // check we did before. If it doesn't succeed let's
-            // log it, crash (in safe builds), and clear our state.
-            self.page.setHyperlink(
-                self.page_row,
-                self.page_cell,
-                dst_id,
-            ) catch |err| {
-                log.err(
-                    "setHyperlink failed after capacity increase err={}",
-                    .{err},
-                );
-                if (comptime std.debug.runtime_safety) {
-                    // Force a crash with safe builds.
-                    unreachable;
-                }
-
-                // Unsafe builds we throw away hyperlink data!
-                self.page.hyperlink_set.release(self.page.memory, dst_id);
-                self.page_cell.hyperlink = false;
-                break :hyperlink;
+                retry = true;
+                continue;
             };
+            return id orelse src_id;
         }
-
-        // Copy style data.
-        if (cell.hasStyling()) style: {
-            // Fast path: styled cells come in long runs sharing the
-            // same style. If this source style was just mapped into
-            // the current destination page, bump the ref count
-            // directly and skip the set lookup. The destination id is
-            // guaranteed alive because a previously written cell in
-            // this page holds a reference, and the cache is reset
-            // whenever the destination page changes (see init).
-            if (self.style_cache.src_page == src_page and
-                self.style_cache.src_id == cell.style_id)
-            {
-                const id = self.style_cache.dst_id;
-                self.page.styles.use(self.page.memory, id);
-                self.page_row.styled = true;
-                self.page_cell.style_id = id;
-                break :style;
-            }
-
-            const style = src_page.styles.get(
-                src_page.memory,
-                cell.style_id,
-            ).*;
-
-            const id = self.page.styles.addWithId(
-                self.page.memory,
-                style,
-                cell.style_id,
-            ) catch |err| id: {
-                // If the add failed then the set needs to grow, which
-                // increasing the style cap does. `NeedsRehash` only
-                // happens if the set's bookkeeping is wrong (safe builds
-                // panic instead), and increasing capacity with no
-                // actual change rebuilds it.
-                try self.increaseCapacity(list, switch (err) {
-                    error.OutOfMemory => .styles,
-                    error.NeedsRehash => null,
-                });
-
-                // We assume this one will succeed.
-                break :id self.page.styles.addWithId(
-                    self.page.memory,
-                    style,
-                    cell.style_id,
-                ) catch |err2| {
-                    // Should not fail since we just modified capacity
-                    // above. Log it, crash in safe builds, clear style
-                    // in unsafe builds.
-                    log.err(
-                        "addWithId failed after capacity increase err={}",
-                        .{err2},
-                    );
-                    if (comptime std.debug.runtime_safety) {
-                        // Force a crash with safe builds.
-                        unreachable;
-                    }
-
-                    self.page_cell.style_id = stylepkg.default_id;
-                    break :style;
-                };
-            } orelse cell.style_id;
-
-            // Update our style cache with the latest style set so runs
-            // of cells with the same style are faster to write.
-            self.style_cache = .{
-                .src_page = src_page,
-                .src_id = cell.style_id,
-                .dst_id = id,
-            };
-
-            self.page_row.styled = true;
-            self.page_cell.style_id = id;
-        }
-
-        self.cursorForward();
-        return .success;
     }
 
     /// Create a new page in the provided list with at least the
@@ -2845,7 +2837,7 @@ const ReflowCursor = struct {
         {
             const new_rows = self.new_rows;
             list.pages.insertAfter(old_node, new_node);
-            self.* = .init(new_node);
+            self.resetDestination(new_node);
             self.new_rows = new_rows;
             self.cursorAbsolute(old_x, 0);
         }
@@ -2854,7 +2846,7 @@ const ReflowCursor = struct {
         {
             const pin_keys = list.tracked_pins.keys();
             for (pin_keys) |p| {
-                if (p.node.page() != old_page or
+                if (p.node != old_node or
                     p.y != old_page.size.rows - 1) continue;
 
                 p.node = self.node;
@@ -2900,46 +2892,9 @@ const ReflowCursor = struct {
         // and we need to fix it up.
         errdefer comptime unreachable;
 
-        self.* = .init(node);
+        self.resetDestination(node);
         self.cursorAbsolute(old_x, old_y);
         self.total_rows = old_total_rows;
-    }
-
-    /// True if the string allocator of the current page can fit the
-    /// allocations that duping the given source hyperlink performs.
-    /// The test allocations are freed before returning.
-    ///
-    /// This must mirror the exact allocation pattern of
-    /// hyperlink.PageEntry.dupe: the URI and the explicit ID (if any)
-    /// are allocated separately. The string allocator rounds every
-    /// allocation up to its chunk size and requires each allocation to
-    /// be contiguous, so a single combined allocation of the total byte
-    /// length can succeed where the two separate allocations performed
-    /// by dupe would fail.
-    fn hyperlinkStringsFit(
-        self: *const ReflowCursor,
-        src_link: *const hyperlink.PageEntry,
-    ) bool {
-        const uri_buf = self.page.string_alloc.alloc(
-            u8,
-            self.page.memory,
-            src_link.uri.len,
-        ) catch return false;
-        defer self.page.string_alloc.free(self.page.memory, uri_buf);
-
-        switch (src_link.id) {
-            .implicit => {},
-            .explicit => |v| {
-                const id_buf = self.page.string_alloc.alloc(
-                    u8,
-                    self.page.memory,
-                    v.len,
-                ) catch return false;
-                self.page.string_alloc.free(self.page.memory, id_buf);
-            },
-        }
-
-        return true;
     }
 
     /// True if this cursor is at the bottom of the page by capacity,
@@ -2962,7 +2917,7 @@ const ReflowCursor = struct {
     ///
     /// Asserts that the cursor is on the bottom row of the
     /// page and that there is capacity to add a new one.
-    fn cursorScroll(self: *ReflowCursor) void {
+    inline fn cursorScroll(self: *ReflowCursor) void {
         // Scrolling requires that we're on the bottom of our page.
         // We also assert that we have capacity because reflow always
         // works within the capacity of the page.
@@ -2987,39 +2942,37 @@ const ReflowCursor = struct {
     fn cursorNewPage(
         self: *ReflowCursor,
         list: *PageList,
-        cap: Capacity,
+        src_page: *const Page,
     ) Allocator.Error!void {
         // Remember our new row count so we can restore it
         // after reinitializing our cursor on the new page.
         const new_rows = self.new_rows;
 
-        const node = try list.createPage(.{ .cap = cap });
+        const node = try list.createPage(.{ .cap = self.sourceCapacity(src_page) });
         errdefer comptime unreachable;
         node.page().size.rows = 1;
         list.pages.insertAfter(self.node, node);
 
-        self.* = .init(node);
+        self.resetDestination(node);
         self.new_rows = new_rows;
     }
 
     /// Performs `cursorScroll` or `cursorNewPage` as necessary
     /// depending on if the cursor is currently at the bottom.
-    fn cursorScrollOrNewPage(
+    inline fn cursorScrollOrNewPage(
         self: *ReflowCursor,
         list: *PageList,
-        cap: Capacity,
+        src_page: *const Page,
     ) Allocator.Error!void {
-        // The functions below may overwrite self so we need to cache
-        // our total rows. We add one because no matter what when this
-        // returns we'll have one more row added.
-        const new_total_rows: usize = self.total_rows + 1;
-        defer self.total_rows = new_total_rows;
-
-        if (self.bottom()) {
-            try self.cursorNewPage(list, cap);
-        } else {
+        if (!self.bottom()) {
             self.cursorScroll();
+            self.total_rows += 1;
+            return;
         }
+
+        const new_total_rows = self.total_rows + 1;
+        defer self.total_rows = new_total_rows;
+        try self.cursorNewPage(list, src_page);
     }
 
     fn cursorAbsolute(
@@ -3041,24 +2994,6 @@ const ReflowCursor = struct {
         self.pending_wrap = false;
         self.x = x;
         self.y = y;
-    }
-
-    fn countTrailingEmptyCells(self: *const ReflowCursor) usize {
-        // If the row is wrapped, all empty cells are meaningful.
-        if (self.page_row.wrap) return 0;
-
-        const cells: [*]pagepkg.Cell = @ptrCast(self.page_cell);
-        const len: usize = self.page.size.cols - self.x;
-        for (0..len) |i| {
-            const rev_i = len - i - 1;
-            if (!cells[rev_i].isEmpty()) return i;
-        }
-
-        // If the row has a semantic prompt then the blank row is meaningful
-        // so we always return all but one so that the row is drawn.
-        if (self.page_row.semantic_prompt != .none) return len - 1;
-
-        return len;
     }
 
     fn copyRowMetadata(self: *ReflowCursor, other: *const Row) void {
@@ -4129,7 +4064,7 @@ pub fn split(
 
     // Move any tracked pins from the copied rows
     for (self.tracked_pins.keys()) |tracked| {
-        if (tracked.node.page() != page or
+        if (tracked.node != original_node or
             tracked.y < p.y) continue;
 
         tracked.node = target;
@@ -9848,6 +9783,25 @@ test "PageList partial erase restarts compression before continuation" {
         s.compress(.incremental),
     );
     try testing.expect(first.isCompressed());
+}
+
+test "PageList splitting a page does not decompress unrelated tracked pins" {
+    const testing = std.testing;
+    var s = try init(testing.allocator, .{ .cols = 80, .rows = 24 });
+    defer s.deinit();
+    try s.growColdPagesForTest(1);
+
+    const cold = s.pages.first.?;
+    const hot = s.pages.last.?;
+    const cold_pin = try s.trackPin(.{ .node = cold });
+    const moved_pin = try s.trackPin(.{ .node = hot, .y = hot.rows() - 1 });
+    try testing.expect(s.compressPage(cold));
+
+    try s.split(.{ .node = hot, .y = 1 });
+    try testing.expect(cold.isCompressed());
+    try testing.expectEqual(cold, cold_pin.node);
+    try testing.expectEqual(s.pages.last.?, moved_pin.node);
+    try testing.expectEqual(s.pages.last.?.rows() - 1, moved_pin.y);
 }
 
 test "PageList bounded pruning after split invalidation preserves live serials" {
@@ -18330,6 +18284,205 @@ test "PageList resize reflow more cols no reflow preserves semantic prompt" {
         const page = s.pages.first.?.page();
         const rac = page.getRowAndCell(0, 1);
         try testing.expect(rac.row.semantic_prompt == .prompt);
+    }
+}
+
+test "PageList resize reflow managed runs match scalar copies with tracked pins" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const Fixture = struct {
+        const width = 32;
+        const rows_per_page = 4;
+        const rows = 3 * rows_per_page;
+        const pin_count = 48;
+        const uri: [pagepkg.string_bytes_default - 128]u8 = @splat('u');
+
+        fn fill(s: *PageList, pins: *[pin_count]*Pin) !void {
+            try s.split(.{ .node = s.pages.first.?, .y = rows_per_page });
+            try s.split(.{ .node = s.pages.last.?, .y = rows_per_page });
+            var node = s.pages.first;
+            var page_index: size.OffsetInt = 0;
+            while (node) |n| : ({
+                node = n.next;
+                page_index += 1;
+            }) {
+                const page = n.page();
+                page.pauseIntegrityChecks(true);
+                defer page.pauseIntegrityChecks(false);
+
+                if (page_index == 2) {
+                    // No managed memory or pins, and both long runs of
+                    // pairs and trailing blank columns.
+                    for (0..page.size.rows) |y| {
+                        const row = page.getRow(y);
+                        row.blank = false;
+                        const cells = page.getCells(row);
+                        for (0..11) |i| {
+                            cells[2 * i] = .init(@intCast(0x4E00 + i));
+                            cells[2 * i].wide = .wide;
+                            cells[2 * i + 1].wide = .spacer_tail;
+                        }
+                        cells[22] = .init('z');
+                    }
+                    continue;
+                }
+
+                const implicit_link = try page.insertHyperlink(.{ .id = .{ .implicit = page_index }, .uri = &uri });
+                // The second source page has only one live hyperlink.
+                const explicit_link = if (page_index == 0)
+                    try page.insertHyperlink(.{ .id = .{ .explicit = "shared" }, .uri = "https://example.org" })
+                else
+                    0;
+                const styles = [_]stylepkg.Id{
+                    try page.styles.add(page.memory, .{ .flags = .{ .bold = page_index == 0, .italic = page_index != 0 } }),
+                    try page.styles.add(page.memory, .{ .flags = .{ .inverse = true } }),
+                };
+                for (0..page.size.rows) |y| {
+                    const row = page.getRow(y);
+                    row.wrap = y == page.size.rows - 1 and page_index == 0;
+                    row.wrap_continuation = y == 0 and n.prev != null;
+                    if (y == 1) row.semantic_prompt = .prompt;
+                    row.blank = false;
+                    row.styled = true;
+
+                    const cells = page.getCells(row);
+                    for (cells[0..24], 0..) |*cell, x| {
+                        const style_id = styles[(x / 12) % styles.len];
+                        page.styles.use(page.memory, style_id);
+                        cell.* = .init(@intCast('a' + (x + y) % 26));
+                        cell.style_id = style_id;
+                        switch (x) {
+                            7 => {
+                                cell.wide = .wide;
+                                cell.content.codepoint.data = 0x4E00;
+                            },
+                            8 => {
+                                cell.wide = .spacer_tail;
+                                cell.content.codepoint.data = 0;
+                                continue;
+                            },
+                            17 => try page.appendGrapheme(row, cell, 0x0301),
+                            else => {},
+                        }
+
+                        const id = if (explicit_link != 0 and (x / 9) % 2 == 1) explicit_link else implicit_link;
+                        page.hyperlink_set.use(page.memory, id);
+                        try page.setHyperlink(row, cell, id);
+                    }
+                }
+                page.hyperlink_set.release(page.memory, implicit_link);
+                if (explicit_link != 0) page.hyperlink_set.release(page.memory, explicit_link);
+                for (styles) |id| page.styles.release(page.memory, id);
+            }
+
+            var prng = std.Random.DefaultPrng.init(0x5245_464C_4F57);
+            const random = prng.random();
+            for (pins, 0..) |*p, i| {
+                const x: usize = switch (i) {
+                    0, 1 => 0,
+                    2 => 17,
+                    3, 5 => 7,
+                    4 => 8,
+                    else => random.uintLessThan(usize, width),
+                };
+                const y: usize = switch (i) {
+                    1 => rows_per_page,
+                    0, 2...5 => 0,
+                    else => random.uintLessThan(usize, 2 * rows_per_page),
+                };
+                p.* = try s.trackPin(s.pin(.{ .screen = .{ .x = @intCast(x), .y = @intCast(y) } }).?);
+            }
+        }
+
+        fn compare(a: *PageList, b: *PageList) !void {
+            try a.verifyIntegrity();
+            try b.verifyIntegrity();
+            try testing.expectEqual(a.totalRows(), b.totalRows());
+            try testing.expectEqual(a.totalPages(), b.totalPages());
+
+            var a_node = a.pages.first;
+            var b_node = b.pages.first;
+            while (a_node) |an| : ({
+                a_node = an.next;
+                b_node = b_node.?.next;
+            }) {
+                const ap = an.page();
+                const bp = b_node.?.page();
+                try ap.verifyIntegrity(alloc);
+                try bp.verifyIntegrity(alloc);
+                try testing.expectEqual(ap.size, bp.size);
+                try testing.expectEqual(ap.capacity, bp.capacity);
+
+                for (0..ap.size.rows) |y| {
+                    const ar = ap.getRow(y);
+                    const br = bp.getRow(y);
+                    try testing.expectEqual(ar.*, br.*);
+                    for (ap.getCells(ar), bp.getCells(br)) |*ac, *bc| {
+                        try testing.expectEqual(@as(u64, @bitCast(ac.*)), @as(u64, @bitCast(bc.*)));
+                        if (ac.hasGrapheme()) try testing.expectEqualSlices(
+                            u21,
+                            ap.lookupGrapheme(ac).?,
+                            bp.lookupGrapheme(bc).?,
+                        );
+                        if (ac.style_id != 0) {
+                            const id = ac.style_id;
+                            try testing.expectEqual(ap.styles.get(ap.memory, id).*, bp.styles.get(bp.memory, id).*);
+                            try testing.expectEqual(ap.styles.refCount(ap.memory, id), bp.styles.refCount(bp.memory, id));
+                        }
+                        if (ac.hyperlink) {
+                            const id = ap.lookupHyperlink(ac).?;
+                            try testing.expectEqual(id, bp.lookupHyperlink(bc).?);
+                            const ae = ap.hyperlink_set.get(ap.memory, id);
+                            const be = bp.hyperlink_set.get(bp.memory, id);
+                            try testing.expect(ae.eql(ap.memory, be, bp.memory));
+                            try testing.expectEqual(
+                                ap.hyperlink_set.refCount(ap.memory, id),
+                                bp.hyperlink_set.refCount(bp.memory, id),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    var a = try init(alloc, .{ .cols = Fixture.width, .rows = Fixture.rows });
+    defer a.deinit();
+    var b = try init(alloc, .{ .cols = Fixture.width, .rows = Fixture.rows });
+    defer b.deinit();
+    var a_pins: [Fixture.pin_count]*Pin = undefined;
+    var b_pins: [Fixture.pin_count]*Pin = undefined;
+    try Fixture.fill(&a, &a_pins);
+    try Fixture.fill(&b, &b_pins);
+
+    for ([_]size.CellCountInt{ 25, 8, 18, 1, 30 }) |cols| {
+        const opts: Resize = .{ .cols = cols, .reflow = true };
+        // Failing the optional index allocation uses the scalar cell and
+        // pin scans, while normal page allocation remains available.
+        a.limits.resize(cols, a.rows);
+        b.limits.resize(cols, b.rows);
+        try a.resizeCols(cols, opts, alloc);
+        try b.resizeCols(cols, opts, testing.failing_allocator);
+        try Fixture.compare(&a, &b);
+        for (a_pins, b_pins) |ap, bp| {
+            try testing.expectEqual(a.pointFromPin(.screen, ap.*).?, b.pointFromPin(.screen, bp.*).?);
+        }
+        for (a_pins[0..2], 0..) |p, i| {
+            const page = p.node.page();
+            const id = page.lookupHyperlink(p.rowAndCell().cell).?;
+            const entry = page.hyperlink_set.get(page.memory, id);
+            try testing.expectEqual(@as(size.OffsetInt, @intCast(i)), entry.id.implicit);
+            try testing.expectEqualStrings(&Fixture.uri, entry.uri.slice(page.memory));
+        }
+        {
+            const p = a_pins[2];
+            const page = p.node.page();
+            const cell = p.rowAndCell().cell;
+            const id = page.lookupHyperlink(cell).?;
+            const entry = page.hyperlink_set.get(page.memory, id);
+            try testing.expectEqualStrings("shared", entry.id.explicit.slice(page.memory));
+            try testing.expectEqualSlices(u21, &.{0x0301}, page.lookupGrapheme(cell).?);
+        }
     }
 }
 

@@ -844,6 +844,87 @@ pub const Page = struct {
         return hyperlink.Set.capacityForCount(unique) * @sizeOf(hyperlink.Set.Item);
     }
 
+    /// Mappings are valid only while both pages stay the same and the
+    /// destination cells holding the references have not been cleared.
+    pub const ManagedIdCache = struct {
+        styles: IdCache(StyleId) = .{},
+        links: IdCache(hyperlink.Id) = .{},
+    };
+
+    pub fn IdCache(comptime Id: type) type {
+        return struct {
+            const Cache = @This();
+            const Entry = struct {
+                src: Id = 0,
+                dst: Id = 0,
+            };
+            const table_len = 16;
+
+            last: Entry = .{},
+            table: [table_len]Entry = @splat(.{}),
+
+            fn index(id: Id) usize {
+                return @as(usize, id) % table_len;
+            }
+
+            pub inline fn get(self: *Cache, id: Id) ?Id {
+                assert(id != 0);
+                if (self.last.src == id) return self.last.dst;
+                const start = index(id);
+                for (0..table_len) |i| {
+                    const entry = self.table[(start + i) % table_len];
+                    if (entry.src == 0) return null;
+                    if (entry.src != id) continue;
+                    self.last = entry;
+                    return entry.dst;
+                }
+                return null;
+            }
+
+            pub inline fn put(self: *Cache, src: Id, dst: Id) void {
+                assert(src != 0 and dst != 0);
+                if (self.last.src == src and self.last.dst == dst) return;
+                const entry: Entry = .{ .src = src, .dst = dst };
+                self.last = entry;
+                const start = index(src);
+                for (0..table_len) |i| {
+                    const slot = &self.table[(start + i) % table_len];
+                    if (slot.src != 0 and slot.src != src) continue;
+                    slot.* = entry;
+                    return;
+                }
+                self.table[start] = entry;
+            }
+        };
+    }
+
+    /// Take one reference per cell in a uniform style run.
+    pub fn cloneStyleRun(
+        self: *Page,
+        src: *const Page,
+        cache: *ManagedIdCache,
+        src_id: StyleId,
+        n: size.CellCountInt,
+    ) CloneFromError!StyleId {
+        assert(src_id != stylepkg.default_id and n > 0);
+        if (cache.styles.get(src_id)) |id| {
+            self.styles.useMultiple(self.memory, id, n);
+            return id;
+        }
+
+        const id = self.styles.addWithId(
+            self.memory,
+            src.styles.get(src.memory, src_id).*,
+            src_id,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.StyleSetOutOfMemory,
+            error.NeedsRehash => return error.StyleSetNeedsRehash,
+        } orelse src_id;
+        if (n > 1) self.styles.useMultiple(self.memory, id, n - 1);
+        cache.styles.put(src_id, id);
+        return id;
+    }
+
     /// Clone the contents of another page into this page. The capacities
     /// can be different, but the size of the other page must fit into
     /// this page.
@@ -874,8 +955,17 @@ pub const Page = struct {
             // of times. Pause the checks and check once below instead.
             self.pauseIntegrityChecks(true);
             defer self.pauseIntegrityChecks(false);
+            var cache: ManagedIdCache = .{};
             for (rows, other_rows) |*dst_row, *src_row| {
-                try self.cloneRowFrom(other, dst_row, src_row);
+                try self.clonePartialRowFromMode(
+                    .strict,
+                    other,
+                    dst_row,
+                    src_row,
+                    0,
+                    self.size.cols,
+                    &cache,
+                );
             }
         }
 
@@ -909,6 +999,7 @@ pub const Page = struct {
         x_start: usize,
         x_end_req: usize,
     ) CloneFromError!void {
+        var cache: ManagedIdCache = .{};
         return self.clonePartialRowFromMode(
             .strict,
             other,
@@ -916,6 +1007,7 @@ pub const Page = struct {
             src_row,
             x_start,
             x_end_req,
+            &cache,
         );
     }
 
@@ -945,6 +1037,7 @@ pub const Page = struct {
         x_end_req: usize,
     ) void {
         assert(other != self);
+        var cache: ManagedIdCache = .{};
         self.clonePartialRowFromMode(
             .lossy,
             other,
@@ -952,6 +1045,7 @@ pub const Page = struct {
             src_row,
             x_start,
             x_end_req,
+            &cache,
         ) catch unreachable;
     }
 
@@ -969,6 +1063,7 @@ pub const Page = struct {
         src_row: *const Row,
         x_start: usize,
         x_end_req: usize,
+        cache: *ManagedIdCache,
     ) CloneFromError!void {
         // This whole operation breaks integrity until the end.
         self.pauseIntegrityChecks(true);
@@ -985,7 +1080,10 @@ pub const Page = struct {
 
         // If our destination has styles or graphemes then we need to
         // clear some state. This will free up the managed memory as well.
-        if (dst_row.managedMemory()) self.clearCells(dst_row, x_start, x_end, .{});
+        if (dst_row.managedMemory()) {
+            self.clearCells(dst_row, x_start, x_end, .{});
+            cache.* = .{};
+        }
 
         // Copy all the row metadata but keep our cells offset
         dst_row.* = copy: {
@@ -1037,9 +1135,26 @@ pub const Page = struct {
 
             fastmem.copy(Cell, cells, other_cells);
         } else {
-            // We have managed memory, so we have to do a slower copy to
-            // get all of that right.
-            for (cells, other_cells) |*dst_cell, *src_cell| {
+            var x: usize = 0;
+            while (x < cells.len) {
+                const dst_cell = &cells[x];
+                const src_cell = &other_cells[x];
+                const src_link: hyperlink.Id = if (src_cell.hyperlink)
+                    other.lookupHyperlink(src_cell).?
+                else
+                    0;
+
+                // On a cache miss or at a capacity boundary, process one
+                // cell in grapheme/link/style order so errors leave the
+                // same prefix (and partial cell) as an individual copy.
+                if (other != self and !src_cell.hasGrapheme()) {
+                    const n = self.cloneCellRun(other, dst_row, cells[x..], other_cells[x..], src_link, cache);
+                    if (n != 0) {
+                        x += n;
+                        continue;
+                    }
+                }
+                x += 1;
                 dst_cell.* = src_cell.*;
 
                 // Reset any managed memory markers on the cell so that we don't
@@ -1062,79 +1177,31 @@ pub const Page = struct {
                         if (mode == .strict) return e;
                     };
                 }
-                if (src_cell.hyperlink) hyperlink: {
-                    const id = other.lookupHyperlink(src_cell).?;
-
-                    // Fast-path: same page we can add with the same id.
+                if (src_link != 0) hyperlink: {
+                    // Same-page copies have the original cell to keep its
+                    // ID alive. Cross-page copies can only reuse a cached
+                    // ID while a copied cell keeps it alive.
                     if (other == self) {
-                        self.hyperlink_set.use(self.memory, id);
-                        try self.setHyperlink(dst_row, dst_cell, id);
+                        self.hyperlink_set.use(self.memory, src_link);
+                        try self.setHyperlink(dst_row, dst_cell, src_link);
                         break :hyperlink;
                     }
 
-                    // Slow-path: get the hyperlink from the other page,
-                    // add it, and migrate.
-
-                    // If our page can't support an additional cell with
-                    // a hyperlink then we have to return an error.
-                    if (self.hyperlinkCount() >= self.hyperlinkCapacity()) {
-                        // The hyperlink map capacity needs to be increased.
+                    if (self.hyperlinkCellsFree() == 0) {
                         if (mode == .lossy) break :hyperlink;
                         return error.HyperlinkMapOutOfMemory;
                     }
 
-                    const other_link = other.hyperlink_set.get(other.memory, id);
-                    const dst_id = dst_id: {
-                        // First check if the link already exists in our page,
-                        // and increment its refcount if so, since we're about
-                        // to use it.
-                        if (self.hyperlink_set.lookupContext(
-                            self.memory,
-                            other_link.*,
-                            .{ .page = self, .src_page = @constCast(other) },
-                        )) |i| {
-                            self.hyperlink_set.use(self.memory, i);
-                            break :dst_id i;
-                        }
-
-                        // If we don't have this link in our page yet then
-                        // we need to clone it over and add it to our set.
-
-                        // Clone the link.
-                        const dst_link = other_link.dupe(other, self) catch |e| {
-                            comptime assert(@TypeOf(e) == error{OutOfMemory});
-                            // The string alloc capacity needs to be increased.
-                            if (mode == .lossy) break :hyperlink;
-                            return error.StringAllocOutOfMemory;
-                        };
-
-                        // Add it, preferring to use the same ID as the other
-                        // page, since this *probably* speeds up full-page
-                        // clones.
-                        //
-                        // TODO(qwerasd): verify the assumption that `addWithId`
-                        // is ever actually useful, I think it may not be.
-                        break :dst_id self.hyperlink_set.addWithIdContext(
-                            self.memory,
-                            dst_link,
-                            id,
-                            .{ .page = self },
-                        ) catch |e| {
-                            // The set didn't take the link, so nothing
-                            // else will free the strings we just copied.
-                            dst_link.free(self);
-                            if (mode == .lossy) break :hyperlink;
-                            switch (e) {
-                                // The hyperlink set capacity needs to be increased.
-                                error.OutOfMemory => return error.HyperlinkSetOutOfMemory,
-
-                                // The hyperlink set needs to be rehashed.
-                                error.NeedsRehash => return error.HyperlinkSetNeedsRehash,
-                            }
-                        } orelse id;
+                    const dst_id = if (cache.links.get(src_link)) |id| cached: {
+                        self.hyperlink_set.use(self.memory, id);
+                        break :cached id;
+                    } else self.cloneHyperlink(other, src_link) catch |err| {
+                        if (mode == .lossy) break :hyperlink;
+                        return err;
                     };
 
                     try self.setHyperlink(dst_row, dst_cell, dst_id);
+                    cache.links.put(src_link, dst_id);
                 }
                 if (src_cell.style_id != stylepkg.default_id) style: {
                     dst_row.styled = true;
@@ -1147,23 +1214,10 @@ pub const Page = struct {
                         break :style;
                     }
 
-                    // Slow path: Get the style from the other
-                    // page and add it to this page's style set.
-                    const other_style = other.styles.get(other.memory, src_cell.style_id);
-                    dst_cell.style_id = self.styles.addWithId(
-                        self.memory,
-                        other_style.*,
-                        src_cell.style_id,
-                    ) catch |e| {
+                    dst_cell.style_id = self.cloneStyleRun(other, cache, src_cell.style_id, 1) catch |err| {
                         if (mode == .lossy) break :style;
-                        switch (e) {
-                            // The style set capacity needs to be increased.
-                            error.OutOfMemory => return error.StyleSetOutOfMemory,
-
-                            // The style set needs to be rehashed.
-                            error.NeedsRehash => return error.StyleSetNeedsRehash,
-                        }
-                    } orelse src_cell.style_id;
+                        return err;
+                    };
                 }
                 if (comptime build_options.kitty_graphics) {
                     if (src_cell.codepoint() == kitty.graphics.unicode.placeholder) {
@@ -1181,6 +1235,86 @@ pub const Page = struct {
                 last.wide = .narrow;
             }
         }
+    }
+
+    fn cloneHyperlink(self: *Page, other: *const Page, src_id: hyperlink.Id) CloneFromError!hyperlink.Id {
+        const src_entry = other.hyperlink_set.get(other.memory, src_id);
+        if (self.hyperlink_set.lookupContext(
+            self.memory,
+            src_entry.*,
+            .{ .page = self, .src_page = other },
+        )) |id| {
+            self.hyperlink_set.use(self.memory, id);
+            return id;
+        }
+
+        const dst_entry = src_entry.dupe(other, self) catch return error.StringAllocOutOfMemory;
+        errdefer dst_entry.free(self);
+        return self.hyperlink_set.addWithIdContext(
+            self.memory,
+            dst_entry,
+            src_id,
+            .{ .page = self },
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.HyperlinkSetOutOfMemory,
+            error.NeedsRehash => return error.HyperlinkSetNeedsRehash,
+        } orelse src_id;
+    }
+
+    fn cloneRunCell(first: Cell, cell: Cell) bool {
+        return cell.style_id == first.style_id and
+            cell.hyperlink == first.hyperlink and !cell.hasGrapheme();
+    }
+
+    fn cloneCellRun(
+        self: *Page,
+        other: *const Page,
+        row: *Row,
+        cells: []Cell,
+        src_cells: []const Cell,
+        src_link: hyperlink.Id,
+        cache: *ManagedIdCache,
+    ) usize {
+        const first = src_cells[0];
+        const src_style = first.style_id;
+        const dst_style = if (src_style == stylepkg.default_id) src_style else cache.styles.get(src_style) orelse return 0;
+        const dst_link = if (src_link == 0) 0 else cache.links.get(src_link) orelse return 0;
+        const limit = if (src_link == 0)
+            src_cells.len
+        else
+            @min(src_cells.len, self.hyperlinkCellsFree());
+        if (limit < 2) return 0;
+
+        const len = if (src_link != 0 and other.hyperlink_set.count() != 1)
+            other.hyperlinkRunLength(src_cells[0..limit], src_link, cloneRunCell)
+        else uniform: {
+            var len: usize = 1;
+            while (len < limit and cloneRunCell(first, src_cells[len])) : (len += 1) {}
+            break :uniform len;
+        };
+        if (len < 2) return 0;
+
+        if (dst_style != stylepkg.default_id) {
+            self.styles.useMultiple(self.memory, dst_style, @intCast(len));
+            row.styled = true;
+        }
+
+        const dst = cells[0..len];
+        fastmem.copy(Cell, dst, src_cells[0..len]);
+        if (dst_style != src_style) {
+            for (dst) |*cell| cell.style_id = dst_style;
+        }
+        if (dst_link != 0) self.setHyperlinkRun(row, dst, dst_link);
+        if (comptime build_options.kitty_graphics) {
+            if (!row.kitty_virtual_placeholder) {
+                for (dst) |cell| {
+                    if (cell.codepoint() != kitty.graphics.unicode.placeholder) continue;
+                    row.kitty_virtual_placeholder = true;
+                    break;
+                }
+            }
+        }
+        return len;
     }
 
     /// Get a single row. y must be valid.
@@ -1572,6 +1706,23 @@ pub const Page = struct {
         return map.get(cell_offset);
     }
 
+    /// The first cell is already known to have `id`.
+    pub inline fn hyperlinkRunLength(
+        self: *const Page,
+        cells: []const Cell,
+        id: hyperlink.Id,
+        comptime matches: fn (Cell, Cell) bool,
+    ) usize {
+        assert(cells.len > 0);
+        const first = cells[0];
+        const map = self.hyperlink_map.map(self.memory);
+        for (cells[1..], 1..) |*cell, i| {
+            if (!matches(first, cell.*) or
+                map.get(getOffset(Cell, self.memory, cell)) != id) return i;
+        }
+        return cells.len;
+    }
+
     /// Clear the hyperlink from the given cell.
     ///
     /// In order to update the hyperlink flag on the row, call
@@ -1766,14 +1917,21 @@ pub const Page = struct {
         id: hyperlink.Id,
     ) void {
         defer self.assertIntegrity();
-        assert(cells.len <= self.hyperlinkCellsFree());
+        assert(cells.len > 0);
 
         var map = self.hyperlink_map.map(self.memory);
-        for (cells) |*cell| {
-            map.putAssumeCapacityNoClobber(getOffset(Cell, self.memory, cell), id);
-        }
+        map.putRunAssumeCapacityNoClobber(
+            getOffset(Cell, self.memory, &cells[0]),
+            @intCast(cells.len),
+            id,
+            cellOffsetAt,
+        );
         row.hyperlink = true;
         self.hyperlink_set.useMultiple(self.memory, id, @intCast(cells.len));
+    }
+
+    fn cellOffsetAt(first: Offset(Cell), i: usize) Offset(Cell) {
+        return .{ .offset = first.offset + @as(size.OffsetInt, @intCast(i * @sizeOf(Cell))) };
     }
 
     /// Move the hyperlink from one cell to another. This can't fail
@@ -2937,6 +3095,21 @@ pub const Cell = packed struct(u64) {
         return false;
     }
 
+    /// The prefix ending just after the last non-empty cell.
+    pub inline fn nonEmptyPrefixLen(cells: []const Cell) usize {
+        if (cells.len == 0) return 0;
+        var end = cells.len;
+        if (@as(Backing, @bitCast(cells[end - 1])) & non_empty_bits != 0) return end;
+
+        while (end >= any_group_len) {
+            const group: AnyGroup = @bitCast(cells[end - any_group_len ..][0..any_group_len].*);
+            if (@reduce(.Or, group) & non_empty_bits != 0) break;
+            end -= any_group_len;
+        }
+        while (end > 0 and @as(Backing, @bitCast(cells[end - 1])) & non_empty_bits == 0) end -= 1;
+        return end;
+    }
+
     /// Returns true if every cell in the set is empty (see `isEmpty`).
     ///
     /// This is the same as calling `isEmpty` on each cell, but is exact
@@ -3116,6 +3289,19 @@ pub fn Mask(
             // This takes fewer vector operations on aarch64 and baseline
             // x86-64 than masking and comparing every lane.
             const diff = load(values, i) ^ @as(Group, @splat(expected));
+            return @reduce(.Or, diff) & mask == 0;
+        }
+
+        /// Compare a group with two patterns alternating across lanes.
+        pub inline fn eqlAlternating(values: []const T, i: usize, even: Backing, odd: Backing) bool {
+            comptime assert(group_len % 2 == 0);
+            const odds: @Vector(group_len, bool) = comptime lanes: {
+                var odds: [group_len]bool = undefined;
+                for (&odds, 0..) |*v, lane| v.* = lane % 2 == 1;
+                break :lanes odds;
+            };
+            const expected = @select(Backing, odds, @as(Group, @splat(odd)), @as(Group, @splat(even)));
+            const diff = load(values, i) ^ expected;
             return @reduce(.Or, diff) & mask == 0;
         }
 
@@ -3418,7 +3604,7 @@ test "Cell is zero by default" {
     try std.testing.expectEqual(Cell.SemanticContent.output, cell.semantic_content);
 }
 
-test "Cell hasTextAny and isEmptyAll match the per-cell checks" {
+test "Cell hasTextAny, isEmptyAll and nonEmptyPrefixLen match the per-cell checks" {
     // Each case the bulk checks must tell apart. Every pair is tried at
     // every two positions of every row length up to past two groups, so
     // pairs share a group, sit in different groups, or sit in the tail.
@@ -3438,6 +3624,7 @@ test "Cell hasTextAny and isEmptyAll match the per-cell checks" {
 
     try testing.expect(!Cell.hasTextAny(&.{}));
     try testing.expect(Cell.isEmptyAll(&.{}));
+    try testing.expectEqual(0, Cell.nonEmptyPrefixLen(&.{}));
 
     var row: [19]Cell = undefined;
     for (1..row.len + 1) |len| {
@@ -3447,13 +3634,14 @@ test "Cell hasTextAny and isEmptyAll match the per-cell checks" {
             row[j] = b;
 
             var text = false;
-            var empty = true;
-            for (row[0..len]) |cell| {
+            var nonempty: usize = 0;
+            for (row[0..len], 1..) |cell, x| {
                 text = text or cell.hasText();
-                empty = empty and cell.isEmpty();
+                if (!cell.isEmpty()) nonempty = x;
             }
             try testing.expectEqual(text, Cell.hasTextAny(row[0..len]));
-            try testing.expectEqual(empty, Cell.isEmptyAll(row[0..len]));
+            try testing.expectEqual(nonempty == 0, Cell.isEmptyAll(row[0..len]));
+            try testing.expectEqual(nonempty, Cell.nonEmptyPrefixLen(row[0..len]));
         };
     }
 }
@@ -4084,6 +4272,46 @@ test "Page cloneFrom partial" {
         const rac = page2.getRowAndCell(1, y);
         try testing.expectEqual(@as(u21, 0), rac.cell.content.codepoint.data);
     }
+}
+
+test "Page cloneRowFrom stops a managed run at the hyperlink map limit" {
+    var src = try Page.init(.{ .cols = 32, .rows = 1 });
+    defer src.deinit();
+    var dst = try Page.init(.{ .cols = 32, .rows = 1, .hyperlink_cells = 8 });
+    defer dst.deinit();
+
+    const src_row = src.getRow(0);
+    const dst_row = dst.getRow(0);
+    const id = try src.insertHyperlink(.{ .id = .{ .explicit = "id" }, .uri = "https://example.org" });
+    const style = try src.styles.add(src.memory, .{ .flags = .{ .bold = true } });
+    src_row.styled = true;
+    for (src.getCells(src_row)) |*cell| {
+        cell.* = .init('x');
+        cell.style_id = style;
+        src.styles.use(src.memory, style);
+        src.hyperlink_set.use(src.memory, id);
+        try src.setHyperlink(src_row, cell, id);
+    }
+    src.hyperlink_set.release(src.memory, id);
+    src.styles.release(src.memory, style);
+
+    try testing.expectError(error.HyperlinkMapOutOfMemory, dst.cloneRowFrom(&src, dst_row, src_row));
+    const n = dst.hyperlinkCapacity();
+    try testing.expect(n > 1 and n + 1 < src.size.cols);
+    const cells = dst.getCells(dst_row);
+    const dst_id = dst.lookupHyperlink(&cells[0]).?;
+    const dst_style = cells[0].style_id;
+    for (cells[0..n]) |*cell| {
+        try testing.expectEqual(@as(u21, 'x'), cell.codepoint());
+        try testing.expectEqual(dst_id, dst.lookupHyperlink(cell).?);
+        try testing.expectEqual(dst_style, cell.style_id);
+    }
+    try testing.expectEqual(@as(u21, 'x'), cells[n].codepoint());
+    try testing.expect(!cells[n].hyperlink and !cells[n].hasStyling());
+    try testing.expect(cells[n + 1].isZero());
+    try testing.expectEqual(n, dst.hyperlink_set.refCount(dst.memory, dst_id));
+    try testing.expectEqual(n, dst.styles.refCount(dst.memory, dst_style));
+    try dst.verifyIntegrity(testing.allocator);
 }
 
 test "Page cloneFrom hyperlinks exact capacity" {

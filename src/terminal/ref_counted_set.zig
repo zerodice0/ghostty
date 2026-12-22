@@ -441,25 +441,13 @@ pub fn RefCountedSet(
         ///
         /// Asserts that the item's reference count is greater than 0.
         pub fn use(self: *const Self, base: anytype, id: Id) void {
-            assert(id > 0);
-            assert(id < self.layout.cap);
-
-            const items = self.items.ptr(base);
-            const item = &items[id];
-
-            // If `use` is being called on an item with 0 references, then
-            // either someone forgot to call it before, released too early
-            // or lied about releasing. In any case something is wrong and
-            // shouldn't be allowed.
-            assert(item.meta.ref > 0);
-
-            item.meta.ref += 1;
+            self.useMultiple(base, id, 1);
         }
 
         /// Increment an item's reference count by a specified number.
         ///
         /// Asserts that the item's reference count is greater than 0.
-        pub fn useMultiple(self: *const Self, base: anytype, id: Id, n: RefCountInt) void {
+        pub inline fn useMultiple(self: *const Self, base: anytype, id: Id, n: RefCountInt) void {
             assert(id > 0);
             assert(id < self.layout.cap);
 
