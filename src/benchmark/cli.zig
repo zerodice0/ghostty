@@ -10,8 +10,10 @@ pub const Action = enum {
     @"a11y-text",
     @"apc-parser",
     @"codepoint-width",
+    @"config-load",
     @"grapheme-break",
     @"hyperlink-map",
+    @"kitty-storage",
     @"page-compression",
     @"scrollback-compression",
     @"scrollback-nav",
@@ -38,7 +40,9 @@ pub const Action = enum {
         return switch (action) {
             .@"a11y-text" => @import("A11yText.zig"),
             .@"apc-parser" => @import("ApcParser.zig"),
+            .@"config-load" => @import("ConfigLoad.zig"),
             .@"hyperlink-map" => @import("HyperlinkMap.zig"),
+            .@"kitty-storage" => @import("KittyStorage.zig"),
             .@"screen-clone" => @import("ScreenClone.zig"),
             .@"page-compression" => @import("PageCompression.zig"),
             .@"scrollback-compression" => @import("ScrollbackCompression.zig"),
@@ -121,4 +125,9 @@ fn mainActionImpl(
     // Initialize our benchmark
     const b = impl.benchmark();
     _ = try b.run(.once);
+}
+
+test {
+    _ = Action.Struct(.@"config-load");
+    _ = Action.Struct(.@"kitty-storage");
 }
