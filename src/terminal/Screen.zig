@@ -1984,11 +1984,7 @@ pub fn clearCells(
     if (cells.len == 0) return;
     defer self.assertIntegrity();
 
-    const row_cells = page.getCells(row);
-    if (comptime std.debug.runtime_safety) {
-        assert(@intFromPtr(&cells[0]) >= @intFromPtr(&row_cells[0]));
-    }
-    const left = (@intFromPtr(cells.ptr) - @intFromPtr(row_cells.ptr)) / @sizeOf(Cell);
+    const left = cellRangeStart(page, row, cells);
     page.clearCells(row, left, left + cells.len, self.blankCell());
 }
 
@@ -1999,24 +1995,19 @@ pub fn clearUnprotectedCells(
     row: *Row,
     cells: []Cell,
 ) void {
-    var x0: usize = 0;
-    var x1: usize = 0;
+    if (cells.len == 0) return;
+    defer self.assertIntegrity();
 
-    while (x0 < cells.len) clear: {
-        while (cells[x0].protected) {
-            x0 += 1;
-            if (x0 >= cells.len) break :clear;
-        }
-        x1 = x0 + 1;
-        while (x1 < cells.len and !cells[x1].protected) {
-            x1 += 1;
-        }
-        self.clearCells(page, row, cells[x0..x1]);
-        x0 = x1;
+    const left = cellRangeStart(page, row, cells);
+    page.clearUnprotectedCells(row, left, left + cells.len, self.blankCell());
+}
+
+inline fn cellRangeStart(page: *const Page, row: *Row, cells: []const Cell) usize {
+    const row_cells = page.getCells(row);
+    if (comptime std.debug.runtime_safety) {
+        assert(@intFromPtr(cells.ptr) >= @intFromPtr(row_cells.ptr));
     }
-
-    page.assertIntegrity();
-    self.assertIntegrity();
+    return (@intFromPtr(cells.ptr) - @intFromPtr(row_cells.ptr)) / @sizeOf(Cell);
 }
 
 /// Clean up boundary conditions where a cell will become discontiguous with

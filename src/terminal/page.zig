@@ -1579,7 +1579,7 @@ pub const Page = struct {
         const dst = if (direction == .left) cells[0..kept] else cells[count..];
         if (row.styled) {
             const discarded = if (direction == .left) cells[0..count] else cells[kept..];
-            self.releaseCells(row, discarded, false);
+            if (!self.releaseCells(row, discarded)) self.updateRowStyledFlag(row);
         }
         fastmem.move(Cell, dst, src);
         @memset(cells[gap_start..][0..count], blank);
@@ -1714,15 +1714,19 @@ pub const Page = struct {
             self.assertIntegrity();
         }
 
-        if (row.managedMemory()) self.releaseCells(row, cells, full_row);
+        if (row.managedMemory()) {
+            const released_style = self.releaseCells(row, cells);
+            @memset(cells, blank);
+            self.finishCellClear(row, full_row, released_style);
+        } else {
+            @memset(cells, blank);
+        }
 
         if (comptime build_options.kitty_graphics) {
             if (full_row) {
                 row.kitty_virtual_placeholder = false;
             }
         }
-
-        @memset(cells, blank);
 
         // Update Row.blank as described in the doc comment above.
         if (full_row) {
@@ -1732,54 +1736,138 @@ pub const Page = struct {
         }
     }
 
-    /// Release the graphemes, hyperlinks, and styles of `cells` and update
-    /// the row's flags. This is out of line so that clearCells stays small
-    /// for rows without managed memory.
-    fn releaseCells(self: *Page, row: *Row, cells: []Cell, full_row: bool) void {
-        // Clearing a grapheme or hyperlink also clears the cell's flag,
-        // so the scans see the cleared cells as empty.
-        if (row.grapheme) {
-            for (cells) |*cell| {
-                if (cell.hasGrapheme())
-                    @call(.always_inline, clearGrapheme, .{ self, cell });
-            }
-            if (full_row) row.grapheme = false else self.updateRowGraphemeFlag(row);
+    /// Clear only unprotected cells in the range, rechecking the row flags
+    /// after all the runs have been erased.
+    pub fn clearUnprotectedCells(
+        self: *Page,
+        row: *Row,
+        left: usize,
+        end: usize,
+        blank: Cell,
+    ) void {
+        assert(left <= end and end <= self.size.cols);
+        const blank_zero = blank.isZero();
+        if (left == end or (blank_zero and row.blank)) return;
+
+        const cells = self.getCells(row);
+        self.pauseIntegrityChecks(true);
+        defer {
+            self.pauseIntegrityChecks(false);
+            self.assertIntegrity();
         }
 
-        if (row.hyperlink) {
-            for (cells) |*cell| {
-                if (cell.hyperlink)
-                    @call(.always_inline, clearHyperlink, .{ self, cell });
+        var last_released_style: ?bool = null;
+        var start = left;
+        while (start < end) {
+            if (cells[start].protected) {
+                start += 1;
+                continue;
             }
-            if (full_row) row.hyperlink = false else self.updateRowHyperlinkFlag(row);
+
+            var stop = start + 1;
+            while (stop < end and !cells[stop].protected) : (stop += 1) {}
+            if (start == 0 and stop == self.size.cols) {
+                self.clearCells(row, start, stop, blank);
+                return;
+            }
+
+            const run = cells[start..stop];
+            last_released_style = if (row.managedMemory())
+                self.releaseCells(row, run)
+            else
+                false;
+            @memset(run, blank);
+            start = stop;
+        }
+
+        if (last_released_style) |released_style| {
+            if (!blank_zero) row.blank = false;
+            // Only the last run can leave the style flag set with no
+            // styled cells remaining: clearing an unstyled run rechecks it.
+            self.finishCellClear(row, false, released_style);
+        }
+    }
+
+    /// Release cell data without changing the cells or row flags.
+    fn releaseCells(self: *Page, row: *const Row, cells: []const Cell) bool {
+        if (row.grapheme) _ = self.releaseGraphemes(cells);
+        if (row.hyperlink) _ = self.releaseHyperlinks(cells);
+        return row.styled and self.releaseStyles(cells, stylepkg.default_id) != 0;
+    }
+
+    fn finishCellClear(self: *Page, row: *Row, full_row: bool, released_style: bool) void {
+        if (full_row) {
+            row.grapheme = false;
+            row.hyperlink = false;
+            row.styled = false;
+            return;
+        }
+
+        if (row.grapheme) self.updateRowGraphemeFlag(row);
+        if (row.hyperlink) self.updateRowHyperlinkFlag(row);
+        // A partial clear that releases a style keeps the flag set.
+        if (row.styled and !released_style) self.updateRowStyledFlag(row);
+    }
+
+    /// Release each changed style run at once and return the number of
+    /// cells that need a reference to the replacement style.
+    fn releaseStyles(self: *Page, cells: []const Cell, keep: StyleId) usize {
+        const StyleMask = Mask(Cell, &.{"style_id"}, 4);
+        var changed: usize = 0;
+        var i: usize = 0;
+        while (i < cells.len) {
+            const id = cells[i].style_id;
+            const j = StyleMask.eqlEnd(cells, i + 1, StyleMask.pattern(cells[i]));
+            if (id != keep) {
+                if (id != stylepkg.default_id) {
+                    self.styles.releaseMultiple(self.memory, id, @intCast(j - i));
+                }
+                changed += j - i;
+            }
+            i = j;
+        }
+        return changed;
+    }
+
+    /// Update the managed data for a run that the caller immediately
+    /// overwrites with cells in `style_id`, linked to `link_id` (or unlinked
+    /// when it is zero). The new cells must contain no grapheme data.
+    /// The map must have capacity for any previously unlinked cells that
+    /// become linked. No integrity checks or page growth may intervene
+    /// between this operation and writing the new cells.
+    pub fn prepareCellOverwrite(
+        self: *Page,
+        row: *Row,
+        left: usize,
+        end: usize,
+        style_id: StyleId,
+        link_id: hyperlink.Id,
+    ) void {
+        const cells = self.getCells(row);
+        const run = cells[left..end];
+
+        if (row.grapheme and self.releaseGraphemes(run)) {
+            row.grapheme = hasCellDataOutside(cells, left, end, .grapheme);
+        }
+
+        if (link_id != 0) {
+            if (row.hyperlink) {
+                self.replaceHyperlinkRun(run, link_id);
+            } else {
+                self.insertHyperlinkRun(run, link_id);
+                row.hyperlink = true;
+            }
+        } else if (row.hyperlink and self.releaseHyperlinks(run)) {
+            row.hyperlink = hasCellDataOutside(cells, left, end, .hyperlink);
         }
 
         if (row.styled) {
-            // Styled cells overwhelmingly come in runs sharing the same
-            // style (e.g. a colored status bar or a highlighted region),
-            // so group them and release each run with a single ref-count
-            // update rather than per cell.
-            const StyleMask = Mask(Cell, &.{"style_id"}, 4);
-            var released = false;
-            var i: usize = 0;
-            while (i < cells.len) {
-                const id = cells[i].style_id;
-                const j = StyleMask.eqlEnd(cells, i + 1, StyleMask.pattern(cells[i]));
-                if (id != stylepkg.default_id) {
-                    self.styles.releaseMultiple(self.memory, id, @intCast(j - i));
-                    released = true;
-                }
-                i = j;
+            const changed = self.releaseStyles(run, style_id);
+            if (style_id != stylepkg.default_id and changed != 0) {
+                self.styles.useMultiple(self.memory, style_id, @intCast(changed));
             }
-
-            // The cleared cells keep their style IDs until the fill, so a
-            // scan would find any we released and keep the flag set. Skip
-            // it then. A later clear of unstyled cells clears the flag.
-            if (full_row) {
-                row.styled = false;
-            } else if (!released) {
-                self.updateRowStyledFlag(row);
-            }
+        } else if (style_id != stylepkg.default_id) {
+            self.styles.useMultiple(self.memory, style_id, @intCast(run.len));
         }
     }
 
@@ -1829,16 +1917,31 @@ pub const Page = struct {
     /// hyperlinks in the row.
     pub fn clearHyperlink(self: *Page, cell: *Cell) void {
         defer self.assertIntegrity();
-
-        // Get our ID
-        const cell_offset = getOffset(Cell, self.memory, cell);
         var map = self.hyperlink_map.map(self.memory);
-        const entry = map.getEntry(cell_offset) orelse return;
+        if (self.removeHyperlink(&map, cell)) cell.hyperlink = false;
+    }
 
-        // Release our usage of this, free memory, unset flag
+    inline fn removeHyperlink(
+        self: *Page,
+        map: *hyperlink.Map.Unmanaged,
+        cell: *const Cell,
+    ) bool {
+        const cell_offset = getOffset(Cell, self.memory, cell);
+        const entry = map.getEntry(cell_offset) orelse return false;
         self.hyperlink_set.release(self.memory, entry.value_ptr.*);
         map.removeByPtr(entry.key_ptr);
-        cell.hyperlink = false;
+        return true;
+    }
+
+    fn releaseHyperlinks(self: *Page, cells: []const Cell) bool {
+        var map = self.hyperlink_map.map(self.memory);
+        var removed = false;
+        for (cells) |*cell| {
+            if (!cell.hyperlink) continue;
+            _ = self.removeHyperlink(&map, cell);
+            removed = true;
+        }
+        return removed;
     }
 
     /// Checks if the row contains any hyperlinks and sets
@@ -1846,9 +1949,32 @@ pub const Page = struct {
     ///
     /// Call after removing hyperlinks in a row.
     pub inline fn updateRowHyperlinkFlag(self: *Page, row: *Row) void {
-        const cells = row.cells.ptr(self.memory)[0..self.size.cols];
-        for (cells) |c| if (c.hyperlink) return;
-        row.hyperlink = false;
+        if (!hasCellData(self.getCells(row), .hyperlink)) row.hyperlink = false;
+    }
+
+    const CellData = enum { grapheme, hyperlink };
+
+    inline fn cellHasData(cell: Cell, comptime data: CellData) bool {
+        return switch (data) {
+            .grapheme => cell.hasGrapheme(),
+            .hyperlink => cell.hyperlink,
+        };
+    }
+
+    fn hasCellData(cells: []const Cell, comptime data: CellData) bool {
+        for (cells) |cell| if (cellHasData(cell, data)) return true;
+        return false;
+    }
+
+    fn hasCellDataOutside(
+        cells: []const Cell,
+        left: usize,
+        end: usize,
+        comptime data: CellData,
+    ) bool {
+        if (end < cells.len and cellHasData(cells[end], data)) return true;
+        if (left > 0 and cellHasData(cells[left - 1], data)) return true;
+        return hasCellData(cells[end..], data) or hasCellData(cells[0..left], data);
     }
 
     pub const InsertHyperlinkError = error{
@@ -2018,6 +2144,11 @@ pub const Page = struct {
         defer self.assertIntegrity();
         assert(cells.len > 0);
 
+        self.insertHyperlinkRun(cells, id);
+        row.hyperlink = true;
+    }
+
+    inline fn insertHyperlinkRun(self: *Page, cells: []const Cell, id: hyperlink.Id) void {
         var map = self.hyperlink_map.map(self.memory);
         map.putRunAssumeCapacityNoClobber(
             getOffset(Cell, self.memory, &cells[0]),
@@ -2025,12 +2156,29 @@ pub const Page = struct {
             id,
             cellOffsetAt,
         );
-        row.hyperlink = true;
         self.hyperlink_set.useMultiple(self.memory, id, @intCast(cells.len));
     }
 
     fn cellOffsetAt(first: Offset(Cell), i: usize) Offset(Cell) {
         return .{ .offset = first.offset + @as(size.OffsetInt, @intCast(i * @sizeOf(Cell))) };
+    }
+
+    fn replaceHyperlinkRun(self: *Page, cells: []const Cell, id: hyperlink.Id) void {
+        var map = self.hyperlink_map.map(self.memory);
+        var added: usize = 0;
+        for (cells) |*cell| {
+            const offset = getOffset(Cell, self.memory, cell);
+            if (cell.hyperlink) {
+                const old = map.getPtr(offset).?;
+                if (old.* == id) continue;
+                self.hyperlink_set.release(self.memory, old.*);
+                old.* = id;
+            } else {
+                map.putAssumeCapacityNoClobber(offset, id);
+            }
+            added += 1;
+        }
+        if (added > 0) self.hyperlink_set.useMultiple(self.memory, id, @intCast(added));
     }
 
     /// Move the hyperlink from one cell to another. This can't fail
@@ -2192,6 +2340,29 @@ pub const Page = struct {
         map.putAssumeCapacityNoClobber(dst_offset, value);
     }
 
+    /// Replace an existing grapheme's entire suffix with one codepoint.
+    /// Keep the map entry, but preserve the allocator's free/allocate order.
+    pub inline fn replaceGraphemeSuffix(self: *Page, cell: *const Cell, cp: u21) void {
+        assert(cell.hasGrapheme());
+        const map = self.grapheme_map.map(self.memory);
+        const slice = map.getPtr(getOffset(Cell, self.memory, cell)).?;
+        self.grapheme_alloc.free(self.memory, slice.slice(self.memory));
+        // Freeing the old suffix made at least one chunk available.
+        const storage = self.grapheme_alloc.alloc(u21, self.memory, 1) catch unreachable;
+        storage[0] = cp;
+        slice.* = .{
+            .location = .{ .offset = getOffset(u21, self.memory, &storage[0]) },
+            .stored_len = 1,
+        };
+    }
+
+    /// Clear a cell's graphemes and keep the enclosing row flag accurate.
+    pub noinline fn clearCellGrapheme(self: *Page, row: *Row, x: usize) void {
+        const cells = self.getCells(row);
+        self.clearGrapheme(&cells[x]);
+        row.grapheme = hasCellDataOutside(cells, x, x + 1, .grapheme);
+    }
+
     /// Clear the graphemes for a given cell.
     ///
     /// In order to update the grapheme flag on the row, call
@@ -2199,11 +2370,16 @@ pub const Page = struct {
     /// graphemes in the row.
     pub fn clearGrapheme(self: *Page, cell: *Cell) void {
         defer self.assertIntegrity();
+        var map = self.grapheme_map.map(self.memory);
+        self.removeGrapheme(&map, cell);
+        cell.content_tag = .codepoint;
+    }
+
+    inline fn removeGrapheme(self: *Page, map: *GraphemeMap.Unmanaged, cell: *const Cell) void {
         if (build_options.slow_runtime_safety) assert(cell.hasGrapheme());
 
         // Get our entry in the map, which must exist
         const cell_offset = getOffset(Cell, self.memory, cell);
-        var map = self.grapheme_map.map(self.memory);
         const entry = map.getEntry(cell_offset).?;
 
         // Free our grapheme data
@@ -2211,9 +2387,17 @@ pub const Page = struct {
 
         // Remove the entry
         map.removeByPtr(entry.key_ptr);
+    }
 
-        // Mark that we no longer have graphemes by changing the content tag.
-        cell.content_tag = .codepoint;
+    fn releaseGraphemes(self: *Page, cells: []const Cell) bool {
+        var map = self.grapheme_map.map(self.memory);
+        var removed = false;
+        for (cells) |*cell| {
+            if (!cell.hasGrapheme()) continue;
+            self.removeGrapheme(&map, cell);
+            removed = true;
+        }
+        return removed;
     }
 
     /// Checks if the row contains any graphemes and sets
@@ -2221,9 +2405,7 @@ pub const Page = struct {
     ///
     /// Call after removing graphemes in a row.
     pub inline fn updateRowGraphemeFlag(self: *Page, row: *Row) void {
-        const cells = row.cells.ptr(self.memory)[0..self.size.cols];
-        for (cells) |c| if (c.hasGrapheme()) return;
-        row.grapheme = false;
+        if (!hasCellData(self.getCells(row), .grapheme)) row.grapheme = false;
     }
 
     /// Returns the number of graphemes in the page. This isn't the byte

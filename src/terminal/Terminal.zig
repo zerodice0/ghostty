@@ -847,9 +847,9 @@ fn printSliceBatched(
 /// codepoint via the normal `print` path.
 ///
 /// The fast path handles runs of narrow (width 1) and wide (width 2)
-/// codepoints being written to simple cells. Everything else (zero
-/// width codepoints, grapheme cluster continuations, complex cells,
-/// etc.) is rejected so `print` can handle it with full generality.
+/// codepoints, including runs overwriting graphemes or hyperlinks.
+/// It leaves writes that require changing neighboring wide cells to
+/// `print`.
 fn printSliceFast(
     self: *Terminal,
     comptime linked: bool,
@@ -1278,14 +1278,20 @@ fn printSliceFill(
         // Number of codepoints and cells we're writing to this row.
         var count = @min(avail / cells_per_cp, run_len - printed);
         if (comptime linked) {
-            // Every cell we write gets an entry in the page's hyperlink
-            // map, which has a fixed capacity: write only what fits.
-            // When nothing fits, return and let print() write the next
-            // codepoint, which grows the page for its link
-            // (Screen.cursorSetHyperlink). Growing here would replace
-            // the page under the pointers we hold.
+            // Write only what fits. Existing links can reuse their slots
+            // even if the map is full; only the overwrite path checks that.
             count = @min(count, page.hyperlinkCellsFree() / cells_per_cp);
-            if (count == 0) break;
+            if (count == 0) {
+                @branchHint(.unlikely);
+                return printed + self.printSliceOverwrite(
+                    width,
+                    linked,
+                    Cp,
+                    cps[printed..],
+                    run_len - printed,
+                    right_limit,
+                );
+            }
         }
         assert(count > 0);
         const cell_count = count * cells_per_cp;
@@ -1457,9 +1463,8 @@ fn printSliceFill(
             }
 
             // General path for cells that failed the masked check:
-            // style-only mismatches are handled inline; anything that
-            // needs cleanup (wide chars and their spacers, grapheme
-            // data, hyperlinks) falls back to print().
+            // style-only mismatches are handled inline. Managed data and
+            // wide boundaries are handled outside the fill loop.
             const general_count: usize = cells_per_cp;
             for (0..general_count) |offset| {
                 const cell = &cells[k + offset];
@@ -1521,13 +1526,166 @@ fn printSliceFill(
             }
         }
 
-        // We hit a cell that requires the slow path. The cursor is
-        // exactly at that cell so return and let the caller print the
-        // next codepoint via print().
-        if (k < cell_count) break;
+        if (k < cell_count) {
+            @branchHint(.unlikely);
+            return printed + self.printSliceOverwrite(
+                width,
+                linked,
+                Cp,
+                cps[printed..],
+                run_len - printed,
+                right_limit,
+            );
+        }
     }
 
     return printed;
+}
+
+/// Handle the remainder of a row after the simple fill encounters an
+/// incompatible cell or runs out of hyperlink slots.
+noinline fn printSliceOverwrite(
+    self: *Terminal,
+    comptime width: PrintSliceWidth,
+    comptime linked: bool,
+    comptime Cp: type,
+    cps: []const Cp,
+    run_len: usize,
+    right_limit: usize,
+) usize {
+    @branchHint(.cold);
+    const screen = self.screens.active;
+    const cursor = &screen.cursor;
+    const row = cursor.page_row;
+    if (!row.grapheme and !row.hyperlink) return 0;
+
+    const page = cursor.page_pin.node.pageAssumeResident();
+    const cells: [*]Cell = @ptrCast(cursor.page_cell);
+    const charset_table: ?[]const u16 = switch (screen.charset.charsets.get(screen.charset.gl)) {
+        .utf8, .ascii => null,
+        else => |set| charsets.table(set),
+    };
+    const cells_per_cp = width.cellsPerCp();
+    const avail = right_limit - cursor.x;
+    const style_id = cursor.style_id;
+    const template: Cell = .{
+        .style_id = style_id,
+        .protected = cursor.protected,
+        .hyperlink = linked,
+        .semantic_content = cursor.semantic_content,
+    };
+
+    if (comptime width == .narrow and Cp == u32 and !linked) {
+        if (run_len == 1 and cps.len > 1 and charset_table == null and
+            !self.modes.get(.grapheme_cluster))
+        {
+            const consumed = printSliceOverwriteClusters(page, cells[0..avail], cps, template);
+            if (consumed > 0) {
+                self.previous_char = @intCast(cps[consumed - 2]);
+                row.markWritten();
+                self.printSliceAdvance(right_limit, consumed / 2);
+                return consumed;
+            }
+        }
+    }
+
+    const requested = @min(avail / cells_per_cp, run_len) * cells_per_cp;
+    const link_free = if (linked) page.hyperlinkCellsFree() else 0;
+    const k = printSliceManagedPrefix(width, linked, cells[0..requested], link_free);
+    if (k == 0) return 0;
+
+    page.prepareCellOverwrite(row, cursor.x, @as(usize, cursor.x) + k, style_id, cursor.hyperlink_id);
+    if (comptime width == .wide) {
+        var spacer = template;
+        spacer.wide = .spacer_tail;
+        var wide = template;
+        wide.wide = .wide;
+        for (cps[0 .. k / 2], 0..) |cp, i| {
+            wide.content.codepoint.data = @intCast(cp);
+            cells[i * 2] = wide;
+            cells[i * 2 + 1] = spacer;
+        }
+    } else {
+        printSliceStoreRun(cells, Cp, cps.ptr, 0, k, @bitCast(template), charset_table);
+    }
+
+    row.markWritten();
+    if (style_id != style.default_id) row.styled = true;
+    self.previous_char = @intCast(cps[k / cells_per_cp - 1]);
+    self.printSliceAdvance(right_limit, k);
+    return k / cells_per_cp;
+}
+
+fn printSliceAdvance(self: *Terminal, right_limit: usize, n: usize) void {
+    const screen = self.screens.active;
+    if (screen.cursor.x + n == right_limit) {
+        screen.cursorRight(@intCast(n - 1));
+        screen.cursor.pending_wrap = true;
+    } else {
+        screen.cursorRight(@intCast(n));
+    }
+}
+
+/// Replace independent narrow clusters without removing their map entries.
+/// Only their base changes cursor position. The mark must attach without
+/// affecting cell width or touching any other cell.
+fn printSliceOverwriteClusters(
+    page: *Page,
+    cells: []Cell,
+    cps: []const u32,
+    template: Cell,
+) usize {
+    var replacement = template;
+    replacement.content_tag = .codepoint_grapheme;
+
+    var i: usize = 0;
+    while (i < @min(cells.len, cps.len / 2)) : (i += 1) {
+        const cell = &cells[i];
+        if (cell.wide != .narrow or !cell.hasGrapheme() or
+            cell.hyperlink or cell.style_id != template.style_id) break;
+        const base = cps[i * 2];
+        const suffix = cps[i * 2 + 1];
+        // Byte-sized printable bases are narrow. In legacy mode the
+        // mark appends if it is zero-width and not a variation selector.
+        if (base < 0x10 or base > 0xFF or suffix <= 0xFF) break;
+        const mark: u21 = @intCast(suffix);
+        if (unicode.table.get(mark).width != 0 or mark == 0xFE0E or mark == 0xFE0F) break;
+
+        page.replaceGraphemeSuffix(cell, mark);
+        replacement.content.codepoint.data = @intCast(base);
+        cell.* = replacement;
+    }
+    return i * 2;
+}
+
+/// Find whole codepoints that can replace these cells without modifying
+/// neighbors or growing the page. Existing links occupy their own slots.
+fn printSliceManagedPrefix(
+    comptime width: PrintSliceWidth,
+    comptime linked: bool,
+    cells: []const Cell,
+    link_free: usize,
+) usize {
+    const cells_per_cp = width.cellsPerCp();
+    var free = link_free;
+    var i: usize = 0;
+    while (i < cells.len) : (i += cells_per_cp) {
+        var needed: usize = 0;
+        for (0..cells_per_cp) |offset| {
+            const old = cells[i + offset];
+            const new_width: Cell.Wide = switch (width) {
+                .narrow => .narrow,
+                .wide => if (offset == 0) .wide else .spacer_tail,
+            };
+            if (old.wide != .narrow and old.wide != new_width) return i;
+            if (linked and !old.hyperlink) needed += 1;
+        }
+        if (linked) {
+            if (needed > free) return i;
+            free -= needed;
+        }
+    }
+    return i;
 }
 
 /// The printSlice fast path for codepoints of both width classes
@@ -2533,11 +2691,9 @@ fn writeCell(
         }
     }
 
-    // If the prior value had graphemes, clear those
     if (cell.hasGrapheme()) {
-        const page = self.screens.active.cursor.page_pin.node.page();
-        page.clearGrapheme(cell);
-        page.updateRowGraphemeFlag(self.screens.active.cursor.page_row);
+        const cursor = &self.screens.active.cursor;
+        cursor.page_pin.node.page().clearCellGrapheme(cursor.page_row, cursor.x);
     }
 
     // We don't need to update the style refs unless the
@@ -17166,11 +17322,9 @@ fn testPrintSliceDifferential(
     try t2.screens.active.cursor.page_pin.node.page().verifyIntegrity(alloc);
 }
 
-/// Require that two terminals that were given the same input, one through
-/// print() and one through printSlice(), hold the same cells and the same
-/// hyperlinks on every row of the screen, scrollback included: per cell
-/// the same link (URI and ID) or none, with the same reference count, the
-/// same row hyperlink flags, and pages that pass the integrity check.
+/// Require identical cells and managed data on every row of the screen,
+/// including scrollback, and verify page integrity. Link IDs are resolved
+/// to their entries because they are local to a page.
 ///
 /// The reference counts are compared exactly because a count that is too
 /// high is not visible until a page is cloned or a link is never freed.
@@ -17183,10 +17337,18 @@ fn testPrintSliceExpectSameLinks(t1: *Terminal, t2: *Terminal) !void {
         const page1 = p1.node.page();
         const page2 = p2.node.page();
         try testing.expectEqual(p1.rowAndCell().row.hyperlink, p2.rowAndCell().row.hyperlink);
+        try testing.expectEqual(p1.rowAndCell().row.grapheme, p2.rowAndCell().row.grapheme);
         for (p1.cells(.all), p2.cells(.all), 0..) |*c1, *c2, x| {
             if (@as(u64, @bitCast(c1.*)) != @as(u64, @bitCast(c2.*))) {
                 std.debug.print("cell mismatch at x={} screen y={}: {} vs {}\n", .{ x, y, c1.*, c2.* });
                 return error.TestExpectedEqual;
+            }
+            if (c1.hasGrapheme()) {
+                try testing.expectEqualSlices(
+                    u21,
+                    page1.lookupGrapheme(c1).?,
+                    page2.lookupGrapheme(c2).?,
+                );
             }
             const id1 = page1.lookupHyperlink(c1);
             const id2 = page2.lookupHyperlink(c2);
@@ -17216,9 +17378,13 @@ fn testPrintSliceExpectSameLinks(t1: *Terminal, t2: *Terminal) !void {
         it2 = it2.?.next;
     }) {
         const n2 = it2.?;
-        try n1.page().verifyIntegrity(testing.allocator);
-        try n2.page().verifyIntegrity(testing.allocator);
-        try testing.expectEqual(n1.page().hyperlinkCapacity(), n2.page().hyperlinkCapacity());
+        const page1 = n1.page();
+        const page2 = n2.page();
+        try page1.verifyIntegrity(testing.allocator);
+        try page2.verifyIntegrity(testing.allocator);
+        try testing.expectEqual(page1.hyperlinkCapacity(), page2.hyperlinkCapacity());
+        try testing.expectEqual(page1.hyperlink_set.count(), page2.hyperlink_set.count());
+        try testing.expectEqual(page1.graphemeCount(), page2.graphemeCount());
     }
     try testing.expect(it2 == null);
 }
@@ -17320,6 +17486,17 @@ test "Terminal: printSlice with hyperlink map full mid-run" {
             try testPrintSliceLinked(.{ .cols = 30, .rows = 10 }, Setup.fill, cps);
         }
     }
+
+    // Existing link entries can be replaced without growing a full map.
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .cols = 30, .rows = 10 });
+    defer t.deinit(alloc);
+    Setup.free = 0;
+    try Setup.fill(&t);
+    const page = t.screens.active.cursor.page_pin.node.page();
+    try testing.expectEqual(@as(usize, 4), try t.printSliceFast(true, u32, narrow[0..4], false, true));
+    try testing.expectEqual(@as(usize, 0), page.hyperlinkCellsFree());
+    try page.verifyIntegrity(alloc);
 }
 
 test "Terminal: printSlice with hyperlink onto a new page mid-slice" {
@@ -17372,8 +17549,7 @@ test "Terminal: printSlice with hyperlink onto a new page mid-slice" {
 }
 
 test "Terminal: printSlice over linked cells matches print" {
-    // Overwriting linked cells with the same link, another link, and no
-    // link (all on the print() fallback for the linked old cells).
+    // Overwrite with the same link, another link, and no link.
     const Setup = struct {
         fn printLinked(t: *Terminal) !void {
             try t.screens.active.startHyperlink("http://example.com", null);
@@ -17400,6 +17576,189 @@ test "Terminal: printSlice over linked cells matches print" {
         for ([_][]const u32{ &narrow, &mixed }) |cps| {
             try testPrintSliceLinked(.{ .cols = 15, .rows = 3 }, setup, cps);
         }
+    }
+}
+
+test "Terminal: printSlice repaints managed runs in either direction or sparsely" {
+    const cols = 24;
+    const chunk = 4;
+    const alloc = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x4D414E41474544);
+    const random = prng.random();
+
+    const Order = enum { whole, left_to_right, right_to_left, sparse };
+    const Link = enum { same, other, none };
+    for ([_]Order{ .whole, .left_to_right, .right_to_left, .sparse }) |order| {
+        for ([_]Link{ .same, .other, .none }) |link| {
+            var t1 = try init(testing.io, alloc, .{ .cols = cols, .rows = 3 });
+            defer t1.deinit(alloc);
+            var t2 = try init(testing.io, alloc, .{ .cols = cols, .rows = 3 });
+            defer t2.deinit(alloc);
+
+            var marks: [cols]bool = undefined;
+            var bytes: [cols]u8 = undefined;
+            for (&marks, &bytes) |*mark, *byte| {
+                mark.* = random.boolean();
+                byte.* = random.intRangeAtMost(u8, 'a', 'z');
+            }
+
+            for ([_]*Terminal{ &t1, &t2 }) |t| {
+                t.modes.set(.grapheme_cluster, false);
+                try t.screens.active.startHyperlink("https://old.example", null);
+                for (marks, 0..) |mark, x| {
+                    if (x == cols / 2) try t.setAttribute(.{ .bold = {} });
+                    try t.print('o');
+                    if (mark) try t.print(0x301);
+                }
+                switch (link) {
+                    .same => {},
+                    .other => try t.screens.active.startHyperlink("https://new.example", null),
+                    .none => t.screens.active.endHyperlink(),
+                }
+            }
+
+            const run_len: usize = if (order == .whole) cols else chunk;
+            const nruns = cols / run_len;
+            for (0..nruns) |i| {
+                const start = switch (order) {
+                    .whole => 0,
+                    .left_to_right => i * run_len,
+                    .right_to_left => (nruns - 1 - i) * run_len,
+                    .sparse => random.intRangeAtMost(usize, 0, cols - run_len),
+                };
+                const run = bytes[start..][0..run_len];
+                t1.setCursorPos(1, start + 1);
+                t2.setCursorPos(1, start + 1);
+                for (run) |c| try t1.print(c);
+                const consumed = switch (link) {
+                    .same, .other => try t2.printSliceFast(true, u8, run, false, true),
+                    .none => try t2.printSliceFast(false, u8, run, false, true),
+                };
+                try testing.expectEqual(@as(usize, run.len), consumed);
+                try testing.expectEqual(t1.screens.active.cursor.x, t2.screens.active.cursor.x);
+                try testing.expectEqual(t1.screens.active.cursor.pending_wrap, t2.screens.active.cursor.pending_wrap);
+                try testPrintSliceExpectSameLinks(&t1, &t2);
+            }
+        }
+    }
+}
+
+test "Terminal: printSlice replaces legacy cluster suffixes on a managed row" {
+    const Setup = struct {
+        fn fill(t: *Terminal) !void {
+            t.modes.set(.grapheme_cluster, false);
+            for (0..7) |_| {
+                try t.print('o');
+                for (0..5) |_| try t.print(0x301);
+            }
+            t.setCursorPos(1, 1);
+        }
+    };
+    const opts: Options = .{ .cols = 7, .rows = 3 };
+    const cps = [_]u32{ 'a', 0x302, 'b', 0x308, 'c', 0x300, 0x323, 'd', 0xFE0F, 'e', 0x301, 'f', 0x302, 'g', 0x308, 0x4E00 };
+    try testPrintSliceLinked(opts, Setup.fill, &cps);
+
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, opts);
+    defer t.deinit(alloc);
+    try Setup.fill(&t);
+    try testing.expectEqual(@as(usize, 6), try t.printSliceFast(false, u32, &cps, false, true));
+}
+
+test "Terminal: scalar overwrite preserves a row's remaining graphemes" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .cols = 12, .rows = 3 });
+    defer t.deinit(alloc);
+    t.modes.set(.grapheme_cluster, false);
+    for ([_]usize{ 1, 2, 5 }) |column| {
+        t.setCursorPos(1, column);
+        try t.print('e');
+        try t.print(0x301);
+    }
+
+    for ([_]usize{ 2, 1, 5 }, [_]bool{ true, true, false }) |column, has_grapheme| {
+        t.setCursorPos(1, column);
+        try t.print('x');
+        try testing.expectEqual(has_grapheme, t.screens.active.cursor.page_row.grapheme);
+    }
+    try t.screens.active.cursor.page_pin.node.page().verifyIntegrity(alloc);
+}
+
+test "Terminal: selective erase of managed rows matches per-run clear" {
+    const cols = 24;
+    const alloc = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x44454353454C);
+    const random = prng.random();
+
+    const Case = struct {
+        mode: csi.EraseLine,
+        col: usize,
+        left: usize,
+        end: usize,
+        protection: enum { none, all, random },
+        color: bool = false,
+        display: bool = false,
+    };
+    const cases = [_]Case{
+        .{ .mode = .complete, .col = 1, .left = 0, .end = cols, .protection = .none },
+        .{ .mode = .complete, .col = 1, .left = 0, .end = cols, .protection = .all },
+        .{ .mode = .complete, .col = 1, .left = 0, .end = cols, .protection = .random },
+        .{ .mode = .complete, .col = 1, .left = 0, .end = cols, .protection = .random, .display = true },
+        .{ .mode = .left, .col = 9, .left = 0, .end = 9, .protection = .random, .color = true },
+        .{ .mode = .right, .col = 8, .left = 7, .end = cols, .protection = .random },
+    };
+    for (cases) |case| {
+        var t1 = try init(testing.io, alloc, .{ .cols = cols, .rows = 3 });
+        defer t1.deinit(alloc);
+        var t2 = try init(testing.io, alloc, .{ .cols = cols, .rows = 3 });
+        defer t2.deinit(alloc);
+
+        var protected: [cols]bool = undefined;
+        for (&protected) |*value| value.* = switch (case.protection) {
+            .none => false,
+            .all => true,
+            .random => random.boolean(),
+        };
+        protected[11] = protected[10];
+
+        for ([_]*Terminal{ &t1, &t2 }) |t| {
+            t.modes.set(.grapheme_cluster, false);
+            try t.screens.active.startHyperlink("https://old.example", null);
+            for (protected, 0..) |keep, x| {
+                if (x == 11) continue;
+                t.setProtectedMode(if (keep) .dec else .off);
+                if (x == 4) try t.setAttribute(.{ .bold = {} });
+                if (x == 15) t.screens.active.endHyperlink();
+                if (x == 17) try t.setAttribute(.{ .unset = {} });
+                try t.print(if (x == 10) 0x4E00 else 'o');
+                if (x % 3 == 0 or x == 10) try t.print(0x301);
+            }
+            if (case.color) try t.setAttribute(.{ .direct_color_bg = .{ .r = 1, .g = 2, .b = 3 } });
+            t.setCursorPos(1, case.col);
+        }
+
+        const screen = t1.screens.active;
+        if (!case.display and case.mode != .left) screen.cursorResetWrap();
+        screen.cursor.pending_wrap = false;
+        screen.cursorMarkDirty();
+        const page = screen.cursor.page_pin.node.page();
+        const row = screen.cursor.page_row;
+        const cells = page.getCells(row);
+        var x = case.left;
+        while (x < case.end) {
+            if (cells[x].protected) {
+                x += 1;
+                continue;
+            }
+            const start = x;
+            while (x < case.end and !cells[x].protected) : (x += 1) {}
+            screen.clearCells(page, row, cells[start..x]);
+        }
+
+        if (case.display) t2.eraseDisplay(.complete, true) else t2.eraseLine(case.mode, true);
+        try testPrintSliceExpectSameLinks(&t1, &t2);
+        try testing.expectEqual(row.styled, t2.screens.active.cursor.page_row.styled);
+        try testing.expectEqual(row.blank, t2.screens.active.cursor.page_row.blank);
     }
 }
 
