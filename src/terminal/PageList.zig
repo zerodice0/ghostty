@@ -472,6 +472,9 @@ total_rows: usize,
 /// The list of tracked pins. These are kept up to date automatically.
 tracked_pins: PinSet,
 
+/// Changes when a tracked pin loses the content it was tracking.
+pin_garbage_epoch: u64 = 0,
+
 /// The top-left of certain parts of the screen that are frequently
 /// accessed so we don't have to traverse the linked list to find them.
 ///
@@ -1064,10 +1067,8 @@ pub fn reset(self: *PageList) void {
             p.node = self.pages.first.?;
             p.x = 0;
             p.y = 0;
-            p.garbage = true;
+            if (p != self.viewport_pin) self.markPinGarbage(p);
         }
-
-        // Our viewport pin is never garbage
         self.viewport_pin.garbage = false;
     }
 
@@ -4437,7 +4438,7 @@ pub fn grow(self: *PageList) Allocator.Error!?*List.Node {
             p.node = self.pages.first.?;
             p.y = 0;
             p.x = 0;
-            p.garbage = true;
+            if (p != self.viewport_pin) self.markPinGarbage(p);
         }
         self.viewport_pin.garbage = false;
 
@@ -6578,7 +6579,7 @@ fn eraseRows(
 
             erased += chunk.node.rows();
             if (discard) for (self.tracked_pins.keys()) |p| {
-                if (p.node == chunk.node) p.garbage = true;
+                if (p.node == chunk.node) self.markPinGarbage(p);
             };
             self.erasePage(chunk.node, .reclaim);
             continue;
@@ -6626,7 +6627,7 @@ fn eraseRows(
             } else {
                 p.y = 0;
                 p.x = 0;
-                if (discard) p.garbage = true;
+                if (discard) self.markPinGarbage(p);
             }
         }
 
@@ -6726,6 +6727,13 @@ pub fn trackPin(self: *PageList, p: Pin) Allocator.Error!*Pin {
     errdefer _ = self.tracked_pins.remove(tracked);
 
     return tracked;
+}
+
+/// Invalidate the content represented by a tracked pin.
+pub fn markPinGarbage(self: *PageList, p: *Pin) void {
+    if (p.garbage) return;
+    p.garbage = true;
+    self.pin_garbage_epoch +%= 1;
 }
 
 /// Untrack a previously tracked pin. This will deallocate the pin.
@@ -8108,7 +8116,7 @@ const Limits = struct {
             // only the enforcing caller knows that their original content is gone,
             // so mark them as garbage here.
             for (pagelist.tracked_pins.keys()) |p| {
-                if (p.node == first) p.garbage = true;
+                if (p.node == first) pagelist.markPinGarbage(p);
             }
 
             // erasePage updates the list, pin targets, and byte accounting.

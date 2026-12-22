@@ -593,7 +593,10 @@ pub const LoadingImage = struct {
 
         // Everything looks good, copy the image data over.
         var result = self.image;
-        result.data = .{ .complete = try self.data.toOwnedSlice(alloc) };
+        result.data = .{ .complete = if (self.data.items.len == self.data.capacity)
+            self.data.toOwnedSliceAssert()
+        else
+            try self.data.toOwnedSlice(alloc) };
         errdefer result.deinit(alloc);
         self.image = .{};
         return result;
@@ -686,18 +689,17 @@ pub const LoadingImage = struct {
             else
                 return error.OutOfMemory,
         };
-        defer decode_alloc.free(result.data);
+        errdefer decode_alloc.free(result.data);
 
         if (result.data.len > max_size) {
             log.warn("png image too large size={} max_size={}", .{ result.data.len, max_size });
             return error.InvalidData;
         }
 
-        // Replace our data
+        // The decoder returns an owned, exact-size slice. LimitedAllocator
+        // forwards allocations unchanged, so the backing allocator can free it.
         self.data.deinit(alloc);
-        self.data = .empty;
-        try self.data.ensureUnusedCapacity(alloc, result.data.len);
-        try self.data.appendSlice(alloc, result.data[0..result.data.len]);
+        self.data = .fromOwnedSlice(result.data);
 
         // Store updated image dimensions
         self.image.width = result.width;
@@ -715,6 +717,26 @@ pub const LoadingImage = struct {
         const width: u64 = std.mem.readInt(u32, data[16..20], .big);
         const height: u64 = std.mem.readInt(u32, data[20..24], .big);
         return width * height *| 4;
+    }
+};
+
+/// Internal and external placement IDs are separate namespaces.
+pub const PlacementId = packed struct {
+    tag: enum(u1) { internal, external },
+    id: u32,
+
+    /// External IDs win over internal ones, and lower IDs win within a tag.
+    pub fn preferredOver(self: PlacementId, other: PlacementId) bool {
+        if (self.tag != other.tag) return self.tag == .external;
+        return self.id < other.id;
+    }
+
+    pub fn preferredOverOptional(self: PlacementId, other: ?PlacementId) bool {
+        return if (other) |id| self.preferredOver(id) else true;
+    }
+
+    pub fn eqlOptional(self: PlacementId, other: ?PlacementId) bool {
+        return if (other) |id| self.tag == id.tag and self.id == id.id else false;
     }
 };
 
@@ -793,6 +815,14 @@ pub const Image = struct {
     /// (Image values are copied around freely; copies share this
     /// pointer and never own it).
     animation: ?*animation.Animation = null,
+
+    number_prev: ?u32 = null,
+    number_next: ?u32 = null,
+    eviction_index: usize = 0,
+
+    first_placement: ?PlacementId = null,
+    preferred_placement: ?PlacementId = null,
+    preferred_virtual: ?PlacementId = null,
 
     pub const Error = error{
         InsufficientData,
@@ -2263,6 +2293,35 @@ test "image load: png decoder is not called for invalid or too large images" {
         defer loading.deinit(testing.allocator);
         try testing.expectError(expected_err, loading.complete(testing.allocator));
     }
+}
+
+test "image load: png keeps the decoder's pixel allocation" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const Decoder = struct {
+        var address: usize = undefined;
+
+        fn decode(a: Allocator, _: []const u8) sys.DecodeError!sys.Image {
+            const data = try a.dupe(u8, &.{ 1, 2, 3, 255 });
+            address = @intFromPtr(data.ptr);
+            return .{ .width = 1, .height = 1, .data = data };
+        }
+    };
+    const original_decode_png = sys.decode_png;
+    defer sys.decode_png = original_decode_png;
+    sys.decode_png = &Decoder.decode;
+
+    const cmd: command.Command = .{
+        .control = .{ .transmit = .{ .format = .png } },
+        .data = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01",
+    };
+    var loading = try LoadingImage.init(testing.io, alloc, &cmd, .direct, 64);
+    defer loading.deinit(alloc);
+    var img = try loading.complete(alloc);
+    defer img.deinit(alloc);
+    const pixels = img.data.bytes().?;
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 255 }, pixels);
+    try testing.expectEqual(Decoder.address, @intFromPtr(pixels.ptr));
 }
 
 test "image load: png rejects oversized decoder allocation" {

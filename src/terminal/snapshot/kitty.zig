@@ -1423,7 +1423,7 @@ const DecodedImage = struct {
                 valid = false;
                 continue;
             }
-            try anim.frames.append(alloc, .{
+            try anim.appendFrame(alloc, .{
                 .data = &.{},
                 .gap_ms = gap_ms,
                 .pending_len = frame_len.?,
@@ -1464,6 +1464,7 @@ const DecodedImage = struct {
 
         _ = try storage.addPendingImage(io_, alloc, screen, self.image);
         const anim = self.animation orelse return;
+        try storage.reserveAnimationSlot(alloc);
         if (frame_bytes > 0) {
             // Older images could not make room. Keep the image itself and
             // drop its animation.
@@ -1475,7 +1476,7 @@ const DecodedImage = struct {
                 frame_bytes,
             ) catch return;
         }
-        storage.images.getPtr(self.image.id).?.animation = anim;
+        storage.attachAnimation(storage.images.getPtr(self.image.id).?, anim);
         self.animation = null;
     }
 };
@@ -1616,17 +1617,11 @@ const DecodedPlacement = struct {
         }
         errdefer placement.deinit(screen);
 
-        const count = std.math.add(
-            @TypeOf(img.metadata.placement_count),
-            img.metadata.placement_count,
-            1,
-        ) catch {
+        if (img.metadata.placement_count == std.math.maxInt(@TypeOf(img.metadata.placement_count))) {
             placement.deinit(screen);
             return;
-        };
-        try storage.placements.putNoClobber(alloc, key, placement);
-        img.metadata.placement_count = count;
-        storage.markMutated(io_);
+        }
+        try storage.putPlacement(io_, alloc, screen, key, placement);
     }
 };
 

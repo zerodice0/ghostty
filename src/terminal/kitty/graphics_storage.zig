@@ -72,6 +72,29 @@ const GenerationCounter = if (@bitSizeOf(usize) >= 64) struct {
 pub const ImageStorage = struct {
     const ImageMap = std.AutoHashMapUnmanaged(u32, Image);
     const PlacementMap = std.AutoHashMapUnmanaged(PlacementKey, Placement);
+    const NumberMap = std.AutoHashMapUnmanaged(u32, u32);
+
+    /// The smallest positive ID absent from images. IDs strictly between
+    /// it and occupied_suffix_end are known occupied too, so filling a
+    /// single hole in a dense prefix need not probe that prefix again.
+    first_free_image_id: u32 = 1,
+    occupied_suffix_end: u32 = 1,
+
+    /// The head of each number's newest-first image list.
+    newest_by_number: NumberMap = .empty,
+
+    /// A min-heap over all images, with the reverse index on each image.
+    eviction_heap: std.ArrayList(EvictionCandidate) = .empty,
+
+    /// Capacity is reserved for all attached animations so eligibility
+    /// changes (including placement deletion and pixel completion) never allocate.
+    animation_count: usize = 0,
+    active_animations: std.ArrayList(u32) = .empty,
+    animation_order_dirty: bool = false,
+
+    /// Null also requests a sweep when a placement adopts an already-garbage pin.
+    reaped_garbage_epoch: ?u64 = 0,
+    relative_placements: usize = 0,
 
     /// A change counter for anything that can affect how images are
     /// drawn. It changes when images or placements are added, removed,
@@ -126,7 +149,7 @@ pub const ImageStorage = struct {
     /// that found nothing to play. Null if the last tick found
     /// something to play, or if no tick has run yet.
     ///
-    /// This lets animationTick skip walking every image when nothing
+    /// This lets animationTick skip walking active animations when nothing
     /// changed since it last found nothing to play. That shortcut is
     /// safe for two reasons. First, every change that can start an
     /// animation updates the generation through markMutated. That
@@ -233,6 +256,7 @@ pub const ImageStorage = struct {
             if (data.len != expected_len) return false;
 
             img.data = .{ .complete = data };
+            storage.refreshAnimation(img);
             storage.markMutated(io);
             return true;
         }
@@ -264,11 +288,8 @@ pub const ImageStorage = struct {
             const anim = img.animation orelse return false;
             const index = number - 2;
             if (index >= anim.frames.items.len) return false;
-            const frame = &anim.frames.items[index];
-            if (!frame.isPending()) return false;
-            if (data.len != frame.pending_len) return false;
-
-            frame.* = .{ .data = data, .gap_ms = frame.gap_ms };
+            if (!anim.completeFrame(index, data)) return false;
+            storage.refreshAnimation(img);
             if (anim.current_index == number - 1) {
                 storage.markImageContentChanged(io, img);
             } else {
@@ -299,6 +320,9 @@ pub const ImageStorage = struct {
         var it = self.images.iterator();
         while (it.next()) |kv| kv.value_ptr.deinit(alloc);
         self.images.deinit(alloc);
+        self.newest_by_number.deinit(alloc);
+        self.eviction_heap.deinit(alloc);
+        self.active_animations.deinit(alloc);
     }
 
     /// Kitty image protocol is enabled if we have a non-zero limit.
@@ -372,14 +396,8 @@ pub const ImageStorage = struct {
         self: *ImageStorage,
         mode: enum { explicit, implicit },
     ) u32 {
-        // Starting ID depends on mode.
-        var id: u32 = switch (mode) {
-            // Yeah, starting from 1 is wasteful. This matches what Kitty
-            // does. In the future we can probably cache a low-water-mark
-            // based on delete behavior.
-            .explicit => 1,
-            .implicit => self.next_image_id,
-        };
+        if (mode == .explicit) return self.first_free_image_id;
+        var id = self.next_image_id;
 
         // Go through all possible images. We have +2 because we can
         // exceed the total by 1 (new ID).
@@ -392,8 +410,7 @@ pub const ImageStorage = struct {
         // Zero is never allowed.
         if (id == 0) id = 1;
 
-        // Keep track of our next image id for implicit to speed that up.
-        if (mode == .implicit) self.next_image_id = id +% 1;
+        self.next_image_id = id +% 1;
 
         return id;
     }
@@ -417,16 +434,21 @@ pub const ImageStorage = struct {
         // replacement size. In particular, a completed live transmission
         // replacing pending snapshot metadata must be able to reuse the
         // reservation without evicting its own ID.
-        const old_len = if (self.images.get(img.id)) |old|
-            old.storageSize()
-        else
-            0;
+        const existing = self.images.getPtr(img.id);
+        const old_len = if (existing) |old| old.storageSize() else 0;
         assert(old_len <= self.total_bytes);
 
-        // Reserve map capacity before evicting anything so allocation failure
-        // cannot leave storage partially evicted. Existing keys need no room.
-        if (!self.images.contains(img.id)) {
+        // Reserve capacity before evicting anything. The remaining index
+        // updates must not fail once the old image has been removed.
+        if (!self.newest_by_number.contains(img.number)) {
+            try self.newest_by_number.ensureUnusedCapacity(alloc, 1);
+        }
+        if (img.animation != null) try self.reserveAnimationSlot(alloc);
+        if (existing == null) {
+            try self.eviction_heap.ensureUnusedCapacity(alloc, 1);
+            const capacity = self.images.capacity();
             try self.images.ensureUnusedCapacity(alloc, 1);
+            if (self.images.capacity() != capacity) self.animation_order_dirty = true;
         }
 
         // If this would put us over the limit, then evict.
@@ -447,10 +469,13 @@ pub const ImageStorage = struct {
         if (gop.found_existing) {
             // Retransmitting a specific image ID replaces the old image and all
             // of its placements, as required by the Kitty graphics protocol.
-            self.removePlacementsByImageId(s, img.id);
+            if (self.removePlacementsByImageId(s, img.id)) {
+                _ = self.removeOrphans(s, null);
+            }
 
-            // Relative placements parented to the removed placements go too.
-            _ = self.removeOrphans(s, null);
+            self.unlinkNumber(gop.value_ptr);
+            self.removeEviction(gop.value_ptr);
+            self.detachAnimation(gop.value_ptr);
 
             // Replacing an image drops its animation frames with it,
             // implementing the protocol rule that retransmitting the
@@ -461,6 +486,9 @@ pub const ImageStorage = struct {
 
         gop.value_ptr.* = img;
         gop.value_ptr.metadata.placement_count = 0;
+        gop.value_ptr.first_placement = null;
+        gop.value_ptr.preferred_placement = null;
+        gop.value_ptr.preferred_virtual = null;
         self.total_bytes += new_len;
 
         // Stamp the stored image with a fresh generation. This gives
@@ -472,6 +500,18 @@ pub const ImageStorage = struct {
         self.markMutated(io);
         gop.value_ptr.generation = self.generation;
         gop.value_ptr.transmission = self.generation;
+        self.linkNumber(gop.value_ptr);
+        self.addEviction(gop.value_ptr);
+        if (gop.value_ptr.animation) |anim| {
+            self.attachAnimation(gop.value_ptr, anim);
+        }
+
+        if (img.id == self.first_free_image_id) {
+            var next = @max(img.id + 1, self.occupied_suffix_end);
+            while (self.images.contains(next)) : (next += 1) {}
+            self.first_free_image_id = next;
+            self.occupied_suffix_end = next;
+        }
     }
 
     /// Add an image whose pixels have not arrived yet. `img.data` must be
@@ -503,7 +543,7 @@ pub const ImageStorage = struct {
         placement_id: u32,
         p: Placement,
     ) !void {
-        assert(self.images.get(image_id) != null);
+        assert(self.images.contains(image_id));
         log.debug("placement image_id={} placement_id={} placement={}\n", .{
             image_id,
             placement_id,
@@ -529,12 +569,37 @@ pub const ImageStorage = struct {
             },
         };
 
+        try self.putPlacement(io, alloc, s, key, p);
+    }
+
+    /// Insert or replace an exact placement key without assigning an ID.
+    /// The caller validates the parent and owns p until insertion succeeds.
+    pub fn putPlacement(
+        self: *ImageStorage,
+        io: std.Io,
+        alloc: Allocator,
+        s: *terminal.Screen,
+        key: PlacementKey,
+        p: Placement,
+    ) Allocator.Error!void {
+        const img = self.images.getPtr(key.image_id).?;
+        const id = key.placement_id;
         const gop = try self.placements.getOrPut(alloc, key);
         if (gop.found_existing) {
-            gop.value_ptr.deinit(s);
+            const previous = gop.value_ptr.*;
+            previous.deinit(s);
+            if (previous.location == .relative) self.relative_placements -= 1;
+            gop.value_ptr.* = p;
+            gop.value_ptr.image_prev = previous.image_prev;
+            gop.value_ptr.image_next = previous.image_next;
+
+            if (p.location != .virtual and
+                id.eqlOptional(img.preferred_virtual))
+            {
+                self.refreshPreferred(img, false, true);
+            }
         } else {
-            const img = self.images.getPtr(image_id).?;
-            img.metadata.placement_count = std.math.add(
+            const count = std.math.add(
                 @TypeOf(img.metadata.placement_count),
                 img.metadata.placement_count,
                 1,
@@ -542,10 +607,32 @@ pub const ImageStorage = struct {
                 self.placements.removeByPtr(gop.key_ptr);
                 return error.OutOfMemory;
             };
-        }
-        gop.value_ptr.* = p;
 
-        // This always mutates
+            gop.value_ptr.* = p;
+            gop.value_ptr.image_prev = null;
+            gop.value_ptr.image_next = img.first_placement;
+            if (img.first_placement) |head| {
+                self.placements.getPtr(.{
+                    .image_id = key.image_id,
+                    .placement_id = head,
+                }).?.image_prev = id;
+            }
+            img.first_placement = id;
+            img.metadata.placement_count = count;
+            if (count == 1) {
+                self.updateEviction(img);
+                self.refreshAnimation(img);
+            }
+            if (id.preferredOverOptional(img.preferred_placement)) {
+                img.preferred_placement = id;
+            }
+        }
+        if (p.location == .virtual and id.preferredOverOptional(img.preferred_virtual)) {
+            img.preferred_virtual = id;
+        }
+        if (p.location == .relative) self.relative_placements += 1;
+        if (p.location == .pin and p.location.pin.garbage) self.reaped_garbage_epoch = null;
+
         self.markMutated(io);
     }
 
@@ -748,6 +835,10 @@ pub const ImageStorage = struct {
         io: std.Io,
         s: *terminal.Screen,
     ) void {
+        const epoch = s.pages.pin_garbage_epoch;
+        if (self.reaped_garbage_epoch == epoch) return;
+        self.reaped_garbage_epoch = epoch;
+
         var removed = false;
         var it = self.placements.iterator();
         while (it.next()) |entry| {
@@ -820,12 +911,19 @@ pub const ImageStorage = struct {
         self: *ImageStorage,
         s: *terminal.Screen,
         image_id: u32,
-    ) void {
-        var it = self.placements.iterator();
-        while (it.next()) |entry| {
-            if (entry.key_ptr.image_id != image_id) continue;
-            self.removePlacementKeepImage(s, entry);
+    ) bool {
+        const img = self.images.getPtr(image_id) orelse return false;
+        if (img.first_placement == null) return false;
+        while (img.first_placement) |id| {
+            const entry = self.placements.getEntry(.{
+                .image_id = image_id,
+                .placement_id = id,
+            }).?;
+            self.removePlacementKeepImage(s, entry, false);
         }
+        img.preferred_placement = null;
+        img.preferred_virtual = null;
+        return true;
     }
 
     /// Remove a placement by its map entry. If this was the last placement
@@ -837,23 +935,79 @@ pub const ImageStorage = struct {
         entry: PlacementMap.Entry,
     ) void {
         const image_id = entry.key_ptr.image_id;
-        self.removePlacementKeepImage(s, entry);
+        self.removePlacementKeepImage(s, entry, true);
         self.deleteIfUnusedAnonymous(s.alloc, image_id);
     }
 
-    /// Remove a placement by its map entry, releasing any tracked pin
-    /// and keeping the image's placement count in sync. Only use this
-    /// when the caller goes on to replace or delete the image itself.
+    /// Bulk deletion of an image's entire list clears its preferred
+    /// placements once rather than rebuilding them after each removal.
     fn removePlacementKeepImage(
         self: *ImageStorage,
         s: *terminal.Screen,
         entry: PlacementMap.Entry,
+        refresh_preferred: bool,
     ) void {
-        entry.value_ptr.deinit(s);
-        const img = self.images.getPtr(entry.key_ptr.image_id).?;
+        const key = entry.key_ptr.*;
+        const img = self.images.getPtr(key.image_id).?;
+        const p = entry.value_ptr;
+        if (p.image_prev) |prev| {
+            self.placements.getPtr(.{
+                .image_id = key.image_id,
+                .placement_id = prev,
+            }).?.image_next = p.image_next;
+        } else {
+            img.first_placement = p.image_next;
+        }
+        if (p.image_next) |next| {
+            self.placements.getPtr(.{
+                .image_id = key.image_id,
+                .placement_id = next,
+            }).?.image_prev = p.image_prev;
+        }
+        if (p.location == .relative) self.relative_placements -= 1;
+        p.deinit(s);
+        self.placements.removeByPtr(entry.key_ptr);
+
         assert(img.metadata.placement_count > 0);
         img.metadata.placement_count -= 1;
-        self.placements.removeByPtr(entry.key_ptr);
+        if (img.metadata.placement_count == 0) {
+            self.updateEviction(img);
+            self.refreshAnimation(img);
+        }
+        if (refresh_preferred) {
+            self.refreshPreferred(
+                img,
+                key.placement_id.eqlOptional(img.preferred_placement),
+                key.placement_id.eqlOptional(img.preferred_virtual),
+            );
+        }
+    }
+
+    fn refreshPreferred(
+        self: *const ImageStorage,
+        img: *Image,
+        all: bool,
+        virtual: bool,
+    ) void {
+        if (!all and !virtual) return;
+        if (all) img.preferred_placement = null;
+        if (virtual) img.preferred_virtual = null;
+        var next = img.first_placement;
+        while (next) |id| {
+            const placement = self.placements.getPtr(.{
+                .image_id = img.id,
+                .placement_id = id,
+            }).?;
+            next = placement.image_next;
+            if (all and id.preferredOverOptional(img.preferred_placement)) {
+                img.preferred_placement = id;
+            }
+            if (virtual and placement.location == .virtual and
+                id.preferredOverOptional(img.preferred_virtual))
+            {
+                img.preferred_virtual = id;
+            }
+        }
     }
 
     /// Remove relative placements whose parent placement no longer
@@ -877,6 +1031,7 @@ pub const ImageStorage = struct {
         s: *terminal.Screen,
         delete_unused: ?Allocator,
     ) bool {
+        if (self.relative_placements == 0) return false;
         var removed_any = false;
         var removed = true;
         while (removed) {
@@ -899,6 +1054,7 @@ pub const ImageStorage = struct {
                     alloc,
                     image_id,
                 );
+                if (self.relative_placements == 0) return true;
             }
         }
 
@@ -944,9 +1100,8 @@ pub const ImageStorage = struct {
         parent_placement_id: u32,
     ) ParentError!PlacementKey {
         // If the parent doesn't exist we're already failed.
-        if (!self.images.contains(parent_image_id)) {
+        const img = self.images.getPtr(parent_image_id) orelse
             return error.ParentImageNotFound;
-        }
 
         // Find the parent
         const parent: PlacementKey = parent: {
@@ -972,24 +1127,10 @@ pub const ImageStorage = struct {
             // instead. This is unspecified so any behavior here is fine.
             // In practice the parent image has a single placement, and
             // clients use Q when it doesn't.
-            const best: PlacementId = best: {
-                var best: ?PlacementId = null;
-                var it = self.placements.keyIterator();
-                while (it.next()) |key| {
-                    if (key.image_id != parent_image_id) continue;
-                    const id = key.placement_id;
-                    const b = best orelse {
-                        best = id;
-                        continue;
-                    };
-                    if (id.preferredOver(b)) best = id;
-                }
-                break :best best orelse return error.ParentPlacementNotFound;
-            };
-
             break :parent .{
                 .image_id = parent_image_id,
-                .placement_id = best,
+                .placement_id = img.preferred_placement orelse
+                    return error.ParentPlacementNotFound,
             };
         };
 
@@ -1088,21 +1229,11 @@ pub const ImageStorage = struct {
             return .{ .key = key, .placement = p };
         }
 
-        var best: ?PlacementKey = null;
-        var it = self.placements.iterator();
-        while (it.next()) |entry| {
-            if (entry.key_ptr.image_id != image_id) continue;
-            if (entry.value_ptr.location != .virtual) continue;
-            const b = best orelse {
-                best = entry.key_ptr.*;
-                continue;
-            };
-            if (entry.key_ptr.placement_id.preferredOver(b.placement_id)) {
-                best = entry.key_ptr.*;
-            }
-        }
-
-        const key = best orelse return null;
+        const img = self.images.getPtr(image_id) orelse return null;
+        const key: PlacementKey = .{
+            .image_id = image_id,
+            .placement_id = img.preferred_virtual orelse return null,
+        };
         return .{ .key = key, .placement = self.placements.get(key).? };
     }
 
@@ -1113,20 +1244,27 @@ pub const ImageStorage = struct {
 
     /// Get an image by its number. If the image doesn't exist, return null.
     pub fn imageByNumber(self: *const ImageStorage, image_number: u32) ?Image {
-        var newest: ?Image = null;
+        const id = self.newest_by_number.get(image_number) orelse return null;
+        return self.images.get(id);
+    }
 
-        var it = self.images.iterator();
-        while (it.next()) |kv| {
-            if (kv.value_ptr.number == image_number) {
-                if (newest == null or
-                    kv.value_ptr.transmission > newest.?.transmission)
-                {
-                    newest = kv.value_ptr.*;
-                }
-            }
+    fn linkNumber(self: *ImageStorage, img: *Image) void {
+        const gop = self.newest_by_number.getOrPutAssumeCapacity(img.number);
+        img.number_prev = null;
+        img.number_next = if (gop.found_existing) gop.value_ptr.* else null;
+        if (img.number_next) |next| self.images.getPtr(next).?.number_prev = img.id;
+        gop.value_ptr.* = img.id;
+    }
+
+    fn unlinkNumber(self: *ImageStorage, img: *const Image) void {
+        if (img.number_prev) |prev| {
+            self.images.getPtr(prev).?.number_next = img.number_next;
+        } else if (img.number_next) |next| {
+            self.newest_by_number.getPtr(img.number).?.* = next;
+        } else {
+            _ = self.newest_by_number.remove(img.number);
         }
-
-        return newest;
+        if (img.number_next) |next| self.images.getPtr(next).?.number_prev = img.number_prev;
     }
 
     /// Get a mutable pointer to a stored image, by ID or (newest by)
@@ -1141,18 +1279,8 @@ pub const ImageStorage = struct {
     ) ?*Image {
         if (image_id != 0) return self.images.getPtr(image_id);
 
-        var newest: ?*Image = null;
-        var it = self.images.iterator();
-        while (it.next()) |kv| {
-            if (kv.value_ptr.number != image_number) continue;
-            if (newest == null or
-                kv.value_ptr.transmission > newest.?.transmission)
-            {
-                newest = kv.value_ptr;
-            }
-        }
-
-        return newest;
+        const id = self.newest_by_number.get(image_number) orelse return null;
+        return self.images.getPtr(id);
     }
 
     /// Record that the displayed content of an image changed without
@@ -1240,6 +1368,80 @@ pub const ImageStorage = struct {
         self.total_bytes -= bytes;
     }
 
+    /// Reserve an active-list slot before attaching an animation.
+    pub fn reserveAnimationSlot(self: *ImageStorage, alloc: Allocator) Allocator.Error!void {
+        try self.active_animations.ensureTotalCapacity(alloc, self.animation_count + 1);
+    }
+
+    /// Attach an animation after reserving a slot. This does not stamp or
+    /// account for pixels; callers own any required byte reservation.
+    pub fn attachAnimation(self: *ImageStorage, img: *Image, anim: *animation.Animation) void {
+        self.animation_count += 1;
+        anim.active_index = null;
+        img.animation = anim;
+        self.refreshAnimation(img);
+    }
+
+    fn detachAnimation(self: *ImageStorage, img: *Image) void {
+        const anim = img.animation orelse return;
+        self.removeActiveAnimation(anim);
+        self.animation_count -= 1;
+    }
+
+    fn removeActiveAnimation(self: *ImageStorage, anim: *animation.Animation) void {
+        const index = anim.active_index orelse return;
+        _ = self.active_animations.swapRemove(index);
+        anim.active_index = null;
+        if (index < self.active_animations.items.len) {
+            const swapped = self.active_animations.items[index];
+            self.images.getPtr(swapped).?.animation.?.active_index = index;
+            self.animation_order_dirty = true;
+        }
+    }
+
+    /// Recheck the playback gates after mutating animation or image data.
+    pub fn refreshAnimation(self: *ImageStorage, img: *const Image) void {
+        const anim = img.animation orelse return;
+        const eligible = anim.state != .stopped and
+            anim.frames.items.len != 0 and
+            img.metadata.placement_count != 0 and
+            !img.data.isPending() and
+            !anim.hasPendingFrames() and
+            anim.durationMs() != 0 and
+            !animationExhausted(anim);
+        if (!eligible) {
+            self.removeActiveAnimation(anim);
+            return;
+        }
+        if (anim.active_index != null) return;
+
+        anim.active_index = self.active_animations.items.len;
+        self.active_animations.appendAssumeCapacity(img.id);
+        self.animation_order_dirty = true;
+    }
+
+    fn animationExhausted(anim: *const animation.Animation) bool {
+        return anim.max_loops > 0 and anim.current_loop >= anim.max_loops;
+    }
+
+    fn sortActiveAnimations(self: *ImageStorage) void {
+        if (!self.animation_order_dirty) return;
+        self.animation_order_dirty = false;
+
+        // Simultaneous frame updates are stamped in image-map iteration
+        // order, which is ascending value slot address.
+        const Order = struct {
+            fn lessThan(storage: *const ImageStorage, lhs: u32, rhs: u32) bool {
+                return @intFromPtr(storage.images.getPtr(lhs).?) <
+                    @intFromPtr(storage.images.getPtr(rhs).?);
+            }
+        };
+        std.mem.sortUnstable(u32, self.active_animations.items, @as(*const ImageStorage, self), Order.lessThan);
+        for (self.active_animations.items, 0..) |id, index| {
+            self.images.getPtr(id).?.animation.?.active_index = index;
+        }
+    }
+
     /// Advance every running animation to the frame that should be
     /// displayed at `now_ms` and report when the next frame change is
     /// due, as a delay in milliseconds relative to `now_ms`. Null
@@ -1252,7 +1454,7 @@ pub const ImageStorage = struct {
     ///
     /// When nothing is playing and the storage hasn't changed since
     /// the last tick, this returns null right away instead of looking
-    /// at every image.
+    /// at active animations.
     pub fn animationTick(self: *ImageStorage, io: std.Io, now_ms: u64) ?u64 {
         // Nothing changed since the last tick found nothing to play,
         // so there is still nothing to play. See
@@ -1260,47 +1462,19 @@ pub const ImageStorage = struct {
         if (self.animation_idle_generation == self.generation) return null;
 
         var min_delay: ?u64 = null;
+        var retained: usize = 0;
+        self.sortActiveAnimations();
 
-        var it = self.images.iterator();
-        while (it.next()) |entry| {
-            const img: *Image = entry.value_ptr;
-
-            // The gates below mirror Kitty's image_is_animatable.
-
-            // No animation state was ever attached (plain image).
-            const anim = img.animation orelse continue;
-
-            // Stopped is the initial state of every animation: frames
-            // then only change client-driven (a=a c=N), never by time.
-            if (anim.state == .stopped) continue;
-
-            // Only the root frame exists; there is nothing to advance
-            // to yet even in the running state.
-            if (anim.frames.items.len == 0) continue;
-
-            // Unplaced images don't animate. This is our simpler
-            // approximation of Kitty's "is actually drawn" visibility
-            // gate; it is what stops an image that was transmitted but
-            // never placed from waking the renderer forever.
-            if (img.metadata.placement_count == 0) continue;
-
-            // The base pixel data hasn't arrived yet (e.g. an image
-            // restored from a snapshot); nothing can be displayed.
-            if (img.data.isPending()) continue;
-
-            // For the same reason, playback waits until every frame's
-            // pixels have arrived.
-            if (anim.hasPendingFrames()) continue;
-
-            // A zero total duration means every frame is gapless and
-            // no frame can ever be displayed, so the animation can
-            // never advance. This also guards the gapless-skip loop
-            // below from never terminating.
-            if (anim.durationMs() == 0) continue;
-
-            // A finite loop budget (a=a v=N) that ran out on an
-            // earlier tick froze playback on the last frame for good.
-            if (anim.max_loops > 0 and anim.current_loop >= anim.max_loops) continue;
+        for (self.active_animations.items) |id| {
+            const img = self.images.getPtr(id).?;
+            const anim = img.animation.?;
+            defer if (animationExhausted(anim)) {
+                anim.active_index = null;
+            } else {
+                self.active_animations.items[retained] = id;
+                anim.active_index = retained;
+                retained += 1;
+            };
 
             const shown_at: u64 = shown_at: {
                 // First tick since playback started (or since the
@@ -1367,6 +1541,8 @@ pub const ImageStorage = struct {
                 min_delay = if (min_delay) |m| @min(m, delay) else delay;
             }
         }
+
+        self.active_animations.items.len = retained;
 
         // Remember the generation only when nothing is playing. We
         // read it after the loop because showing a new frame above
@@ -1686,10 +1862,9 @@ pub const ImageStorage = struct {
         var matched = placement_id == 0;
 
         // If no placement, we delete all placements with the ID
-        if (placement_id == 0) self.removePlacementsByImageId(
-            s,
-            image_id,
-        ) else if (self.placements.getEntry(.{
+        if (placement_id == 0) {
+            _ = self.removePlacementsByImageId(s, image_id);
+        } else if (self.placements.getEntry(.{
             .image_id = image_id,
             .placement_id = .{
                 .tag = .external,
@@ -1745,11 +1920,8 @@ pub const ImageStorage = struct {
             // uppercase delete removes the entire image, even when it
             // still has placements.
             if (!v.delete) return;
-            self.removePlacementsByImageId(s, img.id);
-            const entry = self.images.getEntry(img.id).?;
-            self.total_bytes -= entry.value_ptr.storageSize();
-            entry.value_ptr.deinit(alloc);
-            self.images.removeByPtr(entry.key_ptr);
+            _ = self.removePlacementsByImageId(s, img.id);
+            self.removeImage(alloc, self.images.getEntry(img.id).?);
             return;
         };
 
@@ -1766,17 +1938,19 @@ pub const ImageStorage = struct {
             // image's own pixels become pending.
             self.releaseAnimationBytes(img.data.len());
             img.data.deinit(alloc);
-            const promoted = anim.frames.orderedRemove(0);
+            const promoted = anim.removeFrame(0);
             img.data = if (promoted.isPending())
                 .{ .pending = promoted.pending_len }
             else
                 .{ .complete = promoted.data };
             anim.root_gap_ms = promoted.gap_ms;
         } else {
-            const removed = anim.frames.orderedRemove(number - 2);
+            const removed = anim.removeFrame(number - 2);
             self.releaseAnimationBytes(removed.storageSize());
             alloc.free(removed.data);
         }
+
+        self.refreshAnimation(img);
 
         // Fix up the current frame.
         const removed_idx: u32 = if (number == 1) 0 else number - 2;
@@ -1809,8 +1983,25 @@ pub const ImageStorage = struct {
         const entry = self.images.getEntry(image_id) orelse return;
         if (entry.value_ptr.metadata.placement_count > 0) return;
 
-        self.total_bytes -= entry.value_ptr.storageSize();
-        entry.value_ptr.deinit(alloc);
+        self.removeImage(alloc, entry);
+    }
+
+    fn removeImage(self: *ImageStorage, alloc: Allocator, entry: ImageMap.Entry) void {
+        const img = entry.value_ptr;
+        assert(img.first_placement == null);
+        if (img.id != 0) {
+            if (img.id < self.first_free_image_id) {
+                self.occupied_suffix_end = self.first_free_image_id;
+                self.first_free_image_id = img.id;
+            } else {
+                self.occupied_suffix_end = @min(self.occupied_suffix_end, img.id);
+            }
+        }
+        self.unlinkNumber(img);
+        self.removeEviction(img);
+        self.detachAnimation(img);
+        self.total_bytes -= img.storageSize();
+        img.deinit(alloc);
         self.images.removeByPtr(entry.key_ptr);
     }
 
@@ -1837,6 +2028,90 @@ pub const ImageStorage = struct {
                 if (delete_unused) self.deleteIfUnused(alloc, img.id);
             }
         }
+    }
+
+    const EvictionCandidate = struct {
+        id: u32,
+        transmission: u64,
+        priority: u2,
+
+        fn init(img: *const Image) EvictionCandidate {
+            return .{
+                .id = img.id,
+                .transmission = img.transmission,
+                // Within used and unused images, transient images go first.
+                .priority = @as(u2, if (img.metadata.placement_count == 0) 0 else 2) +
+                    @as(u2, @intFromBool(!img.metadata.transient)),
+            };
+        }
+
+        fn lessThan(lhs: EvictionCandidate, rhs: EvictionCandidate) bool {
+            if (lhs.priority != rhs.priority) return lhs.priority < rhs.priority;
+            if (lhs.transmission != rhs.transmission) return lhs.transmission < rhs.transmission;
+            return lhs.id < rhs.id;
+        }
+    };
+
+    fn swapEviction(self: *ImageStorage, a: usize, b: usize) void {
+        const heap = self.eviction_heap.items;
+        std.mem.swap(EvictionCandidate, &heap[a], &heap[b]);
+        self.images.getPtr(heap[a].id).?.eviction_index = a;
+        self.images.getPtr(heap[b].id).?.eviction_index = b;
+    }
+
+    fn siftEviction(self: *ImageStorage, index: usize) void {
+        const heap = self.eviction_heap.items;
+        var i = index;
+        while (i > 0) {
+            const parent = (i - 1) / 2;
+            if (!heap[i].lessThan(heap[parent])) break;
+            self.swapEviction(i, parent);
+            i = parent;
+        }
+        if (i != index) return;
+        while (i < heap.len / 2) {
+            const left = i * 2 + 1;
+            const right = left + 1;
+            const child = if (right < heap.len and heap[right].lessThan(heap[left]))
+                right
+            else
+                left;
+            if (!heap[child].lessThan(heap[i])) break;
+            self.swapEviction(i, child);
+            i = child;
+        }
+    }
+
+    fn addEviction(self: *ImageStorage, img: *Image) void {
+        img.eviction_index = self.eviction_heap.items.len;
+        self.eviction_heap.appendAssumeCapacity(.init(img));
+        self.siftEviction(img.eviction_index);
+    }
+
+    fn updateEviction(self: *ImageStorage, img: *const Image) void {
+        self.eviction_heap.items[img.eviction_index] = .init(img);
+        self.siftEviction(img.eviction_index);
+    }
+
+    fn removeEviction(self: *ImageStorage, img: *const Image) void {
+        const i = img.eviction_index;
+        _ = self.eviction_heap.swapRemove(i);
+        if (i < self.eviction_heap.items.len) {
+            const swapped = self.eviction_heap.items[i];
+            self.images.getPtr(swapped.id).?.eviction_index = i;
+            self.siftEviction(i);
+        }
+    }
+
+    fn evictionCandidate(self: *const ImageStorage, exclude_id: ?u32) ?u32 {
+        const heap = self.eviction_heap.items;
+        if (heap.len == 0) return null;
+        if (exclude_id != heap[0].id) return heap[0].id;
+        if (heap.len == 1) return null;
+
+        // The next minimum after the root is the earlier of its children.
+        if (heap.len > 2 and heap[2].lessThan(heap[1])) return heap[2].id;
+        return heap[1].id;
     }
 
     /// Evict image to make space. This will evict the oldest image,
@@ -1867,35 +2142,6 @@ pub const ImageStorage = struct {
     ) bool {
         assert(req <= self.total_limit);
 
-        const Candidate = struct {
-            id: u32,
-            transmission: u64,
-
-            // Lower values are evicted first:
-            // 0: transient, unused
-            // 1: not transient, unused
-            // 2: transient, used
-            // 3: not transient, used
-            priority: u2,
-
-            fn init(img: *const Image) @This() {
-                return .{
-                    .id = img.id,
-                    .transmission = img.transmission,
-                    .priority = (if (img.metadata.transient) @as(u2, 0) else @as(u2, 1)) +
-                        (if (img.metadata.placement_count > 0) @as(u2, 2) else @as(u2, 0)),
-                };
-            }
-
-            fn lessThan(lhs: @This(), rhs: @This()) bool {
-                if (lhs.priority != rhs.priority)
-                    return lhs.priority < rhs.priority;
-                if (lhs.transmission != rhs.transmission)
-                    return lhs.transmission < rhs.transmission;
-                return lhs.id < rhs.id;
-            }
-        };
-
         // Evicting anything is a content mutation. This matters for the
         // setLimit path in particular, which doesn't otherwise mark it.
         // Evicted placements can also orphan relative placements of
@@ -1908,35 +2154,14 @@ pub const ImageStorage = struct {
 
         var evicted: usize = 0;
         while (evicted < req) {
-            const c = candidate: {
-                var best: ?Candidate = null;
-                var it = self.images.iterator();
-                while (it.next()) |kv| {
-                    const img = kv.value_ptr;
-                    if (exclude_id != null and img.id == exclude_id.?) continue;
-
-                    const current = Candidate.init(img);
-                    if (best == null or current.lessThan(best.?)) best = current;
-                }
-                break :candidate best orelse return false;
-            };
-
-            var p_it = self.placements.iterator();
-            while (p_it.next()) |entry| {
-                if (entry.key_ptr.image_id == c.id) {
-                    self.removePlacementKeepImage(s, entry);
-                }
-            }
-
-            const entry = self.images.getEntry(c.id).?;
+            const id = self.evictionCandidate(exclude_id) orelse return false;
+            _ = self.removePlacementsByImageId(s, id);
+            const entry = self.images.getEntry(id).?;
             const image_len = entry.value_ptr.storageSize();
-            log.info("evicting image id={} bytes={}", .{ c.id, image_len });
+            log.info("evicting image id={} bytes={}", .{ id, image_len });
 
             evicted += image_len;
-            self.total_bytes -= image_len;
-
-            entry.value_ptr.deinit(alloc);
-            self.images.removeByPtr(entry.key_ptr);
+            self.removeImage(alloc, entry);
         }
 
         return true;
@@ -1983,26 +2208,15 @@ pub const ImageStorage = struct {
         }
     };
 
-    /// Internal placement IDs are assigned by us for placements created
-    /// without an explicit ID (p=0); external IDs are client-specified.
-    /// The two are separate namespaces, hence the tag.
-    pub const PlacementId = packed struct {
-        tag: enum(u1) { internal, external },
-        id: u32,
-
-        /// Deterministic preference order used when an operation must
-        /// pick a single placement out of several (kitty uses creation
-        /// order, which our map doesn't track): external IDs win over
-        /// internal ones, and lower IDs win within a tag.
-        pub fn preferredOver(self: PlacementId, other: PlacementId) bool {
-            if (self.tag != other.tag) return self.tag == .external;
-            return self.id < other.id;
-        }
-    };
+    pub const PlacementId = @import("graphics_image.zig").PlacementId;
 
     pub const Placement = struct {
         /// The location where this placement should be drawn.
         location: Location,
+
+        /// Neighbors in the owning image's placement list.
+        image_prev: ?PlacementId = null,
+        image_next: ?PlacementId = null,
 
         /// Offset of the x/y from the top-left of the cell.
         x_offset: u32 = 0,
@@ -2485,7 +2699,7 @@ test "storage: reap reclaims garbage placements" {
     try s.addPlacement(io, alloc, t.screens.active, 1, 0, .{
         .location = .{ .pin = old_pin },
     });
-    old_pin.garbage = true;
+    t.screens.active.pages.markPinGarbage(old_pin);
     s.reapGarbagePlacements(io, t.screens.active);
 
     const new_pin = try trackPin(&t, .{ .x = 1, .y = 1 });
@@ -2505,6 +2719,40 @@ test "storage: reap reclaims garbage placements" {
             .placement_id = .{ .tag = .internal, .id = 1 },
         }).?.location.pin,
     );
+}
+
+test "storage: history discard invalidates the last garbage sweep" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var t = try terminal.Terminal.init(io, alloc, .{
+        .rows = 3,
+        .cols = 3,
+        .max_scrollback_bytes = 10_000_000,
+    });
+    defer t.deinit(alloc);
+    const screen = t.screens.active;
+    var storage: ImageStorage = .{};
+    defer storage.deinit(alloc, screen);
+
+    try storage.addImage(io, alloc, screen, .{ .id = 1 });
+    const pin = try trackPin(&t, .{ .x = 0, .y = 0 });
+    const placement: ImageStorage.Placement = .{ .location = .{ .pin = pin } };
+    storage.addPlacement(io, alloc, screen, 1, 1, placement) catch |err| {
+        placement.deinit(screen);
+        return err;
+    };
+
+    try t.scrollUp(1);
+    try testing.expect(screen.pages.pointFromPin(.history, pin.*) != null);
+    storage.reapGarbagePlacements(io, screen);
+    const before = storage.generation;
+    screen.pages.eraseHistory(null);
+    try testing.expect(pin.garbage);
+    storage.reapGarbagePlacements(io, screen);
+    try testing.expect(storage.generation != before);
+    try testing.expectEqual(@as(usize, 0), storage.placements.count());
+    try testing.expect(storage.imageById(1) != null);
 }
 
 test "storage: reaping a pruned placement frees its anonymous image" {
@@ -2528,7 +2776,7 @@ test "storage: reaping a pruned placement frees its anonymous image" {
         try s.addPlacement(io, alloc, t.screens.active, id, 0, .{
             .location = .{ .pin = pin },
         });
-        pin.garbage = true;
+        t.screens.active.pages.markPinGarbage(pin);
     }
 
     s.reapGarbagePlacements(io, t.screens.active);
@@ -2566,7 +2814,7 @@ test "storage: reaping a pruned parent frees anonymous child images" {
             } } },
         });
     }
-    pin.garbage = true;
+    t.screens.active.pages.markPinGarbage(pin);
 
     s.reapGarbagePlacements(io, t.screens.active);
     try testing.expectEqual(@as(usize, 0), s.placements.count());
@@ -3737,7 +3985,7 @@ test "storage: placement geometry handles untrusted dimensions" {
 
     // A garbage pin represents content that has been pruned from retained
     // history. Its fallback location must not make the placement visible.
-    pin.garbage = true;
+    t.screens.active.pages.markPinGarbage(pin);
     {
         const placement: ImageStorage.Placement = .{
             .location = .{ .pin = pin },
@@ -4232,13 +4480,14 @@ test "storage: pending animation frames" {
     });
     const anim = try alloc.create(animation.Animation);
     anim.* = .{ .state = .running, .current_index = 2 };
-    for (0..2) |_| try anim.frames.append(alloc, .{
+    for (0..2) |_| try anim.appendFrame(alloc, .{
         .data = &.{},
         .gap_ms = 10,
         .pending_len = 4,
     });
     try s.reserveAnimationBytes(io, alloc, t.screens.active, 1, anim.frameBytes());
-    s.images.getPtr(1).?.animation = anim;
+    try s.reserveAnimationSlot(alloc);
+    s.attachAnimation(s.images.getPtr(1).?, anim);
     try s.addPlacement(io, alloc, t.screens.active, 1, 1, .{
         .location = .{ .pin = try trackPin(&t, .{ .x = 0, .y = 0 }) },
     });
@@ -5152,8 +5401,9 @@ test "storage: animation tick advances and schedules" {
     const img = s.images.getPtr(1).?;
     const anim = try alloc.create(animation.Animation);
     anim.* = .{ .state = .running };
-    img.animation = anim;
-    try anim.frames.append(alloc, .{
+    try s.reserveAnimationSlot(alloc);
+    s.attachAnimation(img, anim);
+    try anim.appendFrame(alloc, .{
         .data = try alloc.dupe(u8, &.{ 0, 0, 255, 255 }),
         .gap_ms = 40,
     });
@@ -5211,8 +5461,9 @@ test "storage: animation tick loading state parks on last frame" {
     });
     const anim = try alloc.create(animation.Animation);
     anim.* = .{ .state = .loading };
-    s.images.getPtr(1).?.animation = anim;
-    try anim.frames.append(alloc, .{
+    try s.reserveAnimationSlot(alloc);
+    s.attachAnimation(s.images.getPtr(1).?, anim);
+    try anim.appendFrame(alloc, .{
         .data = try alloc.dupe(u8, &.{ 0, 0, 255, 255 }),
         .gap_ms = 40,
     });
@@ -5230,13 +5481,286 @@ test "storage: animation tick loading state parks on last frame" {
 
     // A new frame arriving resumes playback. The real frame command
     // calls markMutated, so we do the same by hand.
-    try anim.frames.append(alloc, .{
+    try anim.appendFrame(alloc, .{
         .data = try alloc.dupe(u8, &.{ 0, 255, 0, 255 }),
         .gap_ms = 25,
     });
     s.markMutated(io);
     try testing.expectEqual(@as(?u64, 25), s.animationTick(io, 150));
     try testing.expectEqual(@as(u32, 2), anim.current_index);
+}
+
+test "storage: indexed lookups match linear scans through placement and image churn" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+    const image_count = 24;
+    const number_count = 7;
+    var random_state = std.Random.DefaultPrng.init(0x4b49_5454_5953);
+    const random = random_state.random();
+    var t = try terminal.Terminal.init(io, alloc, .{ .cols = 8, .rows = 6 });
+    defer t.deinit(alloc);
+    const screen = t.screens.active;
+    var storage: ImageStorage = .{};
+    defer storage.deinit(alloc, screen);
+
+    const Oracle = struct {
+        fn victim(s: *const ImageStorage, exclude: ?u32) ?u32 {
+            var best: ?struct { id: u32, age: u64, priority: u8 } = null;
+            var images = s.images.iterator();
+            while (images.next()) |entry| {
+                const img = entry.value_ptr;
+                if (exclude == img.id) continue;
+                var placed = false;
+                var placements = s.placements.keyIterator();
+                while (placements.next()) |key| {
+                    if (key.image_id != img.id) continue;
+                    placed = true;
+                    break;
+                }
+                const priority: u8 = if (placed)
+                    (if (img.metadata.transient) 2 else 3)
+                else if (img.metadata.transient) 0 else 1;
+                if (best) |current| {
+                    if (current.priority < priority or
+                        (current.priority == priority and
+                            (current.age < img.transmission or
+                                (current.age == img.transmission and current.id < img.id)))) continue;
+                }
+                best = .{ .id = img.id, .age = img.transmission, .priority = priority };
+            }
+            return if (best) |result| result.id else null;
+        }
+    };
+
+    for (0..768) |_| {
+        const id = random.intRangeAtMost(u32, 1, image_count);
+        const pid = random.uintLessThan(u32, 6);
+        switch (random.uintLessThan(u8, 8)) {
+            0, 1 => {
+                const target = if (random.boolean()) id else storage.nextImageId(.explicit);
+                if (target <= image_count) {
+                    const pixels = try alloc.dupe(u8, &.{ 1, 2, 3, 255 });
+                    errdefer alloc.free(pixels);
+                    try storage.addImage(io, alloc, screen, .{
+                        .id = target,
+                        .number = random.uintLessThan(u32, number_count),
+                        .metadata = .{ .transient = random.boolean() },
+                        .width = 1,
+                        .height = 1,
+                        .format = .rgba,
+                        .data = .{ .complete = pixels },
+                    });
+                }
+            },
+            2, 3 => if (storage.images.contains(id)) {
+                const Loc = ImageStorage.Placement.Location;
+                const loc: Loc = switch (random.uintLessThan(u8, 3)) {
+                    0 => .virtual,
+                    1 => .{ .pin = try trackPin(&t, .{
+                        .x = random.uintLessThan(size.CellCountInt, t.cols),
+                        .y = random.uintLessThan(size.CellCountInt, t.rows),
+                    }) },
+                    else => relative: {
+                        const child: ?ImageStorage.PlacementKey = if (pid == 0) null else .{
+                            .image_id = id,
+                            .placement_id = .{ .tag = .external, .id = pid },
+                        };
+                        const parent = storage.resolveParent(
+                            child,
+                            random.intRangeAtMost(u32, 1, image_count),
+                            0,
+                        ) catch break :relative .virtual;
+                        break :relative .{ .relative = .{ .parent = parent } };
+                    },
+                };
+                const placement: ImageStorage.Placement = .{ .location = loc };
+                errdefer placement.deinit(screen);
+                try storage.addPlacement(io, alloc, screen, id, pid, placement);
+            },
+            4 => storage.delete(io, alloc, &t, .{ .id = .{
+                .image_id = id,
+                .placement_id = pid,
+                .delete = random.boolean(),
+            } }),
+            5 => storage.delete(io, alloc, &t, .{ .newest = .{
+                .image_number = random.intRangeAtMost(u32, 1, number_count - 1),
+                .placement_id = pid,
+                .delete = random.boolean(),
+            } }),
+            6 => {
+                try t.scrollUp(1);
+                var placements = storage.placements.valueIterator();
+                while (placements.next()) |placement| {
+                    if (placement.location == .pin and random.boolean()) {
+                        screen.pages.markPinGarbage(placement.location.pin);
+                    }
+                }
+                storage.reapGarbagePlacements(io, screen);
+                const generation = storage.generation;
+                storage.reapGarbagePlacements(io, screen);
+                try testing.expectEqual(generation, storage.generation);
+                placements = storage.placements.valueIterator();
+                while (placements.next()) |placement| {
+                    if (placement.location == .pin) try testing.expect(!placement.location.pin.garbage);
+                    if (placement.location == .relative) {
+                        try testing.expect(storage.placements.contains(placement.location.relative.parent));
+                    }
+                }
+            },
+            7 => {
+                const exclude: ?u32 = if (random.boolean()) id else null;
+                if (Oracle.victim(&storage, exclude)) |victim| {
+                    try testing.expect(storage.evictImageExcept(io, alloc, screen, 4, exclude));
+                    try testing.expect(!storage.images.contains(victim));
+                }
+            },
+            else => unreachable,
+        }
+
+        var first_free: u32 = 1;
+        while (storage.images.contains(first_free)) : (first_free += 1) {}
+        try testing.expectEqual(first_free, storage.nextImageId(.explicit));
+        try testing.expectEqual(storage.images.count() * 4, storage.total_bytes);
+        try testing.expectEqual(Oracle.victim(&storage, null), storage.evictionCandidate(null));
+        try testing.expectEqual(Oracle.victim(&storage, id), storage.evictionCandidate(id));
+
+        var newest: [number_count]?Image = @splat(null);
+        var image_it = storage.images.iterator();
+        while (image_it.next()) |entry| {
+            const img = entry.value_ptr;
+            if (newest[img.number] == null or newest[img.number].?.transmission < img.transmission) {
+                newest[img.number] = img.*;
+            }
+            var count: usize = 0;
+            var preferred: ?ImageStorage.PlacementId = null;
+            var virtual: ?ImageStorage.PlacementId = null;
+            var placements = storage.placements.iterator();
+            while (placements.next()) |p| {
+                if (p.key_ptr.image_id != img.id) continue;
+                count += 1;
+                const placement_id = p.key_ptr.placement_id;
+                if (preferred == null or placement_id.preferredOver(preferred.?)) {
+                    preferred = placement_id;
+                }
+                if (p.value_ptr.location == .virtual and
+                    (virtual == null or placement_id.preferredOver(virtual.?)))
+                {
+                    virtual = placement_id;
+                }
+            }
+            try testing.expectEqual(count, @as(usize, img.metadata.placement_count));
+            if (preferred) |expected| {
+                var depth: usize = 1;
+                var key: ImageStorage.PlacementKey = .{
+                    .image_id = img.id,
+                    .placement_id = expected,
+                };
+                while (storage.placements.getPtr(key)) |p| {
+                    if (p.location != .relative) break;
+                    key = p.location.relative.parent;
+                    depth += 1;
+                }
+                if (depth > ImageStorage.parent_chain_limit) {
+                    try testing.expectError(error.TooDeep, storage.resolveParent(null, img.id, 0));
+                } else {
+                    const actual = try storage.resolveParent(null, img.id, 0);
+                    try testing.expectEqual(expected, actual.placement_id);
+                }
+            } else {
+                try testing.expectError(
+                    error.ParentPlacementNotFound,
+                    storage.resolveParent(null, img.id, 0),
+                );
+            }
+            const target = storage.placeholderTarget(img.id, 0);
+            try testing.expectEqual(virtual, if (target) |p| p.key.placement_id else null);
+        }
+
+        for (newest, 0..) |expected, number| {
+            const actual = storage.imageByNumber(@intCast(number));
+            try testing.expectEqual(
+                if (expected) |img| @as(?u32, img.id) else null,
+                if (actual) |img| img.id else null,
+            );
+        }
+    }
+}
+
+test "storage: eviction defers orphan reclassification until the batch ends" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var t = try terminal.Terminal.init(io, alloc, .{ .rows = 3, .cols = 3 });
+    defer t.deinit(alloc);
+    const screen = t.screens.active;
+    var storage: ImageStorage = .{};
+    defer storage.deinit(alloc, screen);
+
+    for ([_]u32{ 1, 3, 2 }) |id| {
+        const pixels = try alloc.dupe(u8, &.{ 1, 2, 3, 255 });
+        errdefer alloc.free(pixels);
+        try storage.addImage(io, alloc, screen, .{
+            .id = id,
+            .metadata = .{ .transient = id == 1 },
+            .data = .{ .complete = pixels },
+        });
+    }
+    for ([_]u32{ 1, 3 }) |id| {
+        try storage.addPlacement(io, alloc, screen, id, 1, .{ .location = .virtual });
+    }
+    try storage.addPlacement(io, alloc, screen, 2, 1, .{
+        .location = .{ .relative = .{ .parent = .{
+            .image_id = 1,
+            .placement_id = .{ .tag = .external, .id = 1 },
+        } } },
+    });
+
+    storage.setLimit(io, alloc, screen, 4);
+    try testing.expect(storage.imageById(1) == null);
+    try testing.expect(storage.imageById(3) == null);
+    try testing.expectEqual(@as(usize, 4), storage.total_bytes);
+    try testing.expectEqual(@as(usize, 0), storage.placements.count());
+    try testing.expectEqual(@as(?u32, 2), storage.evictionCandidate(null));
+}
+
+test "storage: simultaneous animation stamps follow image-map iteration order" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var t = try terminal.Terminal.init(io, alloc, .{ .rows = 3, .cols = 3 });
+    defer t.deinit(alloc);
+    const screen = t.screens.active;
+    var storage: ImageStorage = .{};
+    defer storage.deinit(alloc, screen);
+
+    for ([_]u32{ 71, 5, 9 }) |id| {
+        try storage.addImage(io, alloc, screen, .{ .id = id });
+        try storage.addPlacement(io, alloc, screen, id, 1, .{ .location = .virtual });
+        try storage.reserveAnimationSlot(alloc);
+        const anim = try alloc.create(animation.Animation);
+        anim.* = .{ .state = .running };
+        storage.attachAnimation(storage.images.getPtr(id).?, anim);
+        try anim.appendFrame(alloc, .{ .data = &.{}, .gap_ms = 10 });
+        storage.refreshAnimation(storage.images.getPtr(id).?);
+    }
+
+    // Grow the image map after registering the animations.
+    for (100..164) |id| try storage.addImage(io, alloc, screen, .{ .id = @intCast(id) });
+    const before = storage.generation;
+    try testing.expectEqual(@as(?u64, 10), storage.animationTick(io, 0));
+    var previous = before;
+    var images = storage.images.iterator();
+    while (images.next()) |entry| {
+        const img = entry.value_ptr;
+        if (img.animation != null) {
+            try testing.expect(img.generation > previous);
+            previous = img.generation;
+        } else {
+            try testing.expect(img.generation <= before);
+        }
+    }
+    try testing.expectEqual(storage.generation, previous);
 }
 
 test "storage: animation tick exhausts loop budget" {
@@ -5266,8 +5790,9 @@ test "storage: animation tick exhausts loop budget" {
         .root_gap_ms = 10,
         .max_loops = 1,
     };
-    s.images.getPtr(1).?.animation = anim;
-    try anim.frames.append(alloc, .{
+    try s.reserveAnimationSlot(alloc);
+    s.attachAnimation(s.images.getPtr(1).?, anim);
+    try anim.appendFrame(alloc, .{
         .data = try alloc.dupe(u8, &.{ 0, 0, 255, 255 }),
         .gap_ms = 40,
     });
@@ -5309,8 +5834,9 @@ test "storage: animation tick ignores ineligible animations" {
     });
     const anim = try alloc.create(animation.Animation);
     anim.* = .{};
-    s.images.getPtr(1).?.animation = anim;
-    try anim.frames.append(alloc, .{
+    try s.reserveAnimationSlot(alloc);
+    s.attachAnimation(s.images.getPtr(1).?, anim);
+    try anim.appendFrame(alloc, .{
         .data = try alloc.dupe(u8, &.{ 0, 0, 255, 255 }),
         .gap_ms = 40,
     });
@@ -5324,7 +5850,8 @@ test "storage: animation tick ignores ineligible animations" {
     // An all-gapless animation can never advance either. The real
     // a=a command calls markMutated, so we do the same by hand.
     anim.state = .running;
-    anim.frames.items[0].gap_ms = 0;
+    anim.setGapAt(1, 0);
+    s.refreshAnimation(s.images.getPtr(1).?);
     s.markMutated(io);
     try testing.expect(s.animationTick(io, 0) == null);
     try testing.expectEqual(@as(u32, 0), anim.current_index);
@@ -5353,8 +5880,9 @@ test "storage: animation tick skips the walk while idle" {
     });
     const anim = try alloc.create(animation.Animation);
     anim.* = .{};
-    s.images.getPtr(1).?.animation = anim;
-    try anim.frames.append(alloc, .{
+    try s.reserveAnimationSlot(alloc);
+    s.attachAnimation(s.images.getPtr(1).?, anim);
+    try anim.appendFrame(alloc, .{
         .data = try alloc.dupe(u8, &.{ 0, 0, 255, 255 }),
         .gap_ms = 40,
     });
@@ -5374,6 +5902,7 @@ test "storage: animation tick skips the walk while idle" {
     try testing.expectEqual(@as(u32, 0), anim.current_index);
 
     // Once the change is recorded, the tick looks again and plays.
+    s.refreshAnimation(s.images.getPtr(1).?);
     s.markMutated(io);
     try testing.expectEqual(@as(?u64, 40), s.animationTick(io, 20));
     try testing.expectEqual(@as(u32, 1), anim.current_index);
@@ -5407,8 +5936,9 @@ test "storage: animation tick re-anchors a restarted clock" {
         .current_index = 1,
         .frame_shown_at_ms = 1000,
     };
-    s.images.getPtr(1).?.animation = anim;
-    try anim.frames.append(alloc, .{
+    try s.reserveAnimationSlot(alloc);
+    s.attachAnimation(s.images.getPtr(1).?, anim);
+    try anim.appendFrame(alloc, .{
         .data = try alloc.dupe(u8, &.{ 0, 0, 255, 255 }),
         .gap_ms = 40,
     });

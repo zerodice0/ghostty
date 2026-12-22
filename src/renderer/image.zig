@@ -1345,8 +1345,9 @@ test "kitty renderer uploads the current animation frame" {
     const img = storage.images.getPtr(1).?;
     const anim = try alloc.create(terminal.kitty.graphics.Animation);
     anim.* = .{};
-    img.animation = anim;
-    try anim.frames.append(alloc, .{
+    try storage.reserveAnimationSlot(alloc);
+    storage.attachAnimation(img, anim);
+    try anim.appendFrame(alloc, .{
         .data = try alloc.dupe(u8, &.{ 0, 0, 255, 255 }),
         .gap_ms = 40,
     });

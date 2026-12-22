@@ -639,10 +639,11 @@ fn completeAnimationFrame(
         return result;
     };
 
-    const anim = ensureAnimation(alloc, img) catch |err| {
+    const anim = ensureAnimation(storage, alloc, img) catch |err| {
         encodeError(&result, err);
         return result;
     };
+    defer storage.refreshAnimation(img);
 
     // Resolve the frame number: r in 1..count edits that existing
     // frame, anything else (including omitted) creates a new frame
@@ -712,7 +713,7 @@ fn completeAnimationFrame(
             f.composition_mode,
         );
 
-        anim.frames.append(alloc, .{
+        anim.appendFrame(alloc, .{
             .data = canvas,
             .gap_ms = gap,
         }) catch {
@@ -806,10 +807,11 @@ fn controlAnimation(
         return result;
     };
 
-    const anim = ensureAnimation(alloc, img) catch |err| {
+    const anim = ensureAnimation(storage, alloc, img) catch |err| {
         encodeError(&result, err);
         return result;
     };
+    defer storage.refreshAnimation(img);
 
     // The keys below are applied independently and in the same order as Kitty.
 
@@ -978,13 +980,15 @@ fn composeAnimation(
 
 /// Get or lazily create the animation state for an image.
 fn ensureAnimation(
+    storage: *ImageStorage,
     alloc: Allocator,
     img: *Image,
 ) Allocator.Error!*animation.Animation {
     if (img.animation) |anim| return anim;
+    try storage.reserveAnimationSlot(alloc);
     const anim = try alloc.create(animation.Animation);
     anim.* = .{};
-    img.animation = anim;
+    storage.attachAnimation(img, anim);
     return anim;
 }
 
@@ -3159,7 +3163,7 @@ test "kittygfx relative placement with pruned parent is ENOPARENT" {
         .image_id = 1,
         .placement_id = .{ .tag = .external, .id = 1 },
     }).?;
-    parent.location.pin.garbage = true;
+    t.screens.active.pages.markPinGarbage(parent.location.pin);
 
     {
         const cmd = try command.Parser.parseString(alloc, "a=p,i=1,p=2,P=1,Q=1");

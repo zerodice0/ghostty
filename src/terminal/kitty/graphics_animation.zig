@@ -37,6 +37,14 @@ pub const Animation = struct {
     /// image's base data and is not stored here.
     frames: std.ArrayList(Frame) = .empty,
 
+    /// Aggregates for `frames`, excluding the root frame.
+    pending_frames: usize = 0,
+    frame_gap_ms: u64 = 0,
+    frame_bytes: usize = 0,
+
+    /// The index of this image in its storage's active animation list.
+    active_index: ?usize = null,
+
     /// The gap of the root frame in milliseconds. Zero means gapless:
     /// the frame is skipped during playback. Kitty creates the root
     /// frame with a zero gap; the client gives it one with a=a,r=1,z=N.
@@ -122,6 +130,32 @@ pub const Animation = struct {
         self.frames.deinit(alloc);
     }
 
+    pub fn appendFrame(self: *Animation, alloc: Allocator, frame: Frame) Allocator.Error!void {
+        const bytes = std.math.add(usize, self.frame_bytes, frame.storageSize()) catch
+            return error.OutOfMemory;
+        try self.frames.append(alloc, frame);
+        self.pending_frames += @intFromBool(frame.isPending());
+        self.frame_gap_ms += frame.gap_ms;
+        self.frame_bytes = bytes;
+    }
+
+    pub fn removeFrame(self: *Animation, index: usize) Frame {
+        const frame = self.frames.orderedRemove(index);
+        self.pending_frames -= @intFromBool(frame.isPending());
+        self.frame_gap_ms -= frame.gap_ms;
+        self.frame_bytes -= frame.storageSize();
+        return frame;
+    }
+
+    /// Attach pixels to an existing pending frame without changing its size.
+    pub fn completeFrame(self: *Animation, index: usize, data: []u8) bool {
+        const frame = &self.frames.items[index];
+        if (!frame.isPending() or frame.pending_len != data.len) return false;
+        frame.* = .{ .data = data, .gap_ms = frame.gap_ms };
+        self.pending_frames -= 1;
+        return true;
+    }
+
     /// The total number of frames including the root frame.
     pub fn frameCount(self: *const Animation) u32 {
         return @intCast(self.frames.items.len + 1);
@@ -138,7 +172,9 @@ pub const Animation = struct {
         if (index == 0) {
             self.root_gap_ms = gap_ms;
         } else {
-            self.frames.items[index - 1].gap_ms = gap_ms;
+            const frame = &self.frames.items[index - 1];
+            self.frame_gap_ms = self.frame_gap_ms - frame.gap_ms + gap_ms;
+            frame.gap_ms = gap_ms;
         }
     }
 
@@ -147,27 +183,20 @@ pub const Animation = struct {
     /// guard that keeps the gapless-skip loop in animationTick from
     /// spinning forever, exactly like Kitty's animation_duration.
     pub fn durationMs(self: *const Animation) u64 {
-        var total: u64 = self.root_gap_ms;
-        for (self.frames.items) |frame| total += frame.gap_ms;
-        return total;
+        return self.root_gap_ms + self.frame_gap_ms;
     }
 
     /// Bytes of frame data held by this animation, counted against
     /// the image storage limit. Pending frames count at their full size.
     pub fn frameBytes(self: *const Animation) usize {
-        var total: usize = 0;
-        for (self.frames.items) |frame| total += frame.storageSize();
-        return total;
+        return self.frame_bytes;
     }
 
     /// Returns true if any frame's pixels have not arrived yet. An
     /// animation with pending frames does not play until they all
     /// arrive, the same as an image whose own pixels are pending.
     pub fn hasPendingFrames(self: *const Animation) bool {
-        for (self.frames.items) |frame| {
-            if (frame.isPending()) return true;
-        }
-        return false;
+        return self.pending_frames != 0;
     }
 };
 
@@ -177,7 +206,7 @@ test "animation gap helpers" {
 
     var anim: Animation = .{};
     defer anim.deinit(alloc);
-    try anim.frames.append(alloc, .{
+    try anim.appendFrame(alloc, .{
         .data = try alloc.alloc(u8, 4),
         .gap_ms = 100,
     });
@@ -192,4 +221,62 @@ test "animation gap helpers" {
     anim.setGapAt(1, 60);
     try testing.expectEqual(@as(u64, 100), anim.durationMs());
     try testing.expectEqual(@as(u32, 40), anim.root_gap_ms);
+}
+
+test "animation aggregates match linear scans after frame mutations" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var random_state = std.Random.DefaultPrng.init(0x414e_494d);
+    const random = random_state.random();
+
+    var anim: Animation = .{};
+    defer anim.deinit(alloc);
+
+    for (0..384) |_| {
+        switch (random.uintLessThan(u8, 5)) {
+            0, 1 => {
+                const len = random.intRangeAtMost(usize, 1, 16);
+                const gap = random.uintLessThan(u32, 100);
+                if (random.boolean()) {
+                    try anim.appendFrame(alloc, .{ .data = &.{}, .pending_len = len, .gap_ms = gap });
+                } else {
+                    const pixels = try alloc.alloc(u8, len);
+                    errdefer alloc.free(pixels);
+                    try anim.appendFrame(alloc, .{ .data = pixels, .gap_ms = gap });
+                }
+            },
+            2 => {
+                const index = random.uintLessThan(u32, anim.frameCount());
+                anim.setGapAt(index, random.uintLessThan(u32, 100));
+            },
+            3 => if (anim.frames.items.len > 0) {
+                const index = random.uintLessThan(usize, anim.frames.items.len);
+                alloc.free(anim.removeFrame(index).data);
+            },
+            4 => if (anim.frames.items.len > 0) {
+                const index = random.uintLessThan(usize, anim.frames.items.len);
+                const frame = anim.frames.items[index];
+                if (frame.isPending()) {
+                    const pixels = try alloc.alloc(u8, frame.pending_len);
+                    if (!anim.completeFrame(index, pixels)) {
+                        alloc.free(pixels);
+                        return error.TestUnexpectedResult;
+                    }
+                }
+            },
+            else => unreachable,
+        }
+
+        var gaps: u64 = anim.root_gap_ms;
+        var bytes: usize = 0;
+        var pending = false;
+        for (anim.frames.items) |frame| {
+            gaps += frame.gap_ms;
+            bytes += if (frame.isPending()) frame.pending_len else frame.data.len;
+            pending = pending or frame.isPending();
+        }
+        try testing.expectEqual(gaps, anim.durationMs());
+        try testing.expectEqual(bytes, anim.frameBytes());
+        try testing.expectEqual(pending, anim.hasPendingFrames());
+    }
 }
