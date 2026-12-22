@@ -847,7 +847,7 @@ pub const Handler = struct {
             },
 
             .dcs_hook => try self.dcsHook(value),
-            .dcs_put => try self.dcsPut(value),
+            .dcs_put => try self.dcsPut(value.bytes),
             .dcs_unhook => try self.dcsUnhook(),
 
             // Have no terminal-modifying effect
@@ -871,10 +871,13 @@ pub const Handler = struct {
         try self.dcsCommand(&cmd);
     }
 
-    fn dcsPut(self: *Handler, value: u8) !void {
-        var cmd = self.dcs_handler.put(value) orelse return;
-        defer cmd.deinit();
-        try self.dcsCommand(&cmd);
+    fn dcsPut(self: *Handler, bytes: []const u8) !void {
+        var rest = bytes;
+        while (self.dcs_handler.put(&rest)) |command| {
+            var cmd = command;
+            defer cmd.deinit();
+            try self.dcsCommand(&cmd);
+        }
     }
 
     fn dcsUnhook(self: *Handler) !void {

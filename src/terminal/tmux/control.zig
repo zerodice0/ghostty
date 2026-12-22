@@ -23,6 +23,9 @@ pub const Parser = struct {
     /// The buffer used to store in-progress notifications, output, etc.
     buffer: std.Io.Writer.Allocating,
 
+    /// In block state, the start of the current line in the buffer.
+    line_start: usize = 0,
+
     /// The maximum size in bytes of the buffer. This is used to limit
     /// memory usage. If the buffer exceeds this size, the client will
     /// enter a broken state (the control mode session will be forcibly
@@ -56,96 +59,70 @@ pub const Parser = struct {
         self.buffer.deinit();
     }
 
-    // Handle a byte of input.
-    //
-    // If we reach our byte limit this will return OutOfMemory. It only
-    // does this on the first time we exceed the limit; subsequent calls
-    // will return null as we drop all input in a broken state.
-    pub fn put(self: *Parser, byte: u8) Allocator.Error!?Notification {
-        // If we're in a broken state, just do nothing.
-        //
-        // We have to do this check here before we check the buffer, because if
-        // we're in a broken state then we'd have already deinited the buffer.
-        if (self.state == .broken) return null;
-
-        switch (self.state) {
-            // Drop because we're in a broken state.
-            .broken => return null,
-
-            // Waiting for a notification so if the byte is not '%' then
-            // we're in a broken state. Control mode output should always
-            // be wrapped in '%begin/%end' orelse we expect a notification.
-            // Return an exit notification.
-            .idle => if (byte != '%') {
-                self.broken();
-                return .{ .exit = {} };
-            } else {
-                self.buffer.clearRetainingCapacity();
-                self.state = .notification;
-            },
-
-            // If we're in a notification and its not a newline then
-            // we accumulate. If it is a newline then we have a
-            // complete notification we need to parse.
-            .notification => if (byte == '\n') {
-                // We have a complete notification, parse it.
-                return self.parseNotification() catch {
-                    // If parsing failed, then we do not mark the state
-                    // as broken because we may be able to continue parsing
-                    // other types of notifications.
-                    //
-                    // In the future we may want to emit a notification
-                    // here about unknown or unsupported notifications.
+    /// Consume input until exhausted or a notification is ready.
+    /// A notification may borrow the buffer until the next call.
+    /// Exceeding the byte limit returns OutOfMemory and drops future input.
+    pub fn put(self: *Parser, input: *[]const u8) Allocator.Error!?Notification {
+        while (input.*.len > 0) {
+            const bytes = input.*;
+            switch (self.state) {
+                .broken => {
+                    input.* = &.{};
                     return null;
-                };
-            },
-
-            // If we're in a block then we accumulate until we see a newline
-            // and then we check to see if that line ended the block.
-            .block => if (byte == '\n') {
-                const written = self.buffer.written();
-                const idx = if (std.mem.lastIndexOfScalar(
-                    u8,
-                    written,
-                    '\n',
-                )) |v| v + 1 else 0;
-                const line = written[idx..];
-
-                if (parseBlockTerminator(line)) |terminator| {
-                    const output = std.mem.trimEnd(
-                        u8,
-                        written[0..idx],
-                        "\r\n",
-                    );
-
-                    // Important: do not clear buffer since the notification
-                    // contains it.
-                    self.state = .idle;
-                    switch (terminator) {
-                        .end => return .{ .block_end = output },
-                        .err => {
-                            log.warn("tmux control mode error={s}", .{output});
-                            return .{ .block_err = output };
-                        },
+                },
+                .idle => {
+                    if (bytes[0] != '%') {
+                        input.* = bytes[1..];
+                        self.broken();
+                        return .{ .exit = {} };
                     }
+                    self.buffer.clearRetainingCapacity();
+                    self.state = .notification;
+                },
+                .notification, .block => {},
+            }
+
+            const end = std.mem.findScalar(u8, bytes, '\n') orelse bytes.len;
+            try self.append(bytes[0..end]);
+            input.* = bytes[end..];
+            if (end == bytes.len) return null;
+
+            if (self.state == .notification) {
+                input.* = bytes[end + 1 ..];
+                if (self.parseNotification() catch null) |notification| return notification;
+                continue;
+            }
+
+            const written = self.buffer.written();
+            if (parseBlockTerminator(written[self.line_start..])) |terminator| {
+                const output = std.mem.trimEnd(u8, written[0..self.line_start], "\r\n");
+                input.* = bytes[end + 1 ..];
+                self.state = .idle;
+                switch (terminator) {
+                    .end => return .{ .block_end = output },
+                    .err => {
+                        log.warn("tmux control mode error={s}", .{output});
+                        return .{ .block_err = output };
+                    },
                 }
+            }
 
-                // Didn't end the block, continue accumulating.
-            },
+            try self.append(bytes[end..][0..1]);
+            self.line_start = self.buffer.written().len;
+            input.* = bytes[end + 1 ..];
         }
+        return null;
+    }
 
-        // Only enforce the limit on bytes we actually store, so a line
-        // filling the buffer exactly can still be terminated.
-        if (self.buffer.written().len >= self.max_bytes) {
+    fn append(self: *Parser, bytes: []const u8) Allocator.Error!void {
+        // Only stored bytes count toward the limit; the terminating
+        // newline may arrive with a full buffer.
+        if (bytes.len > self.max_bytes -| self.buffer.written().len) {
             self.broken();
             return error.OutOfMemory;
         }
 
-        self.buffer.writer.writeByte(byte) catch |err| switch (err) {
-            error.WriteFailed => return error.OutOfMemory,
-        };
-
-        return null;
+        self.buffer.writer.writeAll(bytes) catch return error.OutOfMemory;
     }
 
     const ParseError = error{RegexError};
@@ -160,15 +137,18 @@ pub const Parser = struct {
             line = line[0 .. line.len - 1];
         }
 
-        var fields = std.mem.tokenizeScalar(u8, line, ' ');
-        const cmd = fields.next() orelse return null;
-        const terminator: BlockTerminator = if (std.mem.eql(u8, cmd, "%end"))
+        line = std.mem.trimStart(u8, line, " ");
+        const terminator: BlockTerminator = if (std.mem.startsWith(u8, line, "%end "))
             .end
-        else if (std.mem.eql(u8, cmd, "%error"))
+        else if (std.mem.startsWith(u8, line, "%error "))
             .err
         else
             return null;
 
+        var fields = std.mem.tokenizeScalar(u8, line[switch (terminator) {
+            .end => "%end ".len,
+            .err => "%error ".len,
+        }..], ' ');
         const time = fields.next() orelse return null;
         const command_id = fields.next() orelse return null;
         const flags = fields.next() orelse return null;
@@ -210,6 +190,7 @@ pub const Parser = struct {
             // Move to block state because we expect a corresponding end/error
             // and want to accumulate the data.
             self.state = .block;
+            self.line_start = 0;
             self.buffer.clearRetainingCapacity();
             return null;
         } else if (std.mem.eql(u8, cmd, "%output")) cmd: {
@@ -670,15 +651,22 @@ pub const Notification = union(enum) {
     }
 };
 
+fn putTest(c: *Parser, input: []const u8) !?Notification {
+    var rest = input;
+    const notification = try c.put(&rest);
+    try std.testing.expectEqual(0, rest.len);
+    return notification;
+}
+
 test "tmux begin/end empty" {
     const testing = std.testing;
     const alloc = testing.allocator;
 
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
-    for ("%begin 1578922740 269 1\n") |byte| try testing.expect(try c.put(byte) == null);
-    for ("%end 1578922740 269 1") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%begin 1578922740 269 1\n") == null);
+    try testing.expect(try putTest(&c, "%end 1578922740 269 1") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .block_end);
     try testing.expectEqualStrings("", n.block_end);
 }
@@ -689,9 +677,9 @@ test "tmux begin/error empty" {
 
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
-    for ("%begin 1578922740 269 1\n") |byte| try testing.expect(try c.put(byte) == null);
-    for ("%error 1578922740 269 1") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%begin 1578922740 269 1\n") == null);
+    try testing.expect(try putTest(&c, "%error 1578922740 269 1") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .block_err);
     try testing.expectEqualStrings("", n.block_err);
 }
@@ -707,8 +695,8 @@ test "tmux notification exactly max_bytes" {
     // Twice, because the second '%' arrives while the buffer is still
     // full from the first notification.
     for (0..2) |_| {
-        for (line) |byte| try testing.expect(try c.put(byte) == null);
-        const n = (try c.put('\n')).?;
+        try testing.expect(try putTest(&c, line) == null);
+        const n = (try putTest(&c, "\n")).?;
         try testing.expect(n == .sessions_changed);
     }
 }
@@ -720,9 +708,9 @@ test "tmux block terminator exactly max_bytes" {
     const block = "hello\n%end 1578922740 269 1";
     var c: Parser = .{ .buffer = .init(alloc), .max_bytes = block.len };
     defer c.deinit();
-    for ("%begin 1578922740 269 1\n") |byte| try testing.expect(try c.put(byte) == null);
-    for (block) |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%begin 1578922740 269 1\n") == null);
+    try testing.expect(try putTest(&c, block) == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .block_end);
     try testing.expectEqualStrings("hello", n.block_end);
 }
@@ -734,9 +722,87 @@ test "tmux exceeding max_bytes" {
     const line = "%sessions-changed";
     var c: Parser = .{ .buffer = .init(alloc), .max_bytes = line.len - 1 };
     defer c.deinit();
-    for (line[0 .. line.len - 1]) |byte| try testing.expect(try c.put(byte) == null);
-    try testing.expectError(error.OutOfMemory, c.put(line[line.len - 1]));
-    try testing.expect(try c.put('\n') == null);
+    try testing.expect(try putTest(&c, line[0 .. line.len - 1]) == null);
+    try testing.expectError(error.OutOfMemory, putTest(&c, line[line.len - 1 ..]));
+    try testing.expect(try putTest(&c, "\n") == null);
+}
+
+test "tmux bulk input matches bytewise parsing across random splits" {
+    const testing = std.testing;
+    const Oracle = struct {
+        fn put(c: *Parser, byte: u8) !?Notification {
+            switch (c.state) {
+                .broken => return null,
+                .idle => {
+                    if (byte != '%') {
+                        c.broken();
+                        return .exit;
+                    }
+                    c.buffer.clearRetainingCapacity();
+                    c.state = .notification;
+                },
+                .notification => if (byte == '\n') return c.parseNotification() catch null,
+                .block => if (byte == '\n') {
+                    const written = c.buffer.written();
+                    const start = if (std.mem.findScalarLast(u8, written, '\n')) |i| i + 1 else 0;
+                    if (Parser.parseBlockTerminator(written[start..])) |terminator| {
+                        const data = std.mem.trimEnd(u8, written[0..start], "\r\n");
+                        c.state = .idle;
+                        return switch (terminator) {
+                            .end => .{ .block_end = data },
+                            .err => .{ .block_err = data },
+                        };
+                    }
+                },
+            }
+            if (c.buffer.written().len >= c.max_bytes) {
+                c.broken();
+                return error.OutOfMemory;
+            }
+            try c.buffer.writer.writeByte(byte);
+            return null;
+        }
+
+        fn compare(scalar: *Parser, bulk: *Parser, bytes: []const u8) !void {
+            var rest = bytes;
+            for (bytes, 0..) |byte, i| {
+                if (try put(scalar, byte)) |expected| {
+                    const actual = (try bulk.put(&rest)).?;
+                    try testing.expectEqualDeep(expected, actual);
+                    try testing.expectEqual(bytes.len - i - 1, rest.len);
+                }
+            }
+            try testing.expect(try bulk.put(&rest) == null);
+            try testing.expectEqual(0, rest.len);
+            try testing.expectEqual(scalar.state, bulk.state);
+            if (scalar.state != .broken) {
+                try testing.expectEqualSlices(u8, scalar.buffer.written(), bulk.buffer.written());
+            }
+        }
+    };
+
+    const input = "%begin 1 1 0\r\n" ++
+        @as([25 * "plain payload ".len]u8, @bitCast(@as([25]["plain payload ".len]u8, @splat("plain payload ".*)))) ++ "\r\n" ++
+        "%end 1 1 0 trailing\r\n\n" ++
+        "  %end  1 1 0 \r\n" ++
+        "%output %42 a\xc3\x9c\xffb\r\n" ++
+        "%sessions-changed\n" ++
+        "%begin 2 2 0\nunterminated";
+    var prng = std.Random.DefaultPrng.init(0xdc5);
+    const random = prng.random();
+    for (0..48) |i| {
+        var scalar: Parser = .{ .buffer = .init(testing.allocator) };
+        defer scalar.deinit();
+        var bulk: Parser = .{ .buffer = .init(testing.allocator) };
+        defer bulk.deinit();
+
+        var rest: []const u8 = input;
+        while (rest.len > 0) {
+            const len = if (i == 0) rest.len else @min(rest.len, random.intRangeAtMost(usize, 1, 64));
+            try Oracle.compare(&scalar, &bulk, rest[0..len]);
+            rest = rest[len..];
+        }
+    }
 }
 
 test "tmux begin/end data" {
@@ -745,10 +811,10 @@ test "tmux begin/end data" {
 
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
-    for ("%begin 1578922740 269 1\n") |byte| try testing.expect(try c.put(byte) == null);
-    for ("hello\nworld\n") |byte| try testing.expect(try c.put(byte) == null);
-    for ("%end 1578922740 269 1") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%begin 1578922740 269 1\n") == null);
+    try testing.expect(try putTest(&c, "hello\nworld\n") == null);
+    try testing.expect(try putTest(&c, "%end 1578922740 269 1") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .block_end);
     try testing.expectEqualStrings("hello\nworld", n.block_end);
 }
@@ -759,11 +825,11 @@ test "tmux block payload may start with %end" {
 
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
-    for ("%begin 1 1 1\n") |byte| try testing.expect(try c.put(byte) == null);
-    for ("%end not really\n") |byte| try testing.expect(try c.put(byte) == null);
-    for ("hello\n") |byte| try testing.expect(try c.put(byte) == null);
-    for ("%end 1 1 1") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%begin 1 1 1\n") == null);
+    try testing.expect(try putTest(&c, "%end not really\n") == null);
+    try testing.expect(try putTest(&c, "hello\n") == null);
+    try testing.expect(try putTest(&c, "%end 1 1 1") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .block_end);
     try testing.expectEqualStrings("%end not really\nhello", n.block_end);
 }
@@ -774,11 +840,11 @@ test "tmux block payload may start with %error" {
 
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
-    for ("%begin 1 1 1\n") |byte| try testing.expect(try c.put(byte) == null);
-    for ("%error not really\n") |byte| try testing.expect(try c.put(byte) == null);
-    for ("hello\n") |byte| try testing.expect(try c.put(byte) == null);
-    for ("%end 1 1 1") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%begin 1 1 1\n") == null);
+    try testing.expect(try putTest(&c, "%error not really\n") == null);
+    try testing.expect(try putTest(&c, "hello\n") == null);
+    try testing.expect(try putTest(&c, "%end 1 1 1") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .block_end);
     try testing.expectEqualStrings("%error not really\nhello", n.block_end);
 }
@@ -789,11 +855,11 @@ test "tmux block may terminate with real %error after misleading payload" {
 
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
-    for ("%begin 1 1 1\n") |byte| try testing.expect(try c.put(byte) == null);
-    for ("%error not really\n") |byte| try testing.expect(try c.put(byte) == null);
-    for ("hello\n") |byte| try testing.expect(try c.put(byte) == null);
-    for ("%error 1 1 1") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%begin 1 1 1\n") == null);
+    try testing.expect(try putTest(&c, "%error not really\n") == null);
+    try testing.expect(try putTest(&c, "hello\n") == null);
+    try testing.expect(try putTest(&c, "%error 1 1 1") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .block_err);
     try testing.expectEqualStrings("%error not really\nhello", n.block_err);
 }
@@ -804,11 +870,11 @@ test "tmux block terminator requires exact token count" {
 
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
-    for ("%begin 1 1 1\n") |byte| try testing.expect(try c.put(byte) == null);
-    for ("%end 1 1 1 trailing\n") |byte| try testing.expect(try c.put(byte) == null);
-    for ("hello\n") |byte| try testing.expect(try c.put(byte) == null);
-    for ("%end 1 1 1") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%begin 1 1 1\n") == null);
+    try testing.expect(try putTest(&c, "%end 1 1 1 trailing\n") == null);
+    try testing.expect(try putTest(&c, "hello\n") == null);
+    try testing.expect(try putTest(&c, "%end 1 1 1") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .block_end);
     try testing.expectEqualStrings("%end 1 1 1 trailing\nhello", n.block_end);
 }
@@ -819,11 +885,11 @@ test "tmux block terminator requires numeric metadata" {
 
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
-    for ("%begin 1 1 1\n") |byte| try testing.expect(try c.put(byte) == null);
-    for ("%end foo bar baz\n") |byte| try testing.expect(try c.put(byte) == null);
-    for ("hello\n") |byte| try testing.expect(try c.put(byte) == null);
-    for ("%end 1 1 1") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%begin 1 1 1\n") == null);
+    try testing.expect(try putTest(&c, "%end foo bar baz\n") == null);
+    try testing.expect(try putTest(&c, "hello\n") == null);
+    try testing.expect(try putTest(&c, "%end 1 1 1") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .block_end);
     try testing.expectEqualStrings("%end foo bar baz\nhello", n.block_end);
 }
@@ -834,8 +900,8 @@ test "tmux output" {
 
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
-    for ("%output %42 foo bar baz") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%output %42 foo bar baz") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .output);
     try testing.expectEqual(42, n.output.pane_id);
     try testing.expectEqualStrings("foo bar baz", n.output.data);
@@ -849,8 +915,8 @@ test "tmux output with invalid UTF-8" {
     defer c.deinit();
     // tmux does not escape bytes at or above 0x80, so pane output reaches
     // us as whatever bytes the application wrote.
-    for ("%output %42 a\xff\xc3b") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%output %42 a\xff\xc3b") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .output);
     try testing.expectEqual(42, n.output.pane_id);
     try testing.expectEqualStrings("a\xff\xc3b", n.output.data);
@@ -862,8 +928,8 @@ test "tmux output with empty data" {
 
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
-    for ("%output %42 ") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%output %42 ") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .output);
     try testing.expectEqual(42, n.output.pane_id);
     try testing.expectEqualStrings("", n.output.data);
@@ -876,8 +942,8 @@ test "tmux output rejects an oversized id" {
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
     const line = "%output %1111111111111111111111 foo";
-    for (line) |byte| try testing.expect(try c.put(byte) == null);
-    try testing.expect(try c.put('\n') == null);
+    try testing.expect(try putTest(&c, line) == null);
+    try testing.expect(try putTest(&c, "\n") == null);
     try testing.expect(c.state == .idle);
 }
 
@@ -895,8 +961,8 @@ test "tmux output rejects malformed lines" {
         "%output %4x2 foo",
     };
     for (lines) |line| {
-        for (line) |byte| try testing.expect(try c.put(byte) == null);
-        try testing.expect(try c.put('\n') == null);
+        try testing.expect(try putTest(&c, line) == null);
+        try testing.expect(try putTest(&c, "\n") == null);
         try testing.expect(c.state == .idle);
     }
 }
@@ -907,8 +973,8 @@ test "tmux session-changed" {
 
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
-    for ("%session-changed $42 foo") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%session-changed $42 foo") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .session_changed);
     try testing.expectEqual(42, n.session_changed.id);
     try testing.expectEqualStrings("foo", n.session_changed.name);
@@ -920,8 +986,8 @@ test "tmux sessions-changed" {
 
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
-    for ("%sessions-changed") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%sessions-changed") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .sessions_changed);
 }
 
@@ -931,8 +997,8 @@ test "tmux sessions-changed carriage return" {
 
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
-    for ("%sessions-changed\r") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%sessions-changed\r") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .sessions_changed);
 }
 
@@ -942,8 +1008,8 @@ test "tmux layout-change" {
 
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
-    for ("%layout-change @2 1234x791,0,0{617x791,0,0,0,617x791,618,0,1} 1234x791,0,0{617x791,0,0,0,617x791,618,0,1} *-") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%layout-change @2 1234x791,0,0{617x791,0,0,0,617x791,618,0,1} 1234x791,0,0{617x791,0,0,0,617x791,618,0,1} *-") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .layout_change);
     try testing.expectEqual(2, n.layout_change.window_id);
     try testing.expectEqualStrings("1234x791,0,0{617x791,0,0,0,617x791,618,0,1}", n.layout_change.layout);
@@ -957,8 +1023,8 @@ test "tmux window-add" {
 
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
-    for ("%window-add @14") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%window-add @14") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .window_add);
     try testing.expectEqual(14, n.window_add.id);
 }
@@ -969,8 +1035,8 @@ test "tmux window-close" {
 
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
-    for ("%window-close @7") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%window-close @7") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .window_close);
     try testing.expectEqual(7, n.window_close.id);
 }
@@ -981,8 +1047,8 @@ test "tmux unlinked-window-close" {
 
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
-    for ("%unlinked-window-close @2") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%unlinked-window-close @2") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .window_close);
     try testing.expectEqual(2, n.window_close.id);
 }
@@ -994,8 +1060,8 @@ test "tmux window-close rejects an oversized id" {
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
     const line = "%window-close @1111111111111111111111";
-    for (line) |byte| try testing.expect(try c.put(byte) == null);
-    try testing.expect(try c.put('\n') == null);
+    try testing.expect(try putTest(&c, line) == null);
+    try testing.expect(try putTest(&c, "\n") == null);
     try testing.expect(c.state == .idle);
 }
 
@@ -1005,8 +1071,8 @@ test "tmux window-close rejects trailing junk" {
 
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
-    for ("%window-close @7 extra") |byte| try testing.expect(try c.put(byte) == null);
-    try testing.expect(try c.put('\n') == null);
+    try testing.expect(try putTest(&c, "%window-close @7 extra") == null);
+    try testing.expect(try putTest(&c, "\n") == null);
     try testing.expect(c.state == .idle);
 }
 
@@ -1016,8 +1082,8 @@ test "tmux window-renamed" {
 
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
-    for ("%window-renamed @42 bar") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%window-renamed @42 bar") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .window_renamed);
     try testing.expectEqual(42, n.window_renamed.id);
     try testing.expectEqualStrings("bar", n.window_renamed.name);
@@ -1029,8 +1095,8 @@ test "tmux window-pane-changed" {
 
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
-    for ("%window-pane-changed @42 %2") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%window-pane-changed @42 %2") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .window_pane_changed);
     try testing.expectEqual(42, n.window_pane_changed.window_id);
     try testing.expectEqual(2, n.window_pane_changed.pane_id);
@@ -1042,8 +1108,8 @@ test "tmux session-window-changed" {
 
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
-    for ("%session-window-changed $0 @3") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%session-window-changed $0 @3") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .session_window_changed);
     try testing.expectEqual(0, n.session_window_changed.session_id);
     try testing.expectEqual(3, n.session_window_changed.window_id);
@@ -1056,8 +1122,8 @@ test "tmux session-window-changed rejects an oversized id" {
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
     const line = "%session-window-changed $1 @1111111111111111111111";
-    for (line) |byte| try testing.expect(try c.put(byte) == null);
-    try testing.expect(try c.put('\n') == null);
+    try testing.expect(try putTest(&c, line) == null);
+    try testing.expect(try putTest(&c, "\n") == null);
     try testing.expect(c.state == .idle);
 }
 
@@ -1067,8 +1133,8 @@ test "tmux exit" {
 
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
-    for ("%exit") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%exit") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .exit);
     try testing.expect(c.state == .idle);
 }
@@ -1081,8 +1147,8 @@ test "tmux exit with reason" {
     defer c.deinit();
     // tmux reasons can contain spaces ("server exited"). The reason is
     // currently dropped; the notification is still an exit.
-    for ("%exit server exited") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%exit server exited") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .exit);
     try testing.expect(c.state == .idle);
 }
@@ -1093,8 +1159,8 @@ test "tmux client-detached" {
 
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
-    for ("%client-detached /dev/pts/1") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%client-detached /dev/pts/1") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .client_detached);
     try testing.expectEqualStrings("/dev/pts/1", n.client_detached.client);
 }
@@ -1105,8 +1171,8 @@ test "tmux client-session-changed" {
 
     var c: Parser = .{ .buffer = .init(alloc) };
     defer c.deinit();
-    for ("%client-session-changed /dev/pts/1 $2 mysession") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
+    try testing.expect(try putTest(&c, "%client-session-changed /dev/pts/1 $2 mysession") == null);
+    const n = (try putTest(&c, "\n")).?;
     try testing.expect(n == .client_session_changed);
     try testing.expectEqualStrings("/dev/pts/1", n.client_session_changed.client);
     try testing.expectEqual(2, n.client_session_changed.session_id);

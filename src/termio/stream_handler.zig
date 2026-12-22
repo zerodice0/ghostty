@@ -375,7 +375,7 @@ pub const StreamHandler = struct {
                 };
             },
             .dcs_hook => try self.dcsHook(value),
-            .dcs_put => try self.dcsPut(value),
+            .dcs_put => self.dcsPut(value.bytes),
             .dcs_unhook => try self.dcsUnhook(),
             .apc_start => self.apc.start(),
             .apc_end => try self.apcEnd(),
@@ -399,10 +399,13 @@ pub const StreamHandler = struct {
         try self.dcsCommand(&cmd);
     }
 
-    pub inline fn dcsPut(self: *StreamHandler, byte: u8) !void {
-        var cmd = self.dcs.put(byte) orelse return;
-        defer cmd.deinit();
-        try self.dcsCommand(&cmd);
+    pub inline fn dcsPut(self: *StreamHandler, bytes: []const u8) void {
+        var rest = bytes;
+        while (self.dcs.put(&rest)) |command| {
+            var cmd = command;
+            defer cmd.deinit();
+            self.dcsCommand(&cmd) catch |err| vtFailed(.dcs_put, err);
+        }
     }
 
     pub inline fn dcsUnhook(self: *StreamHandler) !void {

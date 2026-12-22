@@ -2851,30 +2851,27 @@ fn testRawStartupScreen(comptime alternate_on: bool) !void {
 
     var command_index: usize = 0;
 
-    for (input) |byte| {
-        if (try parser.put(byte)) |notification| {
-            const actions = viewer.next(.{ .tmux = notification });
+    var rest: []const u8 = input;
+    while (try parser.put(&rest)) |notification| {
+        const actions = viewer.next(.{ .tmux = notification });
 
-            for (actions) |action| {
-                switch (action) {
-                    .command => |command| {
-                        try testing.expect(command_index < expected_commands.len);
-                        const expected = expected_commands[command_index];
-                        try testing.expect(
-                            std.mem.startsWith(
-                                u8,
-                                command,
-                                expected,
-                            ),
-                        );
-                        command_index += 1;
-                    },
-                    .windows => {},
-                    .active_window => {},
-                    .exit => {
-                        return error.UnexpectedViewerExit;
-                    },
-                }
+        for (actions) |action| {
+            switch (action) {
+                .command => |command| {
+                    try testing.expect(command_index < expected_commands.len);
+                    const expected = expected_commands[command_index];
+                    try testing.expect(
+                        std.mem.startsWith(
+                            u8,
+                            command,
+                            expected,
+                        ),
+                    );
+                    command_index += 1;
+                },
+                .windows => {},
+                .active_window => {},
+                .exit => return error.UnexpectedViewerExit,
             }
         }
     }

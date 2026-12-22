@@ -109,19 +109,21 @@ pub const Handler = struct {
         };
     }
 
-    /// Put a byte into the DCS handler. This will return a command
-    /// if a command needs to be executed.
-    pub fn put(self: *Handler, byte: u8) ?Command {
-        return self.tryPut(byte) catch |err| {
-            // On error we just discard our state and ignore the rest
-            log.info("error putting byte into DCS handler err={}", .{err});
+    /// Consume input until exhausted or a command is ready. Dispatch
+    /// each command before feeding the remainder, since it may borrow
+    /// the handler's buffer.
+    pub fn put(self: *Handler, input: *[]const u8) ?Command {
+        return self.tryPut(input) catch |err| {
+            log.info("error putting bytes into DCS handler err={}", .{err});
             self.discard();
             self.state = .ignore;
+            input.* = &.{};
             return null;
         };
     }
 
-    fn tryPut(self: *Handler, byte: u8) !?Command {
+    fn tryPut(self: *Handler, input: *[]const u8) !?Command {
+        const bytes = input.*;
         switch (self.state) {
             .inactive,
             .ignore,
@@ -129,28 +131,29 @@ pub const Handler = struct {
 
             .tmux => |*tmux| if (comptime build_options.tmux_control_mode) {
                 return .{
-                    .tmux = (try tmux.put(byte)) orelse return null,
+                    .tmux = (try tmux.put(input)) orelse return null,
                 };
             } else unreachable,
 
             .xtgettcap => |*list| {
-                if (list.written().len >= self.max_bytes) {
+                if (bytes.len > self.max_bytes -| list.written().len) {
                     return error.OutOfMemory;
                 }
 
-                try list.writer.writeByte(byte);
+                try list.writer.writeAll(bytes);
             },
 
             .decrqss => |*buffer| {
-                if (buffer.len >= buffer.data.len) {
+                if (bytes.len > buffer.data.len - @as(usize, buffer.len)) {
                     return error.OutOfMemory;
                 }
 
-                buffer.data[buffer.len] = byte;
-                buffer.len += 1;
+                @memcpy(buffer.data[buffer.len..][0..bytes.len], bytes);
+                buffer.len += @intCast(bytes.len);
             },
         }
 
+        input.* = &.{};
         return null;
     }
 
@@ -381,6 +384,12 @@ test "unknown DCS command" {
     try testing.expect(h.state == .inactive);
 }
 
+fn putTest(h: *Handler, input: []const u8) !void {
+    var rest = input;
+    try std.testing.expect(h.put(&rest) == null);
+    try std.testing.expectEqual(0, rest.len);
+}
+
 test "XTGETTCAP command" {
     const testing = std.testing;
     const alloc = testing.allocator;
@@ -388,7 +397,7 @@ test "XTGETTCAP command" {
     var h: Handler = .{};
     defer h.deinit();
     try testing.expect(h.hook(alloc, .{ .intermediates = "+", .final = 'q' }) == null);
-    for ("536D756C78") |byte| _ = h.put(byte);
+    try putTest(&h, "536D756C78");
     var cmd = h.unhook().?;
     defer cmd.deinit();
     try testing.expect(cmd == .xtgettcap);
@@ -403,7 +412,7 @@ test "XTGETTCAP mixed case" {
     var h: Handler = .{};
     defer h.deinit();
     try testing.expect(h.hook(alloc, .{ .intermediates = "+", .final = 'q' }) == null);
-    for ("536d756C78") |byte| _ = h.put(byte);
+    try putTest(&h, "536d756C78");
     var cmd = h.unhook().?;
     defer cmd.deinit();
     try testing.expect(cmd == .xtgettcap);
@@ -418,7 +427,7 @@ test "XTGETTCAP command multiple keys" {
     var h: Handler = .{};
     defer h.deinit();
     try testing.expect(h.hook(alloc, .{ .intermediates = "+", .final = 'q' }) == null);
-    for ("536D756C78;536D756C78") |byte| _ = h.put(byte);
+    try putTest(&h, "536D756C78;536D756C78");
     var cmd = h.unhook().?;
     defer cmd.deinit();
     try testing.expect(cmd == .xtgettcap);
@@ -434,13 +443,38 @@ test "XTGETTCAP command invalid data" {
     var h: Handler = .{};
     defer h.deinit();
     try testing.expect(h.hook(alloc, .{ .intermediates = "+", .final = 'q' }) == null);
-    for ("who;536D756C78") |byte| _ = h.put(byte);
+    try putTest(&h, "who;536D756C78");
     var cmd = h.unhook().?;
     defer cmd.deinit();
     try testing.expect(cmd == .xtgettcap);
     try testing.expectEqualStrings("WHO", cmd.xtgettcap.next().?);
     try testing.expectEqualStrings("536D756C78", cmd.xtgettcap.next().?);
     try testing.expect(cmd.xtgettcap.next() == null);
+}
+
+test "XTGETTCAP exact limit and overflow across slices" {
+    const testing = std.testing;
+    const request = "536d756c78";
+
+    for (0..request.len + 2) |split| {
+        var h: Handler = .{ .max_bytes = request.len };
+        defer h.deinit();
+        const hook: DCS = .{ .intermediates = "+", .final = 'q' };
+        try testing.expect(h.hook(testing.allocator, hook) == null);
+
+        const at = @min(split, request.len);
+        try putTest(&h, request[0..at]);
+        try putTest(&h, request[at..]);
+        var cmd = h.unhook().?;
+        defer cmd.deinit();
+        try testing.expectEqualStrings("536D756C78", cmd.xtgettcap.next().?);
+
+        const overflow = request ++ "0";
+        try testing.expect(h.hook(testing.allocator, hook) == null);
+        try putTest(&h, overflow[0..split]);
+        try putTest(&h, overflow[split..]);
+        try testing.expect(h.unhook() == null);
+    }
 }
 
 test "DECRQSS command" {
@@ -450,7 +484,7 @@ test "DECRQSS command" {
     var h: Handler = .{};
     defer h.deinit();
     try testing.expect(h.hook(alloc, .{ .intermediates = "$", .final = 'q' }) == null);
-    _ = h.put('m');
+    try putTest(&h, "m");
     var cmd = h.unhook().?;
     defer cmd.deinit();
     try testing.expect(cmd == .decrqss);
@@ -464,7 +498,7 @@ test "DECRQSS invalid command" {
     var h: Handler = .{};
     defer h.deinit();
     try testing.expect(h.hook(alloc, .{ .intermediates = "$", .final = 'q' }) == null);
-    _ = h.put('z');
+    try putTest(&h, "z");
     var cmd = h.unhook().?;
     defer cmd.deinit();
     try testing.expect(cmd == .decrqss);
@@ -474,10 +508,8 @@ test "DECRQSS invalid command" {
 
     // A Pt longer than the buffer overflows and is discarded entirely.
     try testing.expect(h.hook(alloc, .{ .intermediates = "$", .final = 'q' }) == null);
-    _ = h.put('"');
-    _ = h.put(' ');
-    _ = h.put('q');
-    _ = h.put('q');
+    try putTest(&h, "\" q");
+    try putTest(&h, "q");
     try testing.expect(h.unhook() == null);
 }
 
@@ -572,9 +604,7 @@ test "DECRQSS XTQMODKEYS modifyOtherKeys" {
     var h: Handler = .{};
     defer h.deinit();
     try testing.expect(h.hook(alloc, .{ .intermediates = "$", .final = 'q' }) == null);
-    _ = h.put('>');
-    _ = h.put('4');
-    _ = h.put('m');
+    try putTest(&h, ">4m");
     var cmd = h.unhook().?;
     defer cmd.deinit();
     try testing.expect(cmd == .decrqss);
@@ -588,9 +618,7 @@ test "DECRQSS XTQMODKEYS unsupported resource" {
     var h: Handler = .{};
     defer h.deinit();
     try testing.expect(h.hook(alloc, .{ .intermediates = "$", .final = 'q' }) == null);
-    _ = h.put('>');
-    _ = h.put('0');
-    _ = h.put('m');
+    try putTest(&h, ">0m");
     var cmd = h.unhook().?;
     defer cmd.deinit();
     try testing.expect(cmd == .decrqss);

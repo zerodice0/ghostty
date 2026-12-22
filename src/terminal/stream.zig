@@ -109,12 +109,12 @@ pub const Action = union(Key) {
     kitty_keyboard_set_or: KittyKeyboardFlags,
     kitty_keyboard_set_not: KittyKeyboardFlags,
     dcs_hook: Parser.Action.DCS,
-    dcs_put: u8,
+    dcs_put: ByteSlice,
     dcs_unhook,
     apc_start,
     apc_end: ApcEnd,
     apc_put: u8,
-    apc_put_slice: ApcPutSlice,
+    apc_put_slice: ByteSlice,
     end_hyperlink,
     active_status_display: ansi.StatusDisplay,
     decaln,
@@ -343,7 +343,8 @@ pub const Action = union(Key) {
         }
     };
 
-    pub const ApcPutSlice = struct {
+    /// The slice is only valid for the duration of the handler call.
+    pub const ByteSlice = struct {
         bytes: []const u8,
 
         pub const C = extern struct {
@@ -351,7 +352,7 @@ pub const Action = union(Key) {
             len: usize,
         };
 
-        pub fn cval(self: ApcPutSlice) ApcPutSlice.C {
+        pub fn cval(self: ByteSlice) ByteSlice.C {
             return .{ .bytes = self.bytes.ptr, .len = self.bytes.len };
         }
     };
@@ -1182,6 +1183,16 @@ pub fn Stream(comptime H: type) type {
                             else => {},
                         }
                     }
+
+                    const state = self.parser.state;
+                    if (state == .dcs_passthrough or state == .dcs_ignore) {
+                        const len = dcsPayloadPrefix(input[offset..]);
+                        if (len > 0 and state == .dcs_passthrough) {
+                            self.handler.vt(.dcs_put, .{ .bytes = input[offset..][0..len] });
+                        }
+                        offset += len;
+                        if (offset >= input.len) return input.len;
+                    }
                 }
 
                 self.nextNonUtf8(input[offset], until, u);
@@ -1374,6 +1385,33 @@ pub fn Stream(comptime H: type) type {
             }
 
             if (end > 0) self.parser.osc_parser.nextSlice(input[0..end]);
+            return end;
+        }
+
+        /// Both DCS states stay in place over these bytes: passthrough
+        /// puts them, while ignore discards them. C1 and DEL are left to
+        /// the scalar parser, as are the bytes that can change state.
+        fn dcsPayloadPrefix(input: []const u8) usize {
+            var end: usize = 0;
+            if (comptime std.simd.suggestVectorLength(u8)) |lanes| {
+                const V = @Vector(lanes, u8);
+                while (end + lanes <= input.len) {
+                    const bytes: V = input[end..][0..lanes].*;
+                    const stop = (bytes == @as(V, @splat(0x18))) |
+                        (bytes == @as(V, @splat(0x1A))) |
+                        (bytes == @as(V, @splat(0x1B))) |
+                        (bytes == @as(V, @splat(0x7F))) |
+                        ((bytes & @as(V, @splat(0xE0))) == @as(V, @splat(0x80)));
+                    if (@reduce(.Or, stop)) break;
+                    end += lanes;
+                }
+            }
+            while (end < input.len) : (end += 1) {
+                switch (input[end]) {
+                    0x18, 0x1A, 0x1B, 0x7F...0x9F => break,
+                    else => {},
+                }
+            }
             return end;
         }
 
@@ -1593,7 +1631,7 @@ pub fn Stream(comptime H: type) type {
                     .esc_dispatch => |esc| self.escDispatch(esc),
                     .osc_dispatch => |cmd| self.oscDispatch(cmd),
                     .dcs_hook => |dcs| self.handler.vt(.dcs_hook, dcs),
-                    .dcs_put => |code| self.handler.vt(.dcs_put, code),
+                    .dcs_put => |code| self.handler.vt(.dcs_put, .{ .bytes = &.{code} }),
                     .dcs_unhook => self.handler.vt(.dcs_unhook, {}),
                     .apc_start => self.handler.vt(.apc_start, {}),
                     .apc_put => |code| self.handler.vt(.apc_put, code),
@@ -5846,6 +5884,83 @@ test "stream: apc vector boundaries match scalar path" {
     };
 }
 
+test "stream: DCS bulk input matches bytewise actions across random splits" {
+    const Recorder = struct {
+        const Event = union(enum) {
+            hook: u8,
+            put: u8,
+            cp: u32,
+            action: Action.Tag,
+        };
+
+        events: std.ArrayList(Event) = .empty,
+
+        pub fn deinit(self: *@This()) void {
+            self.events.deinit(testing.allocator);
+        }
+
+        fn emit(self: *@This(), event: Event) void {
+            self.events.append(testing.allocator, event) catch @panic("test allocation failed");
+        }
+
+        pub fn vt(self: *@This(), comptime action: Action.Tag, value: Action.Value(action)) void {
+            switch (action) {
+                .dcs_hook => self.emit(.{ .hook = value.final }),
+                .dcs_put => for (value.bytes) |byte| self.emit(.{ .put = byte }),
+                .print => self.emit(.{ .cp = value.cp }),
+                .print_slice => for (value.cps) |cp| self.emit(.{ .cp = cp }),
+                else => self.emit(.{ .action = action }),
+            }
+        }
+    };
+    const S = Stream(Recorder);
+    const options: S.Options = .{
+        .allocator = testing.allocator,
+        .handler = .{},
+        .continuation_max_bytes = 8192,
+    };
+
+    const starts = [_][]const u8{ "\x1bP1000p", "\x1bP:" };
+    const ends = [_][]const u8{ "\x1b\\Z\x07", "\x18Z", "\x1aZ", "" };
+    var prng = std.Random.DefaultPrng.init(0xd05);
+    const random = prng.random();
+    for (starts) |start| for (ends) |end| {
+        var input: [5200]u8 = undefined;
+        for (0..16) |run| {
+            const payload_len = if (run == 0) 5000 else random.intRangeAtMost(usize, 0, 256);
+            @memcpy(input[0..start.len], start);
+            const payload = input[start.len..][0..payload_len];
+            for (payload) |*byte| {
+                byte.* = random.int(u8);
+                if (byte.* == 0x18 or byte.* == 0x1a or byte.* == 0x1b) byte.* = 'x';
+            }
+            @memcpy(input[start.len + payload_len ..][0..end.len], end);
+            const bytes = input[0 .. start.len + payload_len + end.len];
+
+            var scalar: S = .init(options);
+            defer scalar.deinit();
+            var bulk: S = .init(options);
+            defer bulk.deinit();
+            var pos: usize = 0;
+            while (pos < bytes.len) {
+                const len = if (run == 0) bytes.len else @min(bytes.len - pos, random.intRangeAtMost(usize, 1, 80));
+                const chunk = bytes[pos..][0..len];
+                for (chunk) |byte| scalar.next(byte);
+                bulk.nextSlice(chunk);
+                try testing.expectEqual(scalar.parser.state, bulk.parser.state);
+                try testing.expectEqual(scalar.utf8decoder.state, bulk.utf8decoder.state);
+                try testing.expectEqualSlices(
+                    u8,
+                    scalar.continuation.?.bytes.items,
+                    bulk.continuation.?.bytes.items,
+                );
+                pos += len;
+            }
+            try testing.expectEqualDeep(scalar.handler.events.items, bulk.handler.events.items);
+        }
+    };
+}
+
 const ContinuationTestHandler = struct {
     committed: usize = 0,
     apc_active: bool = false,
@@ -6989,6 +7104,7 @@ const DifferentialHandler = struct {
             .print_slice => for (value.cps) |cp| self.record(.print, @as(u32, cp)),
             .print => self.record(.print, @as(u32, value.cp)),
             .apc_put_slice => for (value.bytes) |b| self.record(.apc_put, b),
+            .dcs_put => for (value.bytes) |b| self.record(.dcs_put, b),
             else => self.record(action, value),
         }
     }

@@ -838,7 +838,8 @@ const VTHandler = struct {
         // If we're manually paused, we ignore all events.
         if (self.paused) return true;
 
-        // We ignore certain action types that are too noisy.
+        // Raw DCS and APC puts arrive one byte at a time. Keep them in
+        // the sequence count, but don't add them to the event list.
         switch (action) {
             .dcs_put, .apc_put => return true,
             else => {},
