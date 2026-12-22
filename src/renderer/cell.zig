@@ -73,10 +73,84 @@ pub const Contents = struct {
     /// calling any operations.
     fg_rows: []CellTextRow = &.{},
 
+    revision: u64 = 1,
+    full_revision: u64 = 1,
+    row_revisions: []RowRevision = &.{},
+
+    const RowRevision = struct {
+        content: u64 = 0,
+        length: u64 = 0,
+    };
+
+    const Range = struct {
+        start: usize = 0,
+        end: usize = 0,
+    };
+
+    pub const Upload = struct {
+        bg: Range = .{},
+        fg: Range = .{},
+        fg_offset: usize = 0,
+        fg_count: usize = 0,
+    };
+
+    /// Lists retain their packed order. A length change invalidates the
+    /// offsets of all following lists, even if their contents are unchanged.
+    pub fn uploadSince(self: *const Contents, revision: u64) ?Upload {
+        if (revision == self.revision) return null;
+
+        var result: Upload = .{};
+        const full = revision < self.full_revision;
+        if (full) {
+            result.bg.end = self.bg_cells.len;
+            result.fg.end = self.fg_rows.len;
+            for (self.fg_rows) |row| result.fg_count += row.items.len;
+            return result;
+        }
+
+        const columns: usize = self.size.columns;
+        var shifted = false;
+        for (self.fg_rows, self.row_revisions, 0..) |row, rev, i| {
+            const dirty = rev.content > revision;
+            // Neither cursor list has an associated background row.
+            if (dirty and i != 0 and i + 1 < self.fg_rows.len) {
+                const bg_start = (i - 1) * columns;
+                if (result.bg.end == 0) result.bg.start = bg_start;
+                result.bg.end = bg_start + columns;
+            }
+
+            shifted = shifted or rev.length > revision;
+            if ((dirty or shifted) and row.items.len != 0) {
+                if (result.fg.end == 0) {
+                    result.fg.start = i;
+                    result.fg_offset = result.fg_count;
+                }
+                result.fg.end = i + 1;
+            }
+            result.fg_count += row.items.len;
+        }
+
+        return result;
+    }
+
+    /// Record the final length of a rebuilt row, including any preedit cells.
+    pub fn rowRebuilt(self: *Contents, y: terminal.size.CellCountInt, old_len: usize) void {
+        const i = @as(usize, y) + 1;
+        self.markRow(i, old_len != self.fg_rows[i].items.len);
+    }
+
+    fn markRow(self: *Contents, i: usize, length_changed: bool) void {
+        self.revision += 1;
+        const rev = &self.row_revisions[i];
+        rev.content = self.revision;
+        if (length_changed) rev.length = self.revision;
+    }
+
     pub fn deinit(self: *Contents, alloc: Allocator) void {
         alloc.free(self.bg_cells);
         for (self.fg_rows) |*row| row.deinit(alloc);
         alloc.free(self.fg_rows);
+        alloc.free(self.row_revisions);
     }
 
     /// Resize the cell contents for the given grid size. This will
@@ -111,6 +185,10 @@ pub const Contents = struct {
             row.* = try .initCapacity(alloc, fg_row_capacity);
         }
 
+        const row_revisions = try alloc.alloc(RowRevision, fg_rows.len);
+        errdefer alloc.free(row_revisions);
+        @memset(row_revisions, .{});
+
         const bg_cells = try alloc.realloc(
             self.bg_cells,
             row_count * @as(usize, size.columns),
@@ -120,9 +198,11 @@ pub const Contents = struct {
         errdefer comptime unreachable;
         for (self.fg_rows) |*row| row.deinit(alloc);
         alloc.free(self.fg_rows);
+        alloc.free(self.row_revisions);
         self.size = size;
         self.bg_cells = bg_cells;
         self.fg_rows = fg_rows;
+        self.row_revisions = row_revisions;
         self.reset();
     }
 
@@ -130,6 +210,8 @@ pub const Contents = struct {
     pub fn reset(self: *Contents) void {
         @memset(self.bg_cells, .{ 0, 0, 0, 0 });
         for (self.fg_rows) |*row| row.clearRetainingCapacity();
+        self.revision += 1;
+        self.full_revision = self.revision;
     }
 
     /// Set the cursor value. If the value is null then the cursor is hidden.
@@ -139,18 +221,31 @@ pub const Contents = struct {
         cursor_style: ?renderer.CursorStyle,
     ) void {
         if (self.size.rows == 0) return;
-        self.fg_rows[0].clearRetainingCapacity();
-        self.fg_rows[self.size.rows + 1].clearRetainingCapacity();
+        const last = self.fg_rows.len - 1;
+        const style = cursor_style orelse {
+            self.setCursorAt(0, null);
+            self.setCursorAt(last, null);
+            return;
+        };
 
-        const cell = v orelse return;
-        const style = cursor_style orelse return;
+        // Block cursors precede text, other cursors follow it.
+        self.setCursorAt(0, if (style == .block) v else null);
+        self.setCursorAt(last, if (style != .block) v else null);
+    }
 
-        switch (style) {
-            // Block cursors should be drawn first
-            .block => self.fg_rows[0].appendAssumeCapacity(cell),
-            // Other cursor styles should be drawn last
-            .block_hollow, .bar, .underline, .lock => self.fg_rows[self.size.rows + 1].appendAssumeCapacity(cell),
+    fn setCursorAt(self: *Contents, i: usize, value: ?shaderpkg.CellText) void {
+        const row = &self.fg_rows[i];
+        const had_cursor = row.items.len != 0;
+        if (value) |cell| {
+            if (had_cursor and std.meta.eql(row.items[0], cell)) return;
+            row.clearRetainingCapacity();
+            row.appendAssumeCapacity(cell);
+        } else {
+            if (!had_cursor) return;
+            row.clearRetainingCapacity();
         }
+
+        self.markRow(i, had_cursor != (value != null));
     }
 
     /// Returns the current cursor glyph if present, checking both cursor lists.
@@ -214,6 +309,142 @@ pub const Contents = struct {
         self.fg_rows[y + 1].clearRetainingCapacity();
     }
 };
+
+test "cell uploads are relative to each slot revision" {
+    const testing = std.testing;
+    var cells: Contents = .{};
+    defer cells.deinit(testing.allocator);
+    try cells.resize(testing.allocator, .{ .rows = 4, .columns = 2 });
+
+    const glyph: shaderpkg.CellText = std.mem.zeroes(shaderpkg.CellText);
+    for (cells.fg_rows[1..5]) |*row| row.appendAssumeCapacity(glyph);
+    var slots: [3]u64 = @splat(cells.revision);
+    try testing.expectEqual(null, cells.uploadSince(slots[0]));
+
+    cells.rowRebuilt(1, 1);
+    try testing.expectEqual(Contents.Upload{
+        .bg = .{ .start = 2, .end = 4 },
+        .fg = .{ .start = 2, .end = 3 },
+        .fg_offset = 1,
+        .fg_count = 4,
+    }, cells.uploadSince(slots[0]).?);
+    slots[0] = cells.revision;
+
+    cells.fg_rows[3].clearRetainingCapacity();
+    cells.rowRebuilt(2, 1);
+    try testing.expectEqual(Contents.Upload{
+        .bg = .{ .start = 4, .end = 6 },
+        .fg = .{ .start = 4, .end = 5 },
+        .fg_offset = 2,
+        .fg_count = 3,
+    }, cells.uploadSince(slots[0]).?);
+    try testing.expectEqual(Contents.Upload{
+        .bg = .{ .start = 2, .end = 6 },
+        .fg = .{ .start = 2, .end = 5 },
+        .fg_offset = 1,
+        .fg_count = 3,
+    }, cells.uploadSince(slots[1]).?);
+    slots[1] = cells.revision;
+
+    cells.setCursor(glyph, .bar);
+    try testing.expectEqual(Contents.Upload{
+        .fg = .{ .start = 5, .end = 6 },
+        .fg_offset = 3,
+        .fg_count = 4,
+    }, cells.uploadSince(slots[1]).?);
+    try testing.expectEqual(Contents.Upload{
+        .bg = .{ .start = 2, .end = 6 },
+        .fg = .{ .start = 2, .end = 6 },
+        .fg_offset = 1,
+        .fg_count = 4,
+    }, cells.uploadSince(slots[2]).?);
+    slots[2] = cells.revision;
+
+    cells.setCursor(glyph, .bar);
+    try testing.expectEqual(null, cells.uploadSince(slots[2]));
+
+    cells.setCursor(null, null);
+    try testing.expectEqual(Contents.Upload{ .fg_count = 3 }, cells.uploadSince(slots[2]).?);
+}
+
+test "partial cell uploads match a full flatten across three slots" {
+    const testing = std.testing;
+    const rows = 5;
+    var cells: Contents = .{};
+    defer cells.deinit(testing.allocator);
+    try cells.resize(testing.allocator, .{ .rows = rows, .columns = 2 });
+
+    const Slot = struct {
+        revision: u64 = 0,
+        data: [rows * 3 + 2]u16 = undefined,
+        len: usize = 0,
+    };
+    var slots: [3]Slot = @splat(.{});
+    var prng = std.Random.DefaultPrng.init(0x78ab9c20);
+    const random = prng.random();
+
+    for (1..201) |step| {
+        var glyph: shaderpkg.CellText = std.mem.zeroes(shaderpkg.CellText);
+        glyph.grid_pos[0] = @intCast(step);
+
+        switch (random.uintLessThan(u8, 8)) {
+            0 => cells.reset(),
+            1 => cells.setCursor(null, null),
+            2 => cells.setCursor(glyph, .block),
+            3 => cells.setCursor(glyph, .bar),
+            else => {
+                const y = random.uintLessThan(terminal.size.CellCountInt, rows);
+                const row = &cells.fg_rows[@as(usize, y) + 1];
+                const old_len = row.items.len;
+                cells.clear(y);
+                const len = random.uintLessThan(usize, 4);
+                for (0..len) |_| row.appendAssumeCapacity(glyph);
+                cells.rowRebuilt(y, old_len);
+            },
+        }
+
+        const slot = &slots[random.uintLessThan(usize, slots.len)];
+        if (cells.uploadSince(slot.revision)) |upload| {
+            var offset = upload.fg_offset;
+            for (cells.fg_rows[upload.fg.start..upload.fg.end]) |row| {
+                for (row.items) |item| {
+                    slot.data[offset] = item.grid_pos[0];
+                    offset += 1;
+                }
+            }
+            slot.len = upload.fg_count;
+            slot.revision = cells.revision;
+        }
+
+        var expected: [rows * 3 + 2]u16 = undefined;
+        var len: usize = 0;
+        for (cells.fg_rows) |row| {
+            for (row.items) |item| {
+                expected[len] = item.grid_pos[0];
+                len += 1;
+            }
+        }
+
+        try testing.expectEqualSlices(u16, expected[0..len], slot.data[0..slot.len]);
+    }
+}
+
+test "resizing cell contents invalidates all slot offsets" {
+    const testing = std.testing;
+    var cells: Contents = .{};
+    defer cells.deinit(testing.allocator);
+    try cells.resize(testing.allocator, .{ .rows = 4, .columns = 2 });
+    const slot = cells.revision;
+
+    try cells.resize(testing.allocator, .{ .rows = 2, .columns = 4 });
+    cells.fg_rows[2].appendAssumeCapacity(std.mem.zeroes(shaderpkg.CellText));
+    cells.rowRebuilt(1, 0);
+    try testing.expectEqual(Contents.Upload{
+        .bg = .{ .start = 0, .end = 8 },
+        .fg = .{ .start = 0, .end = 4 },
+        .fg_count = 1,
+    }, cells.uploadSince(slot).?);
+}
 
 /// Returns true if a codepoint for a cell is a covering character. A covering
 /// character is a character that covers the entire cell. This is used to

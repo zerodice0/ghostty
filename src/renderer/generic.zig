@@ -394,10 +394,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             pub fn init(api: GraphicsAPI, custom_shaders: bool) !SwapChain {
                 var result: SwapChain = .{ .frames = undefined };
+                var initialized: usize = 0;
+                errdefer for (result.frames[0..initialized]) |*frame| frame.deinit();
 
                 // Initialize all of our frame state.
                 for (&result.frames) |*frame| {
                     frame.* = try FrameState.init(api, custom_shaders);
+                    initialized += 1;
                 }
 
                 return result;
@@ -440,11 +443,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             uniforms: UniformBuffer,
             cells: CellTextBuffer,
             cells_bg: CellBgBuffer,
+            cells_revision: u64 = 0,
+            fg_count: usize = 0,
 
             grayscale: Texture,
-            grayscale_modified: usize = 0,
+            grayscale_modified: ?usize = null,
             color: Texture,
-            color_modified: usize = 0,
+            color_modified: ?usize = null,
 
             target: Target,
             /// See property of same name on Renderer for explanation.
@@ -542,12 +547,31 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 if (self.custom_shader_state) |*state| state.deinit();
             }
 
+            fn syncCells(self: *FrameState, contents: *const cellpkg.Contents) !void {
+                const upload = contents.uploadSince(self.cells_revision) orelse return;
+                try self.cells_bg.syncRange(
+                    contents.bg_cells[upload.bg.start..upload.bg.end],
+                    upload.bg.start,
+                    contents.bg_cells.len,
+                );
+                try self.cells.syncFromArrayLists(
+                    contents.fg_rows,
+                    upload.fg.start,
+                    upload.fg.end,
+                    upload.fg_offset,
+                    upload.fg_count,
+                );
+                self.fg_count = upload.fg_count;
+                self.cells_revision = contents.revision;
+            }
+
             pub fn resize(
                 self: *FrameState,
                 api: GraphicsAPI,
                 width: usize,
                 height: usize,
             ) !void {
+                self.cells_revision = 0;
                 if (self.custom_shader_state) |*state| {
                     try state.resize(api, width, height);
                 }
@@ -1313,9 +1337,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// which makes up nearly all of a surface's GPU memory usage.
         /// The swap chain is rebuilt on the next `drawFrame`.
         ///
-        /// Note that images are NOT released here since we don't want
-        /// to reupload images every time the terminal is brought back
-        /// from being occluded or unrealized.
+        /// Image textures survive occlusion or unrealization; placement
+        /// buffers are recreated on demand with the swap chain.
         ///
         /// Caller must lock the draw mutex before calling this function.
         /// Resources that are already released are skipped.
@@ -1326,6 +1349,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 sc.deinit();
                 self.swap_chain = null;
             }
+            self.images.releaseKittyBuffers();
 
             // Release the shaders as well if we're unrealized.
             if (!self.display_realized) {
@@ -1400,8 +1424,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // touch this data. A released swap chain is rebuilt with
             // fresh frames that sync all textures on first use.
             if (self.swap_chain) |*sc| for (&sc.frames) |*frame| {
-                frame.grayscale_modified = 0;
-                frame.color_modified = 0;
+                frame.grayscale_modified = null;
+                frame.color_modified = null;
             };
 
             // Get our metrics from the grid. This doesn't require a lock because
@@ -1911,7 +1935,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // Wait for a frame to be available.
             const frame = swap_chain.nextFrame();
-            errdefer swap_chain.releaseFrame();
+            var frame_started = false;
+            errdefer {
+                frame.cells_revision = 0;
+                self.frame_dirty = true;
+                if (!frame_started) swap_chain.releaseFrame();
+            }
             // log.debug("drawing frame index={}", .{swap_chain.frame_index});
 
             // If we need to reinitialize our shaders, do so.
@@ -1977,8 +2006,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // Setup our frame data
             try frame.uniforms.sync(&.{self.uniforms});
-            try frame.cells_bg.sync(self.cells.bg_cells);
-            const fg_count = try frame.cells.syncFromArrayLists(self.cells.fg_rows);
+            try frame.syncCells(&self.cells);
 
             // If our background image buffer has changed, sync it.
             if (frame.bg_image_buffer_modified != self.bg_image_buffer_modified) {
@@ -1987,26 +2015,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 frame.bg_image_buffer_modified = self.bg_image_buffer_modified;
             }
 
-            // If our font atlas changed, sync the texture data
-            texture: {
-                const modified = self.font_grid.atlas_grayscale.modified.load(.monotonic);
-                if (modified <= frame.grayscale_modified) break :texture;
-                self.font_grid.lock.lockSharedUncancelable(global.io());
-                defer self.font_grid.lock.unlockShared(global.io());
-                frame.grayscale_modified = self.font_grid.atlas_grayscale.modified.load(.monotonic);
-                try self.syncAtlasTexture(&self.font_grid.atlas_grayscale, &frame.grayscale);
-            }
-            texture: {
-                const modified = self.font_grid.atlas_color.modified.load(.monotonic);
-                if (modified <= frame.color_modified) break :texture;
-                self.font_grid.lock.lockSharedUncancelable(global.io());
-                defer self.font_grid.lock.unlockShared(global.io());
-                frame.color_modified = self.font_grid.atlas_color.modified.load(.monotonic);
-                try self.syncAtlasTexture(&self.font_grid.atlas_color, &frame.color);
-            }
+            try self.syncAtlasTexture(&self.font_grid.atlas_grayscale, &frame.grayscale, &frame.grayscale_modified);
+            try self.syncAtlasTexture(&self.font_grid.atlas_color, &frame.color, &frame.color_modified);
 
             // Get a frame context from the graphics API.
             var frame_ctx = try self.api.beginFrame(self, &frame.target);
+            frame_started = true;
             defer frame_ctx.complete(sync);
 
             {
@@ -2088,7 +2102,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .draw = .{
                         .type = .triangle_strip,
                         .vertex_count = 4,
-                        .instance_count = fg_count,
+                        .instance_count = frame.fg_count,
                     },
                 });
 
@@ -2925,6 +2939,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 };
             } else null;
 
+            const hovered_links = if (links.count() == 0) null else links;
+            var preedit_old_fg_len: ?usize = null;
             for (
                 0..,
                 row_raws[0..row_len],
@@ -2935,13 +2951,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             ) |y_usize, row, *cells, *dirty, selection, *highlights| {
                 const y: terminal.size.CellCountInt = @intCast(y_usize);
 
-                if (!rebuild) {
+                const old_fg_len = if (!rebuild) old_len: {
                     // Only rebuild if we are doing a full rebuild or this row is dirty.
                     if (!dirty.*) continue;
 
-                    // Clear the cells if the row is dirty
+                    const len = self.cells.fg_rows[y_usize + 1].items.len;
                     self.cells.clear(y);
-                }
+                    break :old_len len;
+                } else 0;
 
                 dirty.* = false;
                 self.frame_dirty = true;
@@ -2953,7 +2970,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     preedit_range,
                     selection,
                     highlights,
-                    links,
+                    hovered_links,
                 ) catch |err| {
                     // This should never happen except under exceptional
                     // scenarios. In this case, we don't want to corrupt
@@ -2962,6 +2979,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     log.warn("error building row y={} err={}", .{ y, err });
                     self.cells.clear(y);
                 };
+
+                if (!rebuild) {
+                    if (preedit_range != null and preedit_range.?.y == y) {
+                        preedit_old_fg_len = old_fg_len;
+                    } else {
+                        self.cells.rowRebuilt(y, old_fg_len);
+                    }
+                }
             }
 
             // Setup our cursor rendering information.
@@ -2969,15 +2994,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.frame_dirty = true;
                 self.cursor_descriptor = descriptor;
 
-                // Clear our cursor by default.
-                self.cells.setCursor(null, null);
+                var glyph: ?shaderpkg.CellText = null;
+                defer self.cells.setCursor(glyph, cursor_style_);
                 self.uniforms.cursor_pos = .{
                     std.math.maxInt(u16),
                     std.math.maxInt(u16),
                 };
 
                 const d = descriptor orelse break :cursor;
-                self.addCursor(&state.cursor, d.style, d.color, d.alpha);
+                glyph = self.renderCursor(&state.cursor, d.style, d.color, d.alpha);
 
                 // The text shader only recolors cells under a block cursor.
                 if (d.text_color) |text_color| {
@@ -3022,6 +3047,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                     x += if (cp.wide) 2 else 1;
                 }
+                if (preedit_old_fg_len) |old_len| self.cells.rowRebuilt(range.y, old_len);
             }
         }
 
@@ -3033,7 +3059,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             preedit_range: ?PreeditRange,
             selection: ?[2]terminal.size.CellCountInt,
             highlights: *const std.ArrayList(terminal.RenderState.Highlight),
-            links: *const terminal.RenderState.CellSet,
+            links: ?*const terminal.RenderState.CellSet,
         ) !void {
             const state = &self.terminal_state;
 
@@ -3349,7 +3375,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // an underline, in which case use a double underline to
                 // distinguish them.
                 const underline: terminal.Attribute.Underline = underline: {
-                    if (links.contains(.{
+                    if (links != null and links.?.contains(.{
                         .x = @intCast(x),
                         .y = @intCast(y),
                     })) {
@@ -3639,14 +3665,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             });
         }
 
-        fn addCursor(
+        fn renderCursor(
             self: *Self,
             cursor_state: *const terminal.RenderState.Cursor,
             cursor_style: renderer.CursorStyle,
             cursor_color: terminal.color.RGB,
             alpha: u8,
-        ) void {
-            const cursor_vp = cursor_state.viewport orelse return;
+        ) ?shaderpkg.CellText {
+            const cursor_vp = cursor_state.viewport orelse return null;
 
             // Add the cursor. We render the cursor over the wide character if
             // we're on the wide character tail.
@@ -3686,7 +3712,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         },
                     ) catch |err| {
                         log.warn("error rendering cursor glyph err={}", .{err});
-                        return;
+                        return null;
                     };
                 },
 
@@ -3701,16 +3727,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     },
                 ) catch |err| {
                     log.warn("error rendering cursor glyph err={}", .{err});
-                    return;
+                    return null;
                 } orelse {
                     // This should never happen because we embed nerd
                     // fonts so we just log and return instead of fallback.
                     log.warn("failed to find lock symbol for cursor codepoint=0xF023", .{});
-                    return;
+                    return null;
                 },
             };
 
-            self.cells.setCursor(.{
+            return .{
                 .atlas = .grayscale,
                 .bools = .{ .is_cursor_glyph = true },
                 .grid_pos = .{ x, cursor_vp.y },
@@ -3721,7 +3747,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     @intCast(render.glyph.offset_x),
                     @intCast(render.glyph.offset_y),
                 },
-            }, cursor_style);
+            };
         }
 
         fn addPreeditCell(
@@ -3777,16 +3803,32 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self: *const Self,
             atlas: *const font.Atlas,
             texture: *Texture,
+            synced: *?usize,
         ) !void {
-            if (atlas.size > texture.width) {
-                // Free our old texture
-                texture.*.deinit();
-
-                // Reallocate
-                texture.* = try self.api.initAtlasTexture(atlas);
+            if (synced.*) |generation| {
+                if (atlas.modified.load(.monotonic) == generation) return;
             }
 
-            try texture.replaceRegion(0, 0, atlas.size, atlas.size, atlas.data);
+            self.font_grid.lock.lockSharedUncancelable(global.io());
+            defer self.font_grid.lock.unlockShared(global.io());
+
+            const generation = atlas.modified.load(.monotonic);
+            const grow = atlas.size > texture.width;
+            const region = atlas.dirtyRegionSince(if (grow) null else synced.*);
+            if (region) |r| {
+                errdefer synced.* = null;
+                const offset = (@as(usize, r.y) * atlas.size + r.x) * atlas.format.depth();
+                if (grow) {
+                    const new = try self.api.initAtlasTexture(atlas);
+                    errdefer new.deinit();
+                    try new.replaceRegionStrided(r.x, r.y, r.width, r.height, atlas.size, atlas.data[offset..]);
+                    texture.deinit();
+                    texture.* = new;
+                } else {
+                    try texture.replaceRegionStrided(r.x, r.y, r.width, r.height, atlas.size, atlas.data[offset..]);
+                }
+            }
+            synced.* = generation;
         }
     };
 }

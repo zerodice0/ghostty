@@ -35,31 +35,31 @@ pub fn Buffer(comptime T: type) type {
 
         /// Initialize a buffer with the given length pre-allocated.
         pub fn init(opts: Options, len: usize) !Self {
-            const buffer = opts.device.msgSend(
-                objc.Object,
+            const id = opts.device.msgSend(
+                ?*anyopaque,
                 objc.sel("newBufferWithLength:options:"),
                 .{
                     @as(c_ulong, @intCast(len * @sizeOf(T))),
                     opts.resource_options,
                 },
-            );
+            ) orelse return error.MetalFailed;
 
-            return .{ .buffer = buffer, .opts = opts, .len = len };
+            return .{ .buffer = objc.Object.fromId(id), .opts = opts, .len = len };
         }
 
         /// Init the buffer filled with the given data.
         pub fn initFill(opts: Options, data: []const T) !Self {
-            const buffer = opts.device.msgSend(
-                objc.Object,
+            const id = opts.device.msgSend(
+                ?*anyopaque,
                 objc.sel("newBufferWithBytes:length:options:"),
                 .{
                     @as(*const anyopaque, @ptrCast(data.ptr)),
                     @as(c_ulong, @intCast(data.len * @sizeOf(T))),
                     opts.resource_options,
                 },
-            );
+            ) orelse return error.MetalFailed;
 
-            return .{ .buffer = buffer, .opts = opts, .len = data.len };
+            return .{ .buffer = objc.Object.fromId(id), .opts = opts, .len = data.len };
         }
 
         pub fn deinit(self: *const Self) void {
@@ -73,113 +73,71 @@ pub fn Buffer(comptime T: type) type {
         /// If the amount of data is smaller than the buffer length, the
         /// remaining data in the buffer is left untouched.
         pub fn sync(self: *Self, data: []const T) !void {
-            // If we need more bytes than our buffer has, we need to reallocate.
-            const req_bytes = data.len * @sizeOf(T);
-            const avail_bytes = self.buffer.getProperty(c_ulong, "length");
-            if (req_bytes > avail_bytes) {
-                // Deallocate previous buffer
-                self.buffer.msgSend(void, objc.sel("release"), .{});
-
-                // Allocate a new buffer with enough to hold double what we require.
-                self.len = data.len * 2;
-                self.buffer = self.opts.device.msgSend(
-                    objc.Object,
-                    objc.sel("newBufferWithLength:options:"),
-                    .{
-                        @as(c_ulong, @intCast(self.len * @sizeOf(T))),
-                        self.opts.resource_options,
-                    },
-                );
-            }
-
-            // We can fit within the buffer so we can just replace bytes.
-            const dst = dst: {
-                const ptr = self.buffer.msgSend(?[*]u8, objc.sel("contents"), .{}) orelse {
-                    log.warn("buffer contents ptr is null", .{});
-                    return error.MetalFailed;
-                };
-
-                break :dst ptr[0..req_bytes];
-            };
-
-            const src = src: {
-                const ptr = @as([*]const u8, @ptrCast(data.ptr));
-                break :src ptr[0..req_bytes];
-            };
-
-            @memcpy(dst, src);
-
-            // If we're using the managed resource storage mode, then
-            // we need to signal Metal to synchronize the buffer data.
-            //
-            // Ref: https://developer.apple.com/documentation/metal/synchronizing-a-managed-resource-in-macos?language=objc
-            if (self.opts.resource_options.storage_mode == .managed) {
-                self.buffer.msgSend(
-                    void,
-                    "didModifyRange:",
-                    .{macos.foundation.Range.init(0, req_bytes)},
-                );
-            }
+            try self.syncRange(data, 0, data.len);
         }
 
-        /// Like Buffer.sync but takes data from an array of ArrayLists,
-        /// rather than a single array. Returns the number of items synced.
-        pub fn syncFromArrayLists(self: *Self, lists: []const std.ArrayList(T)) !usize {
-            var total_len: usize = 0;
-            for (lists) |list| {
-                total_len += list.items.len;
+        /// A change that grows the buffer must supply the complete contents.
+        pub fn syncRange(self: *Self, data: []const T, offset: usize, total_len: usize) !void {
+            if (data.len == 0) return;
+            if (total_len > self.len) {
+                std.debug.assert(offset == 0 and data.len == total_len);
+                try self.grow(total_len);
             }
 
-            // If we need more bytes than our buffer has, we need to reallocate.
-            const req_bytes = total_len * @sizeOf(T);
-            const avail_bytes = self.buffer.getProperty(c_ulong, "length");
-            if (req_bytes > avail_bytes) {
-                // Deallocate previous buffer
-                self.buffer.msgSend(void, objc.sel("release"), .{});
+            const dst = try self.contents();
+            const src = std.mem.sliceAsBytes(data);
+            const byte_offset = offset * @sizeOf(T);
+            @memcpy(dst[byte_offset..][0..src.len], src);
+            self.didModify(byte_offset, src.len);
+        }
 
-                // Allocate a new buffer with enough to hold double what we require.
-                self.len = total_len * 2;
-                self.buffer = self.opts.device.msgSend(
-                    objc.Object,
-                    objc.sel("newBufferWithLength:options:"),
-                    .{
-                        @as(c_ulong, @intCast(self.len * @sizeOf(T))),
-                        self.opts.resource_options,
-                    },
-                );
+        /// Sync a range in the packed lists, or all lists if the buffer grows.
+        pub fn syncFromArrayLists(
+            self: *Self,
+            lists: []const std.ArrayList(T),
+            start: usize,
+            end: usize,
+            offset: usize,
+            total_len: usize,
+        ) !void {
+            if (total_len == 0) return;
+            const needs_growth = total_len > self.len;
+            if (!needs_growth and start == end) return;
+
+            if (needs_growth) try self.grow(total_len);
+
+            const dst = try self.contents();
+            const byte_start = if (needs_growth) 0 else offset * @sizeOf(T);
+            var byte_offset = byte_start;
+            for (if (needs_growth) lists else lists[start..end]) |list| {
+                if (list.items.len == 0) continue;
+                const src = std.mem.sliceAsBytes(list.items);
+                @memcpy(dst[byte_offset..][0..src.len], src);
+                byte_offset += src.len;
             }
+            if (byte_offset != byte_start) self.didModify(byte_start, byte_offset - byte_start);
+        }
 
-            // We can fit within the buffer so we can just replace bytes.
-            const dst = dst: {
-                const ptr = self.buffer.msgSend(?[*]u8, objc.sel("contents"), .{}) orelse {
-                    log.warn("buffer contents ptr is null", .{});
-                    return error.MetalFailed;
-                };
+        fn grow(self: *Self, total_len: usize) !void {
+            const new = try init(self.opts, total_len * 2);
+            self.deinit();
+            self.* = new;
+        }
 
-                break :dst ptr[0..req_bytes];
+        fn contents(self: *const Self) ![*]u8 {
+            return self.buffer.msgSend(?[*]u8, objc.sel("contents"), .{}) orelse {
+                log.warn("buffer contents ptr is null", .{});
+                return error.MetalFailed;
             };
+        }
 
-            var i: usize = 0;
-
-            for (lists) |list| {
-                const ptr = @as([*]const u8, @ptrCast(list.items.ptr));
-                @memcpy(dst[i..][0 .. list.items.len * @sizeOf(T)], ptr);
-                i += list.items.len * @sizeOf(T);
-            }
-
-            // If we're using the managed resource storage mode, then
-            // we need to signal Metal to synchronize the buffer data.
-            //
-            // Ref: https://developer.apple.com/documentation/metal/synchronizing-a-managed-resource-in-macos?language=objc
-            if (self.opts.resource_options.storage_mode == .managed) {
-                self.buffer.msgSend(
-                    void,
-                    "didModifyRange:",
-                    .{macos.foundation.Range.init(0, req_bytes)},
-                );
-            }
-
-            return total_len;
+        fn didModify(self: *const Self, offset: usize, len: usize) void {
+            if (self.opts.resource_options.storage_mode != .managed) return;
+            self.buffer.msgSend(
+                void,
+                "didModifyRange:",
+                .{macos.foundation.Range.init(offset, len)},
+            );
         }
     };
 }

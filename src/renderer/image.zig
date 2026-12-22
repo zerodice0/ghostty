@@ -24,6 +24,15 @@ pub const State = struct {
     /// then by z-index.
     kitty_placements: std.ArrayList(Placement),
 
+    /// The produced list can change independently of the render state's
+    /// generation, for example if preparing an image fails.
+    kitty_list_revision: u64 = 0,
+
+    /// Immutable instance buffers in placement order. Only the draw side
+    /// may create or release these, with a current graphics context.
+    kitty_buffers: std.ArrayList(?KittyBuffer) = .empty,
+    kitty_buffers_revision: ?u64 = 0,
+
     /// Where the layers of `kitty_placements` end. Placements before
     /// `kitty_bg_end` are drawn below the cell backgrounds. Placements
     /// from `kitty_bg_end` up to `kitty_text_end` are drawn below the
@@ -47,6 +56,13 @@ pub const State = struct {
     /// Overlays
     overlay_placements: std.ArrayList(Placement),
 
+    const InstanceBuffer = GraphicsAPI.Buffer(GraphicsAPI.shaders.Image);
+
+    const KittyBuffer = struct {
+        placement: Placement,
+        buffer: InstanceBuffer,
+    };
+
     pub const empty: State = .{
         .images = .empty,
         .kitty_placements = .empty,
@@ -65,6 +81,52 @@ pub const State = struct {
         }
         self.kitty_placements.deinit(alloc);
         self.overlay_placements.deinit(alloc);
+        self.releaseKittyBuffers();
+        self.kitty_buffers.deinit(alloc);
+    }
+
+    pub fn releaseKittyBuffers(self: *State) void {
+        for (self.kitty_buffers.items) |*slot| {
+            if (slot.*) |*entry| entry.buffer.deinit();
+        }
+        self.kitty_buffers.clearRetainingCapacity();
+        self.kitty_buffers_revision = null;
+    }
+
+    /// Keep buffers only for placements still at the same position in the
+    /// ordered list with identical geometry and image identity.
+    fn syncKittyBuffers(self: *State, alloc: Allocator) void {
+        if (self.kitty_buffers_revision) |revision| {
+            if (revision == self.kitty_list_revision) return;
+        }
+
+        const placements = self.kitty_placements.items;
+        if (self.kitty_buffers.items.len > placements.len) {
+            for (self.kitty_buffers.items[placements.len..]) |*slot| {
+                if (slot.*) |*entry| entry.buffer.deinit();
+            }
+            self.kitty_buffers.shrinkRetainingCapacity(placements.len);
+        }
+
+        const kept_len = self.kitty_buffers.items.len;
+        for (self.kitty_buffers.items, placements[0..kept_len]) |*slot, *placement| {
+            if (slot.*) |*entry| {
+                if (std.meta.eql(entry.placement, placement.*)) continue;
+                entry.buffer.deinit();
+                slot.* = null;
+            }
+        }
+
+        if (kept_len < placements.len) {
+            // A cache allocation failure only leaves the uncached tail on
+            // the transient path. No placement is lost.
+            self.kitty_buffers.resize(alloc, placements.len) catch |err| {
+                log.warn("error allocating image buffer cache err={}", .{err});
+                return;
+            };
+            @memset(self.kitty_buffers.items[kept_len..], null);
+        }
+        self.kitty_buffers_revision = self.kitty_list_revision;
     }
 
     /// Upload any images to the GPU that need to be uploaded,
@@ -99,6 +161,7 @@ pub const State = struct {
             }
         }
 
+        self.syncKittyBuffers(alloc);
         return success;
     }
 
@@ -120,14 +183,14 @@ pub const State = struct {
         pass: *GraphicsAPI.RenderPass,
         placement_type: DrawPlacements,
     ) void {
-        const placements: []const Placement = switch (placement_type) {
-            .kitty_below_bg => self.kitty_placements.items[0..self.kitty_bg_end],
-            .kitty_below_text => self.kitty_placements.items[self.kitty_bg_end..self.kitty_text_end],
-            .kitty_above_text => self.kitty_placements.items[self.kitty_text_end..],
-            .overlay => self.overlay_placements.items,
+        const placements: []const Placement, const start: usize = switch (placement_type) {
+            .kitty_below_bg => .{ self.kitty_placements.items[0..self.kitty_bg_end], 0 },
+            .kitty_below_text => .{ self.kitty_placements.items[self.kitty_bg_end..self.kitty_text_end], self.kitty_bg_end },
+            .kitty_above_text => .{ self.kitty_placements.items[self.kitty_text_end..], self.kitty_text_end },
+            .overlay => .{ self.overlay_placements.items, 0 },
         };
 
-        for (placements) |p| {
+        for (placements, start..) |*p, i| {
             // Look up the image
             const image = self.images.get(p.image_id) orelse {
                 log.warn("image not found for placement image_id={}", .{p.image_id});
@@ -145,38 +208,33 @@ pub const State = struct {
                 },
             };
 
-            // Create our vertex buffer, which is always exactly one item.
-            // future(mitchellh): we can group rendering multiple instances of a single image
-            var buf = GraphicsAPI.Buffer(GraphicsAPI.shaders.Image).initFill(
-                api.imageBufferOptions(),
-                &.{.{
-                    .grid_pos = .{
-                        @as(f32, @floatFromInt(p.x)),
-                        @as(f32, @floatFromInt(p.y)),
-                    },
+            const slot = if (placement_type != .overlay and i < self.kitty_buffers.items.len)
+                &self.kitty_buffers.items[i]
+            else
+                null;
+            const buf = buf: {
+                if (slot) |cache| {
+                    if (cache.*) |*entry| break :buf entry.buffer;
+                }
 
-                    .cell_offset = .{
-                        @as(f32, @floatFromInt(p.cell_offset_x)),
-                        @as(f32, @floatFromInt(p.cell_offset_y)),
-                    },
-
+                const new = InstanceBuffer.initFill(api.imageBufferOptions(), &.{.{
+                    .grid_pos = .{ @floatFromInt(p.x), @floatFromInt(p.y) },
+                    .cell_offset = .{ @floatFromInt(p.cell_offset_x), @floatFromInt(p.cell_offset_y) },
                     .source_rect = .{
-                        @as(f32, @floatFromInt(p.source_x)),
-                        @as(f32, @floatFromInt(p.source_y)),
-                        @as(f32, @floatFromInt(p.source_width)),
-                        @as(f32, @floatFromInt(p.source_height)),
+                        @floatFromInt(p.source_x),
+                        @floatFromInt(p.source_y),
+                        @floatFromInt(p.source_width),
+                        @floatFromInt(p.source_height),
                     },
-
-                    .dest_size = .{
-                        @as(f32, @floatFromInt(p.width)),
-                        @as(f32, @floatFromInt(p.height)),
-                    },
-                }},
-            ) catch |err| {
-                log.warn("error creating image vertex buffer err={}", .{err});
-                continue;
+                    .dest_size = .{ @floatFromInt(p.width), @floatFromInt(p.height) },
+                }}) catch |err| {
+                    log.warn("error creating image vertex buffer err={}", .{err});
+                    continue;
+                };
+                if (slot) |cache| cache.* = .{ .placement = p.*, .buffer = new };
+                break :buf new;
             };
-            defer buf.deinit();
+            defer if (slot == null) buf.deinit();
 
             pass.step(.{
                 .pipeline = pipeline,
@@ -287,6 +345,7 @@ pub const State = struct {
         // We always clear our previous placements no matter what because
         // we rebuild them from scratch.
         self.kitty_placements.clearRetainingCapacity();
+        self.kitty_list_revision += 1;
 
         // Go through our known images and if there are any that are no longer
         // in use then mark them to be freed.

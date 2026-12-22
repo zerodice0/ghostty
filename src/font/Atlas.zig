@@ -50,6 +50,13 @@ modified: std.atomic.Value(usize) = .{ .raw = 0 },
 /// a resize operation.
 resized: std.atomic.Value(usize) = .{ .raw = 0 },
 
+/// The journal holds the changes after `dirty_base`, through `modified`.
+/// Like `data`, the journal is protected by the owner's atlas lock.
+dirty_base: usize = 0,
+dirty_regions: [dirty_capacity]Region = undefined,
+
+const dirty_capacity = 32;
+
 pub const Format = enum(u8) {
     /// 1 byte per pixel grayscale.
     grayscale = 0,
@@ -86,6 +93,49 @@ pub const Region = extern struct {
     width: u32,
     height: u32,
 };
+
+/// Return the bounding rectangle of writes since the given generation.
+/// A new texture or a generation outside the journal needs the entire atlas.
+pub fn dirtyRegionSince(self: *const Atlas, previous: ?usize) ?Region {
+    const generation = self.modified.load(.monotonic);
+    if (previous) |synced| {
+        const age = generation -% synced;
+        if (age <= generation -% self.dirty_base) {
+            var result: ?Region = null;
+            for (0..age) |i| {
+                const region = self.dirty_regions[(generation -% i) % dirty_capacity];
+                if (region.width == 0 or region.height == 0) continue;
+                result = if (result) |r| blk: {
+                    const x = @min(r.x, region.x);
+                    const y = @min(r.y, region.y);
+                    break :blk .{
+                        .x = x,
+                        .y = y,
+                        .width = @max(r.x + r.width, region.x + region.width) - x,
+                        .height = @max(r.y + r.height, region.y + region.height) - y,
+                    };
+                } else region;
+            }
+            return result;
+        }
+    }
+
+    return .{ .x = 0, .y = 0, .width = self.size, .height = self.size };
+}
+
+fn recordModification(self: *Atlas, region: ?Region) void {
+    const generation = self.modified.load(.monotonic) +% 1;
+    if (region) |r| {
+        self.dirty_regions[generation % dirty_capacity] = r;
+        if (generation -% self.dirty_base > dirty_capacity) {
+            self.dirty_base = generation -% dirty_capacity;
+        }
+    } else {
+        self.dirty_base = generation;
+    }
+
+    self.modified.store(generation, .monotonic);
+}
 
 /// Number of nodes to preallocate in the list on init.
 ///
@@ -212,7 +262,7 @@ pub fn reserve(
 /// Attempts to fit a rectangle of width x height into the node at idx.
 /// The return value is the y within the texture where the rectangle can be
 /// placed. The x is the same as the node.
-fn fit(self: Atlas, idx: usize, width: u32, height: u32) ?u32 {
+fn fit(self: *const Atlas, idx: usize, width: u32, height: u32) ?u32 {
     // If the added width exceeds our texture size, it doesn't fit.
     const node = self.nodes.items[idx];
     if ((node.x + width) > (self.size - 1)) return null;
@@ -271,7 +321,7 @@ pub fn set(self: *Atlas, reg: Region, data: []const u8) void {
         );
     }
 
-    _ = self.modified.fetchAdd(1, .monotonic);
+    self.recordModification(reg);
 }
 
 /// Like `set` but allows specifying a width for the source data and an
@@ -302,7 +352,7 @@ pub fn setFromLarger(
         );
     }
 
-    _ = self.modified.fetchAdd(1, .monotonic);
+    self.recordModification(reg);
 }
 
 pub const grow_tw = tripwire.module(enum {
@@ -359,13 +409,12 @@ pub fn grow(self: *Atlas, alloc: Allocator, size_new: u32) Allocator.Error!void 
     });
 
     // We are both modified and resized
-    _ = self.modified.fetchAdd(1, .monotonic);
+    self.recordModification(null);
     _ = self.resized.fetchAdd(1, .monotonic);
 }
 
 // Empty the atlas. This doesn't reclaim any previously allocated memory.
 pub fn clear(self: *Atlas) void {
-    _ = self.modified.fetchAdd(1, .monotonic);
     @memset(self.data, 0);
     self.nodes.clearRetainingCapacity();
 
@@ -373,6 +422,7 @@ pub fn clear(self: *Atlas) void {
     // and is the initial rectangle we fit our regions in. We keep a 1px border
     // to avoid artifacting when sampling the texture.
     self.nodes.appendAssumeCapacity(.{ .x = 1, .y = 1, .width = self.size - 2 });
+    self.recordModification(null);
 }
 
 /// Dump the atlas as a PPM to a writer, for debug purposes.
@@ -577,6 +627,50 @@ pub const Wasm = struct {
         try testing.expect(atlas.modified);
     }
 };
+
+test "dirty region journal covers different texture generations" {
+    var atlas = try init(testing.allocator, 16, .grayscale);
+    defer atlas.deinit(testing.allocator);
+
+    const first = atlas.modified.load(.monotonic);
+    const a = try atlas.reserve(testing.allocator, 2, 3);
+    atlas.set(a, &.{ 1, 2, 3, 4, 5, 6 });
+    const second = atlas.modified.load(.monotonic);
+    const b = try atlas.reserve(testing.allocator, 1, 2);
+    atlas.setFromLarger(b, &.{ 0, 7, 0, 8 }, 2, 1, 0);
+    const third = atlas.modified.load(.monotonic);
+
+    try testing.expectEqual(Region{ .x = 1, .y = 1, .width = 3, .height = 3 }, atlas.dirtyRegionSince(first).?);
+    try testing.expectEqual(b, atlas.dirtyRegionSince(second).?);
+    try testing.expectEqual(null, atlas.dirtyRegionSince(third));
+    try testing.expectEqual(Region{ .x = 0, .y = 0, .width = 16, .height = 16 }, atlas.dirtyRegionSince(null).?);
+}
+
+test "dirty region journal falls back after overflow, clear, or growth" {
+    var atlas = try init(testing.allocator, 16, .grayscale);
+    defer atlas.deinit(testing.allocator);
+    const full: Region = .{ .x = 0, .y = 0, .width = 16, .height = 16 };
+
+    const region = try atlas.reserve(testing.allocator, 1, 1);
+    const oldest = atlas.modified.load(.monotonic);
+    for (0..dirty_capacity) |_| atlas.set(region, &.{1});
+    try testing.expectEqual(region, atlas.dirtyRegionSince(oldest).?);
+    atlas.set(region, &.{2});
+    try testing.expectEqual(full, atlas.dirtyRegionSince(oldest).?);
+    try testing.expectEqual(region, atlas.dirtyRegionSince(oldest + 1).?);
+
+    const before_clear = atlas.modified.load(.monotonic);
+    atlas.clear();
+    const cleared = atlas.modified.load(.monotonic);
+    try testing.expectEqual(full, atlas.dirtyRegionSince(before_clear).?);
+    const next = try atlas.reserve(testing.allocator, 2, 1);
+    atlas.set(next, &.{ 1, 2 });
+    try testing.expectEqual(next, atlas.dirtyRegionSince(cleared).?);
+
+    const before_grow = atlas.modified.load(.monotonic);
+    try atlas.grow(testing.allocator, 32);
+    try testing.expectEqual(Region{ .x = 0, .y = 0, .width = 32, .height = 32 }, atlas.dirtyRegionSince(before_grow).?);
+}
 
 test "exact fit" {
     const alloc = testing.allocator;

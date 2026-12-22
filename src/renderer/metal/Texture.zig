@@ -97,6 +97,20 @@ pub fn replaceRegion(
     height: usize,
     data: []const u8,
 ) error{}!void {
+    return self.replaceRegionStrided(x, y, width, height, width, data);
+}
+
+/// Replace a region using tightly arranged pixels and a source row stride
+/// specified in pixels, not bytes.
+pub fn replaceRegionStrided(
+    self: Self,
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    row_length: usize,
+    data: []const u8,
+) error{}!void {
     self.texture.msgSend(
         void,
         objc.sel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),
@@ -111,7 +125,7 @@ pub fn replaceRegion(
             },
             @as(c_ulong, 0),
             @as(*const anyopaque, data.ptr),
-            @as(c_ulong, self.bpp * width),
+            @as(c_ulong, self.bpp * row_length),
         },
     );
 }

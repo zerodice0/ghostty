@@ -91,6 +91,55 @@ pub fn replaceRegion(
 ) Error!void {
     const texbind = self.texture.bind(self.target) catch return error.OpenGLFailed;
     defer texbind.unbind();
+    try self.replaceBoundRegion(texbind, x, y, width, height, data);
+}
+
+/// Replace a region using tightly arranged pixels and a source row stride
+/// specified in pixels, not bytes.
+pub fn replaceRegionStrided(
+    self: Self,
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    row_length: usize,
+    data: []const u8,
+) Error!void {
+    const texbind = self.texture.bind(self.target) catch return error.OpenGLFailed;
+    defer texbind.unbind();
+
+    const row_pixels: gl.c.GLint = if (row_length == width) 0 else @intCast(row_length);
+    var old_row_length: gl.c.GLint = 0;
+    var old_alignment: gl.c.GLint = 4;
+    gl.glad.context.GetIntegerv.?(gl.c.GL_UNPACK_ROW_LENGTH, &old_row_length);
+    gl.glad.context.GetIntegerv.?(gl.c.GL_UNPACK_ALIGNMENT, &old_alignment);
+    const change_alignment = row_length % @as(usize, @intCast(old_alignment)) != 0;
+
+    defer if (old_row_length != row_pixels) {
+        gl.glad.context.PixelStorei.?(gl.c.GL_UNPACK_ROW_LENGTH, old_row_length);
+    };
+    defer if (change_alignment) {
+        gl.glad.context.PixelStorei.?(gl.c.GL_UNPACK_ALIGNMENT, old_alignment);
+    };
+    if (old_row_length != row_pixels) {
+        gl.glad.context.PixelStorei.?(gl.c.GL_UNPACK_ROW_LENGTH, row_pixels);
+    }
+    if (change_alignment) {
+        gl.glad.context.PixelStorei.?(gl.c.GL_UNPACK_ALIGNMENT, 1);
+    }
+
+    try self.replaceBoundRegion(texbind, x, y, width, height, data);
+}
+
+fn replaceBoundRegion(
+    self: Self,
+    texbind: gl.Texture.Binding,
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    data: []const u8,
+) Error!void {
     texbind.subImage2D(
         0,
         @intCast(x),
