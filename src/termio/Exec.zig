@@ -408,65 +408,55 @@ pub fn queueWrite(
     linefeed: bool,
 ) !void {
     _ = self;
-    const exec = &td.backend.exec;
+    try td.backend.exec.queueWrites(alloc, td.loop, &.{data}, linefeed);
+}
 
-    // If our process is exited then we don't send any more writes.
-    if (exec.exited) return;
+/// Maximum bytes in one PTY write request.
+const write_buffer_size = 256;
 
-    // We go through and chunk the data if necessary to fit into
-    // our cached buffers that we can queue to the stream.
-    var i: usize = 0;
-    while (i < data.len) {
-        const w = try exec.write_pool.create(alloc);
-        w.td = exec;
-        const buf = &w.buf;
-        const slice = slice: {
-            // The maximum end index is either the end of our data or
-            // the end of our buffer, whichever is smaller.
-            const max = @min(data.len, i + buf.len);
+/// Packs input directly into the bounded buffers owned by queued writes.
+const WriteBatch = struct {
+    chunks: []const []const u8,
+    current: []const u8 = &.{},
 
-            // Fast
+    fn hasData(self: *WriteBatch) bool {
+        while (self.current.len == 0) {
+            if (self.chunks.len == 0) return false;
+            self.current = self.chunks[0];
+            self.chunks = self.chunks[1..];
+        }
+        return true;
+    }
+
+    fn fill(self: *WriteBatch, buf: *[write_buffer_size]u8, linefeed: bool) []u8 {
+        var written: usize = 0;
+        while (written < buf.len and self.hasData()) {
+            const src = self.current;
             if (!linefeed) {
-                fastmem.copy(u8, buf, data[i..max]);
-                const len = max - i;
-                i = max;
-                break :slice buf[0..len];
+                const len = @min(buf.len - written, src.len);
+                fastmem.copy(u8, buf[written..], src[0..len]);
+                written += len;
+                self.current = src[len..];
+                continue;
             }
 
-            // Slow, have to replace \r with \r\n
-            var buf_i: usize = 0;
-            while (i < data.len and buf_i < buf.len - 1) {
-                const ch = data[i];
-                i += 1;
-
-                if (ch != '\r') {
-                    buf[buf_i] = ch;
-                    buf_i += 1;
-                    continue;
+            for (src, 0..) |byte, i| {
+                const len: usize = if (byte == '\r') 2 else 1;
+                if (len > buf.len - written) {
+                    // Leave CRLF together in the next write.
+                    self.current = src[i..];
+                    return buf[0..written];
                 }
 
-                // CRLF
-                buf[buf_i] = '\r';
-                buf[buf_i + 1] = '\n';
-                buf_i += 2;
+                buf[written] = byte;
+                if (len == 2) buf[written + 1] = '\n';
+                written += len;
             }
-
-            break :slice buf[0..buf_i];
-        };
-
-        //for (slice) |b| log.warn("write: {x}", .{b});
-
-        exec.write_stream.queueWrite(
-            td.loop,
-            &exec.write_queue,
-            &w.req,
-            .{ .slice = slice },
-            ThreadData.Write,
-            w,
-            ttyWrite,
-        );
+            self.current = &.{};
+        }
+        return buf[0..written];
     }
-}
+};
 
 fn ttyWrite(
     w_: ?*ThreadData.Write,
@@ -504,7 +494,7 @@ pub const ThreadData = struct {
         req: xev.WriteRequest,
 
         /// The buffer for the data being written.
-        buf: [64]u8,
+        buf: [write_buffer_size]u8,
     };
 
     /// Process start time and boolean of whether its already exited.
@@ -546,6 +536,33 @@ pub const ThreadData = struct {
     /// to prevent unnecessary locking of expensive mutexes.
     termios_mode: ptypkg.Mode = .{},
 
+    pub fn queueWrites(
+        self: *ThreadData,
+        alloc: Allocator,
+        loop: *xev.Loop,
+        chunks: []const []const u8,
+        linefeed: bool,
+    ) !void {
+        if (self.exited) return;
+
+        var batch: WriteBatch = .{ .chunks = chunks };
+        while (batch.hasData()) {
+            const w = try self.write_pool.create(alloc);
+            w.td = self;
+            const slice = batch.fill(&w.buf, linefeed);
+
+            self.write_stream.queueWrite(
+                loop,
+                &self.write_queue,
+                &w.req,
+                .{ .slice = slice },
+                Write,
+                w,
+                ttyWrite,
+            );
+        }
+    }
+
     pub fn deinit(self: *ThreadData, alloc: Allocator) void {
         _ = posix.system.close(self.read_thread_pipe);
 
@@ -564,6 +581,24 @@ pub const ThreadData = struct {
         self.termios_timer.deinit();
     }
 };
+
+test "PTY write batch preserves byte order across a full buffer" {
+    const testing = std.testing;
+    const prefix: [write_buffer_size - 1]u8 = @splat('a');
+    const full = prefix ++ [_]u8{'\r'};
+    const chunks: []const []const u8 = &.{ &prefix, "", "\r", "bc" };
+    var write: ThreadData.Write = undefined;
+
+    var plain: WriteBatch = .{ .chunks = chunks };
+    try testing.expectEqualStrings(&full, plain.fill(&write.buf, false));
+    try testing.expectEqualStrings("bc", plain.fill(&write.buf, false));
+    try testing.expect(!plain.hasData());
+
+    var linefeed: WriteBatch = .{ .chunks = chunks };
+    try testing.expectEqualStrings(&prefix, linefeed.fill(&write.buf, true));
+    try testing.expectEqualStrings("\r\nbc", linefeed.fill(&write.buf, true));
+    try testing.expect(!linefeed.hasData());
+}
 
 pub const Config = struct {
     command: ?configpkg.Command = null,

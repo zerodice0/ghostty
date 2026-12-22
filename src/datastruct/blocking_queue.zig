@@ -192,16 +192,21 @@ pub fn BlockingQueue(
         pub const DrainIterator = struct {
             queue: *Self,
 
-            pub fn next(self: *DrainIterator) ?T {
+            /// Inspect the next value without removing it. The pointer
+            /// must not be used after releasing the queue lock.
+            pub fn peek(self: *const DrainIterator) ?*const T {
                 if (self.queue.len == 0) return null;
+                return &self.queue.data[self.queue.read];
+            }
 
-                // Read and account
-                const n = self.queue.read;
+            pub fn next(self: *DrainIterator) ?T {
+                const value = self.peek() orelse return null;
+
                 self.queue.read += 1;
                 if (self.queue.read >= bounds) self.queue.read -= bounds;
                 self.queue.len -= 1;
 
-                return self.queue.data[n];
+                return value.*;
             }
 
             pub fn deinit(self: *DrainIterator, io: std.Io) void {

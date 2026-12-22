@@ -298,7 +298,19 @@ fn drainMailbox(
     }
 
     var redraw: bool = false;
-    while (mailbox.pop(global.io())) |message| {
+    var writes: termio.Mailbox.WriteBatch = .{};
+    while (true) {
+        const message = switch (io.mailbox.pop(&writes)) {
+            .empty => break,
+            .writes => {
+                defer writes.deinit();
+                log.debug("mailbox write batch messages={}", .{writes.len});
+                try io.queueWrites(data, writes.slices(), self.flags.linefeed_mode);
+                continue;
+            },
+            .control => |v| v,
+        };
+
         // Only controls that can affect the renderer need their own wake.
         // Protocol replies and watchdog requests are not frame boundaries.
         redraw = redraw or switch (message) {
@@ -349,24 +361,7 @@ fn drainMailbox(
             .start_synchronized_output => self.startSynchronizedOutput(cb),
             .linefeed_mode => |v| self.flags.linefeed_mode = v,
             .focused => |v| try io.focusGained(data, v),
-            .write_small => |v| try io.queueWrite(
-                data,
-                v.data[0..v.len],
-                self.flags.linefeed_mode,
-            ),
-            .write_stable => |v| try io.queueWrite(
-                data,
-                v,
-                self.flags.linefeed_mode,
-            ),
-            .write_alloc => |v| {
-                defer v.alloc.free(v.data);
-                try io.queueWrite(
-                    data,
-                    v.data,
-                    self.flags.linefeed_mode,
-                );
-            },
+            .write_small, .write_stable, .write_alloc => unreachable,
         }
     }
 

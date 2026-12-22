@@ -12,7 +12,8 @@ const log = std.log.scoped(.io_writer);
 /// Typically used by a multi-threaded application. The capacity is
 /// hardcoded to a value that empirically has made sense for Ghostty usage
 /// but I'm open to changing it with good arguments.
-const Queue = BlockingQueue(termio.Message, 64);
+const queue_capacity = 64;
+const Queue = BlockingQueue(termio.Message, queue_capacity);
 
 /// The location to where write-related messages are sent.
 pub const Mailbox = union(enum) {
@@ -52,6 +53,59 @@ pub const Mailbox = union(enum) {
                 v.wakeup.deinit();
             },
         }
+    }
+
+    pub const WriteBatch = struct {
+        messages: [queue_capacity]termio.Message = undefined,
+        chunks: [queue_capacity][]const u8 = undefined,
+        len: usize = 0,
+
+        pub fn slices(self: *WriteBatch) []const []const u8 {
+            for (self.messages[0..self.len], self.chunks[0..self.len]) |*msg, *chunk| {
+                chunk.* = switch (msg.*) {
+                    .write_small => |*v| v.data[0..v.len],
+                    .write_stable => |v| v,
+                    .write_alloc => |v| v.data,
+                    else => unreachable,
+                };
+            }
+            return self.chunks[0..self.len];
+        }
+
+        pub fn deinit(self: *WriteBatch) void {
+            for (self.messages[0..self.len]) |*msg| msg.deinit();
+            self.len = 0;
+        }
+    };
+
+    const Next = union(enum) {
+        empty,
+        writes,
+        control: termio.Message,
+    };
+
+    pub fn pop(self: *Mailbox, writes: *WriteBatch) Next {
+        return popBatch(self.spsc.queue, global.io(), writes);
+    }
+
+    fn popBatch(queue: *Queue, io: std.Io, writes: *WriteBatch) Next {
+        var it = queue.drain(io);
+        defer it.deinit(io);
+
+        // Leave controls in the queue until earlier writes are submitted.
+        // Neither the PTY nor control handlers run with the queue locked.
+        while (it.peek()) |msg| switch (msg.*) {
+            .write_small, .write_stable, .write_alloc => {
+                writes.messages[writes.len] = it.next().?;
+                writes.len += 1;
+            },
+            else => return if (writes.len == 0)
+                .{ .control = it.next().? }
+            else
+                .writes,
+        };
+
+        return if (writes.len == 0) .empty else .writes;
     }
 
     /// Sends the given message without notifying there are messages.
@@ -107,3 +161,40 @@ pub const Mailbox = union(enum) {
         }
     }
 };
+
+test "mailbox batches consecutive PTY writes up to a control or empty queue" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var queue: Queue = .{};
+    defer while (queue.pop(io)) |msg| msg.deinit();
+
+    const small = try termio.Message.writeReq(alloc, @as([]const u8, "small\r"));
+    const owned = try alloc.dupe(u8, "owned");
+    _ = queue.push(io, small, .instant);
+    _ = queue.push(io, .{ .write_stable = "stable" }, .instant);
+    _ = queue.push(io, .{ .write_alloc = .{ .alloc = alloc, .data = owned } }, .instant);
+    _ = queue.push(io, .{ .linefeed_mode = true }, .instant);
+    _ = queue.push(io, .{ .write_stable = "\rafter" }, .instant);
+
+    var batch: Mailbox.WriteBatch = .{};
+    defer batch.deinit();
+
+    try testing.expect(Mailbox.popBatch(&queue, io, &batch) == .writes);
+    const chunks = batch.slices();
+    try testing.expectEqual(3, chunks.len);
+    try testing.expectEqualStrings("small\r", chunks[0]);
+    try testing.expectEqualStrings("stable", chunks[1]);
+    try testing.expectEqualStrings("owned", chunks[2]);
+    batch.deinit();
+
+    const next = Mailbox.popBatch(&queue, io, &batch);
+    try testing.expect(next == .control and next.control == .linefeed_mode);
+    try testing.expect(next.control.linefeed_mode);
+
+    try testing.expect(Mailbox.popBatch(&queue, io, &batch) == .writes);
+    try testing.expectEqual(1, batch.len);
+    try testing.expectEqualStrings("\rafter", batch.slices()[0]);
+    batch.deinit();
+    try testing.expect(Mailbox.popBatch(&queue, io, &batch) == .empty);
+}

@@ -459,6 +459,19 @@ pub inline fn queueWrite(
     try self.backend.queueWrite(self.alloc, td, data, linefeed);
 }
 
+/// Queue consecutive mailbox writes in order. The backend copies the data
+/// before returning, so the caller can release the messages immediately.
+pub inline fn queueWrites(
+    self: *Termio,
+    td: *ThreadData,
+    chunks: []const []const u8,
+    linefeed: bool,
+) !void {
+    switch (td.backend) {
+        .exec => |*exec| try exec.queueWrites(self.alloc, td.loop, chunks, linefeed),
+    }
+}
+
 /// Update the configuration.
 pub fn changeConfig(self: *Termio, td: *ThreadData, config: *DerivedConfig) !void {
     // The remainder of this function is modifying terminal state or
