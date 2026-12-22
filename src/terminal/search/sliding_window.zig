@@ -90,10 +90,21 @@ pub const SlidingWindow = struct {
         node: *PageList.List.Node,
         serial: u64,
         rows: size.CellCountInt,
+        /// Always in forward order, regardless of the byte buffer's direction.
         cell_map: std.ArrayList(point.Coordinate),
 
         pub fn deinit(self: *Meta, alloc: Allocator) void {
             self.cell_map.deinit(alloc);
+        }
+
+        inline fn coordinateAt(self: *const Meta, direction: Direction, offset: usize) point.Coordinate {
+            const points = self.cell_map.items;
+            return points[
+                switch (direction) {
+                    .forward => offset,
+                    .reverse => points.len - 1 - offset,
+                }
+            ];
         }
     };
 
@@ -371,8 +382,8 @@ pub const SlidingWindow = struct {
                     @branchHint(.likely);
 
                     // The entire highlight is within this meta.
-                    const start_map = meta.cell_map.items[meta_i];
-                    const end_map = meta.cell_map.items[end_i];
+                    const start_map = meta.coordinateAt(self.direction, meta_i);
+                    const end_map = meta.coordinateAt(self.direction, end_i);
                     result.top_x = start_map.x;
                     result.bot_x = end_map.x;
                     self.chunk_buf.appendAssumeCapacity(.{
@@ -392,7 +403,7 @@ pub const SlidingWindow = struct {
                 } else {
                     // We found the meta that contains the start of the match
                     // only. Consume this entire node from our start offset.
-                    const map = meta.cell_map.items[meta_i];
+                    const map = meta.coordinateAt(self.direction, meta_i);
                     result.top_x = map.x;
                     self.chunk_buf.appendAssumeCapacity(.{
                         .node = meta.node,
@@ -441,7 +452,7 @@ pub const SlidingWindow = struct {
                 }
 
                 // We found it
-                const map = meta.cell_map.items[meta_i];
+                const map = meta.coordinateAt(self.direction, meta_i);
                 result.bot_x = map.x;
                 cross_page_end_rows = meta.rows;
                 self.chunk_buf.appendAssumeCapacity(.{
@@ -599,10 +610,8 @@ pub const SlidingWindow = struct {
         };
         errdefer meta.deinit(self.alloc);
 
-        // This is suboptimal but we need to encode the page once to
-        // temporary memory, and then copy it into our circular buffer.
-        // In the future, we should benchmark and see if we can encode
-        // directly into the circular buffer.
+        // Formatting can fail, so stage the bytes before publishing them
+        // alongside the metadata.
         var encoded: std.Io.Writer.Allocating = .init(self.alloc);
         defer encoded.deinit();
 
@@ -649,23 +658,23 @@ pub const SlidingWindow = struct {
             };
         }
 
-        // Get our written data. If we're doing a reverse search then we
-        // need to reverse all our encodings.
-        switch (self.direction) {
-            .forward => {},
-            .reverse => {
-                std.mem.reverse(u8, written);
-                std.mem.reverse(point.Coordinate, meta.cell_map.items);
-            },
-        }
-
-        // Ensure our buffers are big enough to store what we need.
         try self.data.ensureUnusedCapacity(self.alloc, written.len);
         try self.meta.ensureUnusedCapacity(self.alloc, 1);
         try self.chunk_buf.ensureTotalCapacity(self.alloc, self.meta.capacity());
 
-        // Append our new node to the circular buffer.
-        self.data.appendSliceAssumeCapacity(written);
+        switch (self.direction) {
+            .forward => self.data.appendSliceAssumeCapacity(written),
+            .reverse => {
+                // The logical append can span both ends of the ring.
+                const slices = self.data.getPtrSlice(self.data.len(), written.len);
+                var end = written.len;
+                for (slices) |dst| {
+                    const src = written[end - dst.len .. end];
+                    for (dst, 0..) |*byte, i| byte.* = src[src.len - 1 - i];
+                    end -= dst.len;
+                }
+            },
+        }
         self.meta.appendAssumeCapacity(meta);
 
         self.assertIntegrity();
@@ -1354,6 +1363,29 @@ test "SlidingWindow single append reversed" {
         } }, s.pages.pointFromPin(.active, sel.end).?);
     }
     try testing.expect(w.next() == null);
+    try testing.expect(w.next() == null);
+}
+
+test "SlidingWindow reverse match maps UTF-8 and trailing newline to cells" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var w: SlidingWindow = try .init(alloc, .reverse, "é界Z\n");
+    defer w.deinit();
+
+    var s: Screen = try .init(testing.io, alloc, .{
+        .cols = 80,
+        .rows = 24,
+        .max_scrollback_bytes = 0,
+    });
+    defer s.deinit();
+    try s.testWriteString("abcdefghijklmnopqrstuvwxyzé界Z");
+
+    _ = try w.append(s.pages.pages.first.?);
+    const match = w.next() orelse return error.TestUnexpectedResult;
+    const sel = match.untracked();
+    try testing.expectEqual(point.Point{ .active = .{ .x = 26, .y = 0 } }, s.pages.pointFromPin(.active, sel.start).?);
+    try testing.expectEqual(point.Point{ .active = .{ .x = 29, .y = 0 } }, s.pages.pointFromPin(.active, sel.end).?);
     try testing.expect(w.next() == null);
 }
 

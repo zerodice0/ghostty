@@ -1313,7 +1313,7 @@ pub const PageFormatter = struct {
                     style_id = 0;
                 }
 
-                const sequence: []const u8 = switch (emit) {
+                const sequence: []const u8 = comptime switch (emit) {
                     // Plaintext just uses standard newlines because newlines
                     // on their own usually move the cursor back in anywhere
                     // you type plaintext.
@@ -1329,36 +1329,13 @@ pub const PageFormatter = struct {
                     .html => "\n",
                 };
 
-                for (0..blank_rows) |_| try writer.writeAll(sequence);
+                try writer.splatBytesAll(sequence, blank_rows);
 
-                // \r and \n map to the row that ends with this newline.
-                // If we're continuing (trailing state) then this will be
-                // in a prior page, so we just map to the first row of this
-                // page.
-                if (self.point_map) |*map| {
-                    const start: Coordinate = if (map.map.items.len > map.base)
-                        map.map.items[map.map.items.len - 1]
-                    else
-                        .{ .x = 0, .y = 0 };
-
-                    // The first one inherits the x value.
-                    map.map.appendNTimes(
-                        map.alloc,
-                        .{ .x = start.x, .y = start.y },
-                        sequence.len,
-                    ) catch return error.WriteFailed;
-
-                    // All others have x = 0 since they reference their prior
-                    // blank line.
-                    for (1..blank_rows) |y_offset_usize| {
-                        const y_offset: size.CellCountInt = @intCast(y_offset_usize);
-                        map.map.appendNTimes(
-                            map.alloc,
-                            .{ .x = 0, .y = start.y + y_offset },
-                            sequence.len,
-                        ) catch return error.WriteFailed;
-                    }
-                }
+                if (self.point_map) |*map| try appendNewlinePoints(
+                    map,
+                    blank_rows,
+                    sequence.len,
+                );
 
                 blank_rows = 0;
             }
@@ -1733,9 +1710,9 @@ pub const PageFormatter = struct {
         return .{ .rows = blank_rows, .cells = blank_cells };
     }
 
-    /// Fast path for writing runs of simple cells: single-codepoint cells
-    /// that require no style or hyperlink handling. Output bytes are
-    /// batched into a stack buffer to avoid per-cell writer dispatch.
+    /// Writes runs of text cells with no style or hyperlink transitions.
+    /// Bytes are staged in the writer's unused buffer or, for writers
+    /// without enough contiguous space, in a bounded stack buffer.
     /// Returns the number of cells consumed, which may be zero if the
     /// first cell isn't eligible for the fast path (in which case the
     /// caller must handle it via the slow path).
@@ -1777,154 +1754,237 @@ pub const PageFormatter = struct {
     ) std.Io.Writer.Error!usize {
         assert(track_points == (self.point_map != null));
 
-        // The largest single-cell encoding must fit after a flush: the
-        // HTML entity for the maximum codepoint ("&#2097151;") is 10
-        // bytes, escapes are up to 6.
-        const max_encoding_len = 16;
-        var buf: [512]u8 = undefined;
-        var len: usize = 0;
+        var buf: RunBuffer = .{};
+        buf.reset(writer);
         var pending: usize = blank_cells.*;
+        const trim = emit == .plain and self.opts.trim;
 
         var i: usize = 0;
-        while (i < cells.len) : (i += 1) {
-            const cell = &cells[i];
+        run: while (i < cells.len) {
+            if ((!hyperlinks or run_hyperlink_id == null) and
+                pending == 0 and cells.len - i >= ascii_lanes)
+            {
+                if (buf.remaining().len < ascii_lanes) try buf.flush(writer);
 
-            // Spacers produce no output, matching the slow path which
-            // skips them before any blank/style handling.
-            switch (cell.wide) {
-                .narrow, .wide => {},
-                .spacer_head, .spacer_tail => continue,
-            }
-
-            // Only text cells: bg-color cells synthesize styles and take
-            // the slow path.
-            switch (cell.content_tag) {
-                .codepoint, .codepoint_grapheme => {},
-                .bg_color_palette, .bg_color_rgb => break,
-            }
-
-            if (comptime formatStyled(emit)) {
-                // Style transition, take the slow path.
-                if (cell.style_id != run_style_id) break;
-            }
-
-            const cp: u21 = cell.content.codepoint.data;
-
-            // Blank cell accounting, matching the slow path blank block.
-            if (comptime formatStyled(emit)) {
-                // Styled formats only treat unstyled empty cells as
-                // blank; anything else (including spaces) is written
-                // so that styling is preserved.
-                if (cp == 0 and cell.wide == .narrow and run_style_id == 0) {
-                    pending += 1;
-                    continue;
-                }
-            } else {
-                // Cells with no text are blank.
-                if (cp == 0) {
-                    pending += 1;
-                    continue;
-                }
-
-                // Trailing spaces are blank.
-                if (cp == ' ' and self.opts.trim) {
-                    pending += 1;
-                    continue;
-                }
-            }
-
-            // Hyperlink state must be stable within a run: any non-blank
-            // cell must belong to the currently open hyperlink (or none).
-            // Transitions take the slow path. This is checked after blank
-            // accounting because blank cells never touch hyperlink state.
-            if (comptime hyperlinks) {
-                if (cell.hyperlink) {
-                    const run_id = run_hyperlink_id orelse break;
-                    const cell_id = self.page.lookupHyperlink(cell) orelse break;
-                    if (cell_id != run_id) break;
-                } else if (run_hyperlink_id != null) break;
-            }
-
-            // The page coordinate of this cell, for point tracking.
-            const x: size.CellCountInt = @intCast(run_x + i);
-
-            // This cell produces output: materialize accumulated blanks.
-            // VT steps over them (CUF), which the caller guarantees stays
-            // on this row.
-            if (comptime emit == .vt) if (pending > 0) {
-                try writer.writeAll(buf[0..len]);
-                len = 0;
-                try self.writeBlankStep(writer, pending, x, run_y);
-                pending = 0;
-            };
-
-            if (pending > 0) {
-                if (track_points) try self.appendBlankPoints(
-                    &self.point_map.?,
-                    pending,
-                    x,
-                    run_y,
+                const n = writeAsciiBlocks(
+                    emit,
+                    hyperlinks,
+                    track_points,
+                    trim,
+                    cells[i..],
+                    buf.remaining(),
+                    run_style_id,
                 );
-
-                while (pending > 0) {
-                    if (len == buf.len) {
-                        try writer.writeAll(buf[0..len]);
-                        len = 0;
+                if (n > 0) {
+                    if (track_points) {
+                        const map = &self.point_map.?;
+                        const points = map.map.addManyAsSlice(
+                            map.alloc,
+                            n,
+                        ) catch return error.WriteFailed;
+                        fillPointRun(points, .{ .x = @intCast(run_x + i), .y = run_y }, .right);
                     }
-                    const n = @min(pending, buf.len - len);
-                    @memset(buf[len..][0..n], ' ');
-                    len += n;
-                    pending -= n;
+                    buf.len += n;
+                    i += n;
+                    if (i == cells.len) break;
+                    if (cells.len - i >= ascii_lanes and
+                        buf.remaining().len < ascii_lanes) continue;
                 }
             }
 
-            // Flush if the largest possible encoding may not fit.
-            if (len + max_encoding_len > buf.len) {
-                try writer.writeAll(buf[0..len]);
-                len = 0;
-            }
+            // The next block may contain variable-length encodings or
+            // gaps. Finish it without reclassifying the same cells.
+            const end = @min(i + ascii_lanes, cells.len);
+            while (i < end) : (i += 1) {
+                const cell = &cells[i];
 
-            var cell_bytes: usize = 0;
+                switch (cell.wide) {
+                    .narrow, .wide => {},
+                    .spacer_head, .spacer_tail => continue,
+                }
 
-            // Empty (but styled or wide) cells emit a space, matching
-            // writeCell.
-            if (cp == 0) {
-                buf[len] = ' ';
-                len += 1;
-                cell_bytes = 1;
-            } else {
-                cell_bytes = encodeCodepoint(emit, &buf, &len, cp);
+                switch (cell.content_tag) {
+                    .codepoint, .codepoint_grapheme => {},
+                    .bg_color_palette, .bg_color_rgb => break :run,
+                }
 
-                // Multi-codepoint graphemes emit their extra codepoints,
-                // matching writeCell. This is out-of-line to keep the
-                // hot loop for the common single-codepoint case small.
-                if (cell.content_tag == .codepoint_grapheme) {
-                    @branchHint(.unlikely);
-                    cell_bytes += try self.writeGraphemeCps(
-                        emit,
-                        writer,
-                        cell,
-                        &buf,
-                        &len,
+                if (comptime formatStyled(emit)) {
+                    if (cell.style_id != run_style_id) break :run;
+                }
+
+                const cp = cell.content.codepoint.data;
+                const blank = if (comptime formatStyled(emit))
+                    cp == 0 and cell.wide == .narrow and run_style_id == 0
+                else
+                    cp == 0 or (cp == ' ' and trim);
+                if (blank) {
+                    pending += 1;
+                    continue;
+                }
+
+                // Blank cells do not participate in hyperlink transitions.
+                if (comptime hyperlinks) {
+                    if (cell.hyperlink) {
+                        const run_id = run_hyperlink_id orelse break :run;
+                        const cell_id = self.page.lookupHyperlink(cell) orelse break :run;
+                        if (cell_id != run_id) break :run;
+                    } else if (run_hyperlink_id != null) break :run;
+                }
+
+                const point: Coordinate = .{ .x = @intCast(run_x + i), .y = run_y };
+
+                if (comptime emit == .vt) if (pending > 0) {
+                    try buf.commit(writer);
+                    try self.writeBlankStep(writer, pending, point.x, run_y);
+                    buf.reset(writer);
+                    pending = 0;
+                };
+
+                if (pending > 0) {
+                    if (track_points) try self.appendBlankPoints(
+                        &self.point_map.?,
+                        pending,
+                        point.x,
+                        run_y,
                     );
-                }
-            }
 
-            // All of the cell's bytes map to the cell's coordinate.
-            if (track_points) {
-                const map = &self.point_map.?;
-                map.map.appendNTimes(
-                    map.alloc,
-                    .{ .x = x, .y = run_y },
-                    cell_bytes,
-                ) catch return error.WriteFailed;
+                    while (pending > 0) {
+                        if (buf.remaining().len == 0) try buf.flush(writer);
+                        const n = @min(pending, buf.remaining().len);
+                        @memset(buf.remaining()[0..n], ' ');
+                        buf.len += n;
+                        pending -= n;
+                    }
+                }
+
+                try buf.reserveEncoding(writer);
+                var cell_bytes: usize = 1;
+                if (cp == 0) {
+                    buf.bytes[buf.len] = ' ';
+                    buf.len += 1;
+                } else {
+                    cell_bytes = encodeCodepoint(emit, buf.bytes, &buf.len, cp);
+                    if (cell.content_tag == .codepoint_grapheme) {
+                        @branchHint(.unlikely);
+                        cell_bytes += try self.writeGraphemeCps(emit, writer, cell, &buf);
+                    }
+                }
+
+                if (track_points) {
+                    const map = &self.point_map.?;
+                    map.map.appendNTimes(
+                        map.alloc,
+                        point,
+                        cell_bytes,
+                    ) catch return error.WriteFailed;
+                }
             }
         }
 
-        if (len > 0) try writer.writeAll(buf[0..len]);
+        try buf.commit(writer);
         blank_cells.* = pending;
         return i;
     }
+
+    const ascii_lanes = 8;
+
+    inline fn writeAsciiBlocks(
+        comptime emit: Format,
+        comptime hyperlinks: bool,
+        track_points: bool,
+        trim: bool,
+        cells: []const Cell,
+        out: []u8,
+        style_id: u32,
+    ) usize {
+        const Mask = @import("page.zig").Mask;
+        const words = @Vector(ascii_lanes, Cell.Backing);
+        const bytes = @Vector(ascii_lanes, u8);
+        const cp_shift = @bitOffsetOf(Cell, "content") +
+            @bitOffsetOf(@FieldType(@FieldType(Cell, "content"), "codepoint"), "data");
+        const ascii_mask = @as(Cell.Backing, 0x7f) << cp_shift;
+        const cell_mask = Mask(Cell, &.{ "content_tag", "wide", "content.codepoint.data" }, ascii_lanes).mask & ~ascii_mask;
+        const style_mask = if (comptime formatStyled(emit))
+            Mask(Cell, &.{"style_id"}, ascii_lanes).mask
+        else
+            0;
+        const link_mask = if (hyperlinks) Mask(Cell, &.{"hyperlink"}, ascii_lanes).mask else 0;
+        const mask: words = @splat(cell_mask | style_mask | link_mask);
+        const pattern: words = @splat(if (comptime formatStyled(emit))
+            @as(Cell.Backing, style_id) << @bitOffsetOf(Cell, "style_id")
+        else
+            0);
+
+        const limit = @min(cells.len, out.len);
+        var i: usize = 0;
+        while (i + ascii_lanes <= limit) : (i += ascii_lanes) {
+            const group: words = @bitCast(cells[i..][0..ascii_lanes].*);
+            if (@reduce(.Or, (group ^ pattern) & mask) != 0) break;
+
+            const ascii: bytes = @truncate(group >> @splat(cp_shift));
+            if (@reduce(.Or, ascii == @as(bytes, @splat(0)))) break;
+
+            if (comptime emit == .html) {
+                // Only the five HTML escapes require further encoding
+                // once the codepoints are known to be ASCII.
+                if (@reduce(.Or, (ascii | @as(bytes, @splat(2))) == @as(bytes, @splat('>'))) or
+                    @reduce(.Or, (ascii & @as(bytes, @splat(0xfe))) == @as(bytes, @splat('&'))) or
+                    @reduce(.Or, ascii == @as(bytes, @splat('"')))) break;
+            }
+
+            if (comptime emit == .plain) if (trim) {
+                if (ascii[ascii_lanes - 1] == ' ') break;
+                if (track_points) {
+                    // Interior runs of blanks are mapped right to left.
+                    // A single interior space still maps to its own cell.
+                    const spaces: bytes = @select(u8, ascii == @as(bytes, @splat(' ')), @as(bytes, @splat(1)), @as(bytes, @splat(0)));
+                    const next = @shuffle(u8, spaces, spaces, @Vector(ascii_lanes, i32){ 1, 2, 3, 4, 5, 6, 7, 0 });
+                    if (@reduce(.Or, (spaces & next) != @as(bytes, @splat(0)))) break;
+                }
+            };
+
+            out[i..][0..ascii_lanes].* = ascii;
+        }
+        return i;
+    }
+
+    const RunBuffer = struct {
+        // Even the largest single-cell encoding fits in this much space.
+        const max_encoding_len = 16;
+
+        scratch: [512]u8 = undefined,
+        bytes: []u8 = undefined,
+        len: usize = 0,
+        direct: bool = undefined,
+
+        inline fn reset(self: *RunBuffer, writer: *std.Io.Writer) void {
+            const unused = writer.unusedCapacitySlice();
+            self.direct = unused.len >= max_encoding_len;
+            self.bytes = if (self.direct) unused else &self.scratch;
+            self.len = 0;
+        }
+
+        inline fn remaining(self: *RunBuffer) []u8 {
+            return self.bytes[self.len..];
+        }
+
+        fn commit(self: *RunBuffer, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            if (self.direct) {
+                writer.advance(self.len);
+            } else {
+                try writer.writeAll(self.bytes[0..self.len]);
+            }
+        }
+
+        fn flush(self: *RunBuffer, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            try self.commit(writer);
+            self.reset(writer);
+        }
+
+        inline fn reserveEncoding(self: *RunBuffer, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            if (self.remaining().len < max_encoding_len) try self.flush(writer);
+        }
+    };
 
     /// Encode the extra codepoints of a multi-codepoint grapheme into
     /// buf, flushing to the writer as needed. Returns the number of
@@ -1935,17 +1995,12 @@ pub const PageFormatter = struct {
         comptime emit: Format,
         writer: *std.Io.Writer,
         cell: *const Cell,
-        buf: *[512]u8,
-        len: *usize,
+        buf: *RunBuffer,
     ) std.Io.Writer.Error!usize {
-        const max_encoding_len = 16;
         var bytes: usize = 0;
         for (self.page.lookupGrapheme(cell).?) |gcp| {
-            if (len.* + max_encoding_len > buf.len) {
-                try writer.writeAll(buf[0..len.*]);
-                len.* = 0;
-            }
-            bytes += encodeCodepoint(emit, buf, len, gcp);
+            try buf.reserveEncoding(writer);
+            bytes += encodeCodepoint(emit, buf.bytes, &buf.len, gcp);
         }
         return bytes;
     }
@@ -1955,7 +2010,7 @@ pub const PageFormatter = struct {
     /// enough remaining buffer space for the largest possible encoding.
     inline fn encodeCodepoint(
         comptime emit: Format,
-        buf: *[512]u8,
+        buf: []u8,
         len: *usize,
         cp: u21,
     ) usize {
@@ -2047,10 +2102,81 @@ pub const PageFormatter = struct {
         };
     }
 
-    /// Append the point map entries for a run of `count` blank cells
-    /// that are materialized as spaces just before the cell at (x, y).
-    /// Blank cells can span multiple rows if they carry over from wrap
-    /// continuation, so this walks backwards from (x, y).
+    const PointStep = enum { right, left, down, down_crlf };
+
+    fn coordinateShift(comptime field: []const u8) u6 {
+        const offset = @offsetOf(Coordinate, field);
+        const byte: usize = switch (@import("builtin").target.cpu.arch.endian()) {
+            .little => offset,
+            .big => @sizeOf(Coordinate) - offset - @sizeOf(@FieldType(Coordinate, field)),
+        };
+        return @intCast(byte * 8);
+    }
+
+    /// Each word is one native Coordinate, including its padding.
+    inline fn fillPointRun(points: []Coordinate, first: Coordinate, comptime step: PointStep) void {
+        comptime assert(@sizeOf(Coordinate) == @sizeOf(u64));
+        const lanes = 8;
+        const Words = @Vector(lanes, u64);
+        const repeat = if (step == .down_crlf) 2 else 1;
+        const delta: u64 = comptime switch (step) {
+            .right => @as(u64, 1) << coordinateShift("x"),
+            .left => 0 -% (@as(u64, 1) << coordinateShift("x")),
+            .down, .down_crlf => @as(u64, 1) << coordinateShift("y"),
+        };
+        const offsets: Words = comptime offsets: {
+            var result: Words = undefined;
+            for (0..lanes) |i| result[i] = delta *% (i / repeat);
+            break :offsets result;
+        };
+
+        var bits = (@as(u64, first.x) << coordinateShift("x")) |
+            (@as(u64, first.y) << coordinateShift("y"));
+        var i: usize = 0;
+        while (i + lanes <= points.len) : (i += lanes) {
+            const dest: *align(@alignOf(Coordinate)) [lanes]u64 = @ptrCast(points[i..][0..lanes]);
+            dest.* = @bitCast(@as(Words, @splat(bits)) +% offsets);
+            bits +%= delta *% (lanes / repeat);
+        }
+
+        for (points[i..], 0..) |*point, j| {
+            const dest: *align(@alignOf(Coordinate)) u64 = @ptrCast(point);
+            dest.* = bits +% (delta *% (j / repeat));
+        }
+    }
+
+    fn appendNewlinePoints(map: *const PointMap, rows: usize, comptime bytes_per_row: usize) std.Io.Writer.Error!void {
+        const start = if (map.map.items.len > map.base)
+            map.map.items[map.map.items.len - 1]
+        else
+            Coordinate{};
+
+        const points = map.map.addManyAsSlice(
+            map.alloc,
+            rows * bytes_per_row,
+        ) catch return error.WriteFailed;
+        @memset(points[0..bytes_per_row], start);
+
+        // Each newline maps to the row it ends. Only the first one
+        // inherits the prior x value; the other rows were blank.
+        if (rows <= 1) return;
+        if (rows - 1 <= std.math.maxInt(size.CellCountInt)) {
+            fillPointRun(points[bytes_per_row..], .{ .y = start.y + 1 }, switch (bytes_per_row) {
+                1 => .down,
+                2 => .down_crlf,
+                else => unreachable,
+            });
+        } else {
+            // Page-sized offsets retain their narrowing across prior pages.
+            for (1..rows) |row| {
+                const offset: size.CellCountInt = @intCast(row);
+                @memset(points[row * bytes_per_row ..][0..bytes_per_row], .{ .y = start.y + offset });
+            }
+        }
+    }
+
+    /// Blank cells are mapped backwards from (x, y), including blanks
+    /// carried over from preceding wrapped rows.
     fn appendBlankPoints(
         self: *const PageFormatter,
         map: *const PointMap,
@@ -2058,29 +2184,27 @@ pub const PageFormatter = struct {
         x: size.CellCountInt,
         y: size.CellCountInt,
     ) std.Io.Writer.Error!void {
-        map.map.ensureUnusedCapacity(
+        const points = map.map.addManyAsSlice(
             map.alloc,
             count,
         ) catch return error.WriteFailed;
 
-        var remaining = count;
-        var blank_x = x;
+        var i: usize = 0;
+        var end_x = x;
         var blank_y = y;
-        while (remaining > 0) : (remaining -= 1) {
-            if (blank_x > 0) {
-                // We have space in this row
-                blank_x -= 1;
-            } else if (blank_y > 0) {
-                // Wrap to previous row
-                blank_y -= 1;
-                blank_x = self.page.size.cols - 1;
-            } else {
-                // Can't go back further, just use (0, 0)
-                blank_x = 0;
-                blank_y = 0;
+        while (i < points.len) {
+            const n = @min(end_x, points.len - i);
+            if (n > 0) {
+                fillPointRun(points[i..][0..n], .{ .x = end_x - 1, .y = blank_y }, .left);
+                i += n;
+                if (i == points.len) break;
             }
-
-            map.map.appendAssumeCapacity(.{ .x = blank_x, .y = blank_y });
+            if (blank_y == 0) {
+                @memset(points[i..], .{});
+                break;
+            }
+            blank_y -= 1;
+            end_x = self.page.size.cols;
         }
     }
 
@@ -2401,6 +2525,176 @@ pub const PageFormatter = struct {
         }
     }
 };
+
+test "Page batched formatting agrees with scalar formatting" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const cols = 63;
+
+    var prng = std.Random.DefaultPrng.init(0x4345_4c4c_5255_4e53);
+    const rand = prng.random();
+    const tokens = [_][]const u8{
+        "abc",                "  ",                     "x",
+        "é",
+        "中",
+        "e\u{301}",           "<>&\"'",                 "\x1b[4C",
+        "\x1b[31mred\x1b[0m", "\x1b[44m\x1b[2X\x1b[0m", "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\",
+    };
+
+    var identity: std.MultiArrayList(CodepointMap) = .{};
+    defer identity.deinit(alloc);
+    // A nonmatching entry selects the scalar formatter for all input cells.
+    try identity.append(alloc, .{
+        .range = .{ 0x1fffff, 0x1fffff },
+        .replacement = .{ .codepoint = '?' },
+    });
+
+    var scalar_output: std.Io.Writer.Allocating = .init(alloc);
+    defer scalar_output.deinit();
+    var batched_output: std.Io.Writer.Allocating = .init(alloc);
+    defer batched_output.deinit();
+    var scalar_points: std.ArrayList(Coordinate) = .empty;
+    defer scalar_points.deinit(alloc);
+    var batched_points: std.ArrayList(Coordinate) = .empty;
+    defer batched_points.deinit(alloc);
+
+    for (0..4) |_| {
+        var t: Terminal = try .init(testing.io, alloc, .{ .cols = cols, .rows = 24 });
+        defer t.deinit(alloc);
+        var s = t.vtStream();
+        defer s.deinit();
+
+        var ascii: [cols - 1]u8 = undefined;
+        for (&ascii, 0..) |*c, i| {
+            c.* = if (i % 7 == 2) ' ' else 'a' + rand.uintLessThan(u8, 26);
+        }
+
+        // Include a long blank-row run, a styled ASCII run, and both a
+        // dense and a sparse row with a wide character at the wrap boundary.
+        for (0..9) |_| s.nextSlice("\r\n");
+        s.nextSlice("\x1b[1m");
+        s.nextSlice(&ascii);
+        s.nextSlice("\x1b[0m\r\n");
+        s.nextSlice(&ascii);
+        s.nextSlice("中\r\n");
+        s.nextSlice("abc\x1b[63G中\r\n");
+
+        for (0..8) |_| {
+            for (0..12) |_| s.nextSlice(tokens[rand.uintLessThan(usize, tokens.len)]);
+            s.nextSlice("\r\n");
+        }
+
+        const pages = &t.screens.active.pages;
+        try testing.expect(pages.pages.first == pages.pages.last);
+        const page = pages.pages.first.?.page();
+
+        for ([_]Format{ .plain, .vt, .html }) |emit| {
+            for ([_]bool{ false, true }) |unwrap| {
+                for ([_]bool{ false, true }) |trim| {
+                    for (0..3) |selection| {
+                        var batched: PageFormatter = .init(page, .{
+                            .emit = emit,
+                            .unwrap = unwrap,
+                            .trim = trim,
+                        });
+                        switch (selection) {
+                            0 => {},
+                            1 => {
+                                batched.start_y = 9;
+                                batched.start_x = 1;
+                                batched.end_y = 21;
+                                batched.end_x = cols - 3;
+                                batched.rectangle = true;
+                            },
+                            2 => {
+                                batched.start_y = 10;
+                                batched.start_x = cols - 1;
+                                batched.end_y = 15;
+                                batched.end_x = 1;
+                            },
+                            else => unreachable,
+                        }
+
+                        scalar_output.clearRetainingCapacity();
+                        batched_output.clearRetainingCapacity();
+                        scalar_points.clearRetainingCapacity();
+                        batched_points.clearRetainingCapacity();
+                        var scalar = batched;
+                        scalar.opts.codepoint_map = identity;
+                        scalar.point_map = .{ .alloc = alloc, .map = &scalar_points };
+                        batched.point_map = .{ .alloc = alloc, .map = &batched_points };
+
+                        const expected_state = try scalar.formatWithState(&scalar_output.writer);
+                        try testing.expectEqual(expected_state, try batched.formatWithState(&batched_output.writer));
+                        try testing.expectEqualStrings(scalar_output.written(), batched_output.written());
+                        try testing.expectEqualSlices(Coordinate, scalar_points.items, batched_points.items);
+
+                        var storage: [8192]u8 = undefined;
+                        var fixed: std.Io.Writer = .fixed(&storage);
+                        batched.point_map = null;
+                        try testing.expectEqual(expected_state, try batched.formatWithState(&fixed));
+                        try testing.expectEqualStrings(scalar_output.written(), fixed.buffered());
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "Page point runs agree with scalar blank and newline mapping" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var t: Terminal = try .init(testing.io, alloc, .{ .cols = 13, .rows = 24 });
+    defer t.deinit(alloc);
+    const page = t.screens.active.pages.pages.first.?.page();
+    const formatter: PageFormatter = .init(page, .plain);
+
+    var points: std.ArrayList(Coordinate) = .empty;
+    defer points.deinit(alloc);
+    const map: PageFormatter.PointMap = .{ .alloc = alloc, .map = &points };
+
+    // Blanks can cross row boundaries and can run out of preceding cells.
+    for ([_]size.CellCountInt{ 0, 1, 8, 12 }) |x| {
+        for ([_]size.CellCountInt{ 0, 1, 4 }) |y| {
+            for ([_]usize{ 1, 7, 8, 9, 40, 75 }) |n| {
+                points.clearRetainingCapacity();
+                try formatter.appendBlankPoints(&map, n, x, y);
+                var want: Coordinate = .{ .x = x, .y = y };
+                for (points.items) |got| {
+                    if (want.x > 0) {
+                        want.x -= 1;
+                    } else if (want.y > 0) {
+                        want.y -= 1;
+                        want.x = page.size.cols - 1;
+                    }
+                    try testing.expectEqual(want, got);
+                }
+            }
+        }
+    }
+
+    const prior: Coordinate = .{ .x = 7, .y = 4 };
+    inline for (.{ 1, 2 }) |width| {
+        for ([_]usize{ 1, 4, 5, 8, 9, 17 }) |rows| {
+            for ([_]usize{ 0, 1 }) |base| {
+                points.clearRetainingCapacity();
+                try points.append(alloc, prior);
+                try PageFormatter.appendNewlinePoints(&.{ .alloc = alloc, .map = &points, .base = base }, rows, width);
+                try testing.expectEqual(prior, points.items[0]);
+                const start = if (base == 0) prior else Coordinate{};
+                for (points.items[1..], 0..) |got, i| {
+                    const row = i / width;
+                    const want: Coordinate = if (row == 0)
+                        start
+                    else
+                        .{ .y = start.y + @as(u32, @intCast(row)) };
+                    try testing.expectEqual(want, got);
+                }
+            }
+        }
+    }
+}
 
 test "Page plain single line" {
     const testing = std.testing;

@@ -3050,7 +3050,7 @@ pub fn Mask(
 ) type {
     return struct {
         const Backing = @typeInfo(T).@"struct".backing_integer.?;
-        const mask: Backing = fieldMask(T, fields);
+        pub const mask: Backing = fieldMask(T, fields);
 
         /// The number of values processed at once by group operations.
         pub const group_len = group_len_param;
