@@ -82,11 +82,27 @@ pub const Descriptor = struct {
         autoHash(hasher, self.variations.len);
         for (self.variations) |variation| {
             autoHash(hasher, variation.id);
-
-            // This is not correct, but we don't currently depend on the
-            // hash value being different based on decimal values of variations.
-            autoHash(hasher, @as(i64, @intFromFloat(variation.value)));
+            autoHash(hasher, @as(u64, @bitCast(variation.value)));
         }
+    }
+
+    pub fn eql(a: Descriptor, b: Descriptor) bool {
+        if (!eqlString(a.family, b.family) or
+            !eqlString(a.style, b.style) or
+            a.codepoint != b.codepoint or
+            @as(u32, @bitCast(a.size)) != @as(u32, @bitCast(b.size)) or
+            a.bold != b.bold or a.italic != b.italic or a.monospace != b.monospace or
+            a.variations.len != b.variations.len) return false;
+
+        for (a.variations, b.variations) |x, y| {
+            if (x.id != y.id or
+                @as(u64, @bitCast(x.value)) != @as(u64, @bitCast(y.value))) return false;
+        }
+        return true;
+    }
+
+    fn eqlString(a: ?[:0]const u8, b: ?[:0]const u8) bool {
+        return if (a) |x| if (b) |y| std.mem.eql(u8, x, y) else false else b == null;
     }
 
     /// Returns a hash code that can be used to uniquely identify this
@@ -1296,6 +1312,43 @@ test "fontconfig codepoint" {
 
     // Should have other codepoints too
     try testing.expect(face.hasCodepoint('B', null));
+}
+
+test "fontconfig render rules can add coverage for a specific request" {
+    if (comptime options.backend != .fontconfig_freetype) return error.SkipZigTest;
+    const c = fontconfig.c;
+    if (comptime !@hasDecl(c, "FcConfigParseAndLoadFromMemory")) return error.SkipZigTest;
+    const testing = std.testing;
+
+    const cfg: *fontconfig.Config = @ptrCast(c.FcConfigCreate() orelse return error.OutOfMemory);
+    defer cfg.destroy();
+    const rules =
+        \\<?xml version="1.0"?>
+        \\<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+        \\<fontconfig>
+        \\  <match target="font">
+        \\    <test target="pattern" name="charset" compare="contains">
+        \\      <charset><int>0x10FFFD</int></charset>
+        \\    </test>
+        \\    <edit name="charset" mode="assign_replace">
+        \\      <name target="pattern">charset</name>
+        \\    </edit>
+        \\  </match>
+        \\</fontconfig>
+    ;
+    try testing.expectEqual(c.FcTrue, c.FcConfigParseAndLoadFromMemory(cfg.cval(), rules, c.FcTrue));
+
+    const raw = (Descriptor{ .codepoint = 'A' }).toFcPattern();
+    defer raw.destroy();
+    try testing.expect(!(try raw.get(.charset, 0)).char_set.hasChar(0x10FFFD));
+
+    for ([_]u32{ 'B', 0x10FFFD }, [_]bool{ false, true }) |cp, covered| {
+        const request = (Descriptor{ .codepoint = cp }).toFcPattern();
+        defer request.destroy();
+        const prepared = try cfg.fontRenderPrepare(request, raw);
+        defer prepared.destroy();
+        try testing.expectEqual(covered, (try prepared.get(.charset, 0)).char_set.hasChar(cp));
+    }
 }
 
 test "coretext" {

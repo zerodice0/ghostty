@@ -176,6 +176,8 @@ pub fn tick(self: *App) !void {
 /// called from the main thread. The caller owns the config memory. The
 /// memory can be freed immediately when this returns.
 pub fn updateConfig(self: *App, rt_app: *apprt.App, config: *const Config) !void {
+    self.font_grid_set.invalidateRecent();
+
     // Go through and update all of the surface configurations.
     for (self.surfaces.items) |surface| {
         try surface.core().handleMessage(.{ .change_config = config });

@@ -73,6 +73,9 @@ pub const RunOptions = struct {
     /// cached values may be updated during shaping.
     grid: *SharedGrid,
 
+    /// Optional cache owned by the renderer and reset when its grid changes.
+    lookup_cache: ?*SharedGrid.LocalCache = null,
+
     /// The cells for the row to shape.
     cells: std.MultiArrayList(terminal.RenderState.Cell).Slice = .empty,
 

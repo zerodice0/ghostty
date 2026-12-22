@@ -52,6 +52,9 @@ codepoint_map: ?CodepointMap = null,
 /// mapping for codepoint maps.
 descriptor_cache: DescriptorCache = .{},
 
+/// False once resolution has relied on discovery or changed font coverage.
+selection_static: bool = true,
+
 /// Set this to a non-null value to enable sprite glyph drawing. If this
 /// isn't enabled we'll just fall through to trying to use regular fonts
 /// to render sprite glyphs. But more than likely, if this isn't set then
@@ -172,6 +175,7 @@ pub fn getIndex(
         if (self.discover) |disco| discover: {
             const load_opts = self.collection.load_options orelse
                 break :discover;
+            self.selection_static = false;
             var disco_it = disco.discoverFallback(alloc, &self.collection, .{
                 .codepoint = cp,
                 .size = load_opts.size.points,
@@ -254,6 +258,7 @@ fn getIndexCodepointOverride(
     const idx_: ?Collection.Index = self.descriptor_cache.get(desc) orelse idx: {
         // Slow path: we have to find this descriptor and load the font
         const discover = self.discover orelse return null;
+        self.selection_static = false;
         var disco_it = try discover.discover(alloc, desc);
         defer disco_it.deinit();
 

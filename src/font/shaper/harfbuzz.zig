@@ -34,9 +34,8 @@ pub const Shaper = struct {
     /// The features to use for shaping.
     hb_feats: []harfbuzz.Feature,
 
-    /// The codepoints added to the buffer before shaping. We need to keep
-    /// these separately because after shaping, HarfBuzz replaces codepoints
-    /// with glyph indices in the buffer.
+    /// The current run's input. HarfBuzz uses indices into this slice as
+    /// clusters, so shaping can recover the original cell positions.
     codepoints: std.ArrayList(Codepoint) = .empty,
 
     const Codepoint = struct {
@@ -126,6 +125,17 @@ pub const Shaper = struct {
     ///
     /// If there is not enough space in the cell buffer, an error is returned.
     pub fn shape(self: *Shaper, run: font.shape.TextRun) ![]const font.shape.Cell {
+        self.hb_buf.reset();
+        self.hb_buf.setContentType(.unicode);
+        // Character-level clusters preserve the input index used by our
+        // ligature heuristics. The renderer expects positions in LTR order.
+        self.hb_buf.setClusterLevel(.characters);
+        self.hb_buf.setDirection(.ltr);
+        for (self.codepoints.items, 0..) |cp, i| {
+            self.hb_buf.add(cp.codepoint, @intCast(i));
+        }
+        self.hb_buf.guessSegmentProperties();
+
         // We only do shaping if the font is not a special-case. For special-case
         // fonts, the codepoint == glyph_index so we don't need to run any shaping.
         if (run.font_index.special() == null) {
@@ -261,39 +271,17 @@ pub const Shaper = struct {
         shaper: *Shaper,
 
         pub fn prepare(self: RunIteratorHook) void {
-            // Reset the buffer for our current run
-            self.shaper.hb_buf.reset();
-            self.shaper.hb_buf.setContentType(.unicode);
-
-            // We set the cluster level to `characters` to give us the most
-            // granularity, matching the CoreText shaper, and allowing us
-            // to use our same ligature detection heuristics.
-            self.shaper.hb_buf.setClusterLevel(.characters);
-
             self.shaper.codepoints.clearRetainingCapacity();
-
-            // We don't support RTL text because RTL in terminals is messy.
-            // Its something we want to improve. For now, we force LTR because
-            // our renderers assume a strictly increasing X value.
-            self.shaper.hb_buf.setDirection(.ltr);
         }
 
         pub fn addCodepoint(self: RunIteratorHook, cp: u32, cluster: u32) !void {
-            // log.warn("cluster={} cp={x}", .{ cluster, cp });
-            // We pass the index into codepoints as the cluster value to HarfBuzz.
-            // After shaping, we use info.cluster to get back the index, which
-            // lets us look up the original cluster value from codepoints.
-            const index: u32 = @intCast(self.shaper.codepoints.items.len);
-            self.shaper.hb_buf.add(cp, index);
             try self.shaper.codepoints.append(self.shaper.alloc, .{
                 .cluster = cluster,
                 .codepoint = cp,
             });
         }
 
-        pub fn finalize(self: RunIteratorHook) void {
-            self.shaper.hb_buf.guessSegmentProperties();
-        }
+        pub fn finalize(_: RunIteratorHook) void {}
     };
 
     fn debugPositions(
@@ -432,6 +420,53 @@ pub const Shaper = struct {
     }
 };
 
+test "shaping cache hit leaves the HarfBuzz buffer untouched" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var data = try testShaper(alloc);
+    defer data.deinit();
+    var cache = font.shape.Cache.init();
+    defer cache.deinit(alloc);
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 20, .rows = 3 });
+    defer t.deinit(alloc);
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("a=>e\xCC\x81\r\n  a=>e\xCC\x81");
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    const shaper = &data.shaper;
+    var lookup_cache: font.SharedGrid.LocalCache = .{};
+    var it = shaper.runIterator(.{
+        .grid = data.grid,
+        .cells = state.row_data.get(0).cells.slice(),
+    });
+    while (try it.next(alloc)) |run| {
+        try cache.put(alloc, run, try shaper.shape(run));
+    }
+
+    it = shaper.runIterator(.{
+        .grid = data.grid,
+        .lookup_cache = &lookup_cache,
+        .cells = state.row_data.get(1).cells.slice(),
+        .cursor_x = 1,
+    });
+    var hits: usize = 0;
+    while (true) {
+        // Iteration must leave the buffer empty, even for a nonempty run.
+        shaper.hb_buf.reset();
+        const run = (try it.next(alloc)) orelse break;
+        try testing.expectEqual(0, shaper.hb_buf.getLength());
+        if (cache.get(run)) |cached| {
+            hits += 1;
+            try testing.expectEqualSlices(font.shape.Cell, cached, try shaper.shape(run));
+        }
+    }
+    try testing.expect(hits > 0);
+}
+
 test "run iterator" {
     const testing = std.testing;
     const alloc = testing.allocator;
@@ -511,7 +546,7 @@ test "run iterator" {
             count += 1;
 
             // All runs should be exactly length 1
-            try testing.expectEqual(@as(u32, 1), shaper.hb_buf.getLength());
+            try testing.expectEqual(1, shaper.codepoints.items.len);
         }
         try testing.expectEqual(@as(usize, 3), count);
     }
@@ -565,7 +600,7 @@ test "run iterator: empty cells with background set" {
         });
         {
             const run = (try it.next(alloc)).?;
-            try testing.expectEqual(@as(u32, 1), shaper.hb_buf.getLength());
+            try testing.expectEqual(1, shaper.codepoints.items.len);
             const cells = try shaper.shape(run);
             try testing.expectEqual(@as(usize, 1), cells.len);
         }
@@ -608,7 +643,7 @@ test "shape" {
     var count: usize = 0;
     while (try it.next(alloc)) |run| {
         count += 1;
-        try testing.expectEqual(@as(u32, 3), shaper.hb_buf.getLength());
+        try testing.expectEqual(3, shaper.codepoints.items.len);
         _ = try shaper.shape(run);
     }
     try testing.expectEqual(@as(usize, 1), count);
@@ -850,7 +885,7 @@ test "shape emoji width long" {
     var count: usize = 0;
     while (try it.next(alloc)) |run| {
         count += 1;
-        try testing.expectEqual(@as(u32, 4), shaper.hb_buf.getLength());
+        try testing.expectEqual(4, shaper.codepoints.items.len);
 
         const cells = try shaper.shape(run);
 
@@ -928,7 +963,7 @@ test "shape variation selector VS15" {
     var count: usize = 0;
     while (try it.next(alloc)) |run| {
         count += 1;
-        try testing.expectEqual(@as(u32, 1), shaper.hb_buf.getLength());
+        try testing.expectEqual(1, shaper.codepoints.items.len);
 
         const cells = try shaper.shape(run);
         try testing.expectEqual(@as(usize, 1), cells.len);
@@ -970,7 +1005,7 @@ test "shape variation selector VS16" {
     var count: usize = 0;
     while (try it.next(alloc)) |run| {
         count += 1;
-        try testing.expectEqual(@as(u32, 1), shaper.hb_buf.getLength());
+        try testing.expectEqual(1, shaper.codepoints.items.len);
 
         const cells = try shaper.shape(run);
         try testing.expectEqual(@as(usize, 1), cells.len);
@@ -1078,7 +1113,7 @@ test "shape emoji modifier without a color font" {
     });
     const run = (try it.next(alloc)).?;
     try testing.expectEqual(text, run.font_index);
-    try testing.expectEqual(@as(u32, 2), shaper.hb_buf.getLength());
+    try testing.expectEqual(2, shaper.codepoints.items.len);
 }
 
 test "shape with empty cells in between" {
@@ -1661,7 +1696,7 @@ test "shape box glyphs" {
     var count: usize = 0;
     while (try it.next(alloc)) |run| {
         count += 1;
-        try testing.expectEqual(@as(u32, 2), shaper.hb_buf.getLength());
+        try testing.expectEqual(2, shaper.codepoints.items.len);
         const cells = try shaper.shape(run);
         try testing.expectEqual(@as(usize, 2), cells.len);
         try testing.expectEqual(@as(u32, 0x2500), cells[0].glyph_index);

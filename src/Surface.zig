@@ -1016,7 +1016,7 @@ pub fn needsConfirmQuit(self: *Surface) bool {
 /// surface.
 pub fn handleMessage(self: *Surface, msg: Message) !void {
     switch (msg) {
-        .change_config => |config| try self.updateConfig(config),
+        .change_config => |config| try self.applyConfig(config),
 
         .set_title => |*v| {
             // We ignore the message in case the title was set via config.
@@ -1836,6 +1836,11 @@ pub fn updateConfig(
     self: *Surface,
     original: *const configpkg.Config,
 ) !void {
+    self.app.font_grid_set.invalidateRecent();
+    return self.applyConfig(original);
+}
+
+fn applyConfig(self: *Surface, original: *const configpkg.Config) !void {
     // Apply our conditional state. If we fail to apply the conditional state
     // then we log and attempt to move forward with the old config.
     var config_: ?configpkg.Config = original.changeConditionalState(

@@ -278,6 +278,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         font_grid: *font.SharedGrid,
         font_shaper: font.Shaper,
         font_shaper_cache: font.ShaperCache,
+        font_lookup_cache: font.SharedGrid.LocalCache = .{},
 
         /// The images that we may render.
         images: ImageState = .empty,
@@ -1418,6 +1419,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // Update our grid
             self.font_grid = grid;
+            self.font_lookup_cache.clear();
 
             // Update all our textures so that they sync on the next frame.
             // We can modify this without a lock because the GPU does not
@@ -3102,6 +3104,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Iterator of runs for shaping.
             var run_iter_opts: font.shape.RunOptions = .{
                 .grid = self.font_grid,
+                .lookup_cache = &self.font_lookup_cache,
                 .cells = cells_slice,
                 .selection = if (selection) |s| s else null,
 
@@ -3517,7 +3520,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 .curly => .underline_curly,
             };
 
-            const render = try self.font_grid.renderGlyph(
+            const render = try self.font_lookup_cache.renderGlyph(
+                self.font_grid,
                 self.alloc,
                 font.sprite_index,
                 @backingInt(sprite),
@@ -3548,7 +3552,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             color: terminal.color.RGB,
             alpha: u8,
         ) !void {
-            const render = try self.font_grid.renderGlyph(
+            const render = try self.font_lookup_cache.renderGlyph(
+                self.font_grid,
                 self.alloc,
                 font.sprite_index,
                 @backingInt(font.Sprite.overline),
@@ -3579,7 +3584,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             color: terminal.color.RGB,
             alpha: u8,
         ) !void {
-            const render = try self.font_grid.renderGlyph(
+            const render = try self.font_lookup_cache.renderGlyph(
+                self.font_grid,
                 self.alloc,
                 font.sprite_index,
                 @backingInt(font.Sprite.strikethrough),
@@ -3618,7 +3624,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const cp = cell.codepoint();
 
             // Render
-            const render = try self.font_grid.renderGlyph(
+            const render = try self.font_lookup_cache.renderGlyph(
+                self.font_grid,
                 self.alloc,
                 shaper_run.font_index,
                 shaper_cell.glyph_index,
@@ -3702,7 +3709,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         .lock => unreachable,
                     };
 
-                    break :render self.font_grid.renderGlyph(
+                    break :render self.font_lookup_cache.renderGlyph(
+                        self.font_grid,
                         self.alloc,
                         font.sprite_index,
                         @backingInt(sprite),

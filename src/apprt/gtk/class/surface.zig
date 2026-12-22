@@ -681,6 +681,9 @@ pub const Surface = extern struct {
         /// then be realized when the widget itself is realized.
         core_surface: ?*CoreSurface = null,
 
+        /// The size estimate holds a grid until core initialization can acquire it.
+        initial_font_grid: ?font.SharedGridSet.Key = null,
+
         /// Cached metrics for libghostty callbacks
         size: apprt.SurfaceSize,
         cursor_pos: apprt.CursorPos,
@@ -1941,6 +1944,7 @@ pub const Surface = extern struct {
     fn dispose(self: *Self) callconv(.c) void {
         const priv = self.private();
 
+        self.releaseInitialFontGrid();
         self.clearDesktopNotifications();
 
         if (priv.config) |v| {
@@ -2273,9 +2277,13 @@ pub const Surface = extern struct {
             &derived_config,
             font_size,
         ) catch return;
-        defer app.core().font_grid_set.deref(font_grid_key);
-
         const cell = font_grid.cellSize();
+        if (priv.core_surface == null) {
+            self.releaseInitialFontGrid();
+            priv.initial_font_grid = font_grid_key;
+        } else {
+            app.core().font_grid_set.deref(font_grid_key);
+        }
 
         const width = @max(CoreSurface.min_window_width_cells, config.@"window-width") * cell.width;
         const height = @max(CoreSurface.min_window_height_cells, config.@"window-height") * cell.height;
@@ -2286,6 +2294,14 @@ pub const Surface = extern struct {
         const final_height: u32 = @intFromFloat(@ceil(height_f32 / content_scale.y));
 
         self.setDefaultSize(.{ .width = final_width, .height = final_height });
+    }
+
+    fn releaseInitialFontGrid(self: *Self) void {
+        const priv = self.private();
+        if (priv.initial_font_grid) |key| {
+            priv.initial_font_grid = null;
+            Application.default().core().font_grid_set.deref(key);
+        }
     }
 
     /// Get the key sequence list. Full transfer.
@@ -3867,6 +3883,7 @@ pub const Surface = extern struct {
     fn initSurface(self: *Self) InitError!void {
         const priv: *Private = self.private();
         assert(priv.core_surface == null);
+        defer self.releaseInitialFontGrid();
 
         const app = Application.default();
         const alloc = app.allocator();

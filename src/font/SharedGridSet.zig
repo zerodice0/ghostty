@@ -38,6 +38,11 @@ alloc: Allocator,
 /// The map of font configurations to SharedGrid instances.
 map: Map = .{},
 
+/// Entries with no users, oldest first. Live references never occupy a slot.
+recent: [recent_capacity]RecentGrid = undefined,
+recent_len: usize = 0,
+generation: usize = 0,
+
 /// The font library that is used for all font groups.
 font_lib: Library,
 
@@ -48,6 +53,14 @@ font_discover: ?Discover = null,
 lock: std.Io.Mutex = .init,
 
 pub const InitError = Library.InitError;
+
+const recent_capacity = 2;
+const max_recent_atlas_bytes = 8 * 1024 * 1024;
+
+const RecentGrid = struct {
+    key: Key,
+    grid: *SharedGrid,
+};
 
 /// Initialize a new SharedGridSet.
 pub fn init(alloc: Allocator) InitError!SharedGridSet {
@@ -62,12 +75,10 @@ pub fn init(alloc: Allocator) InitError!SharedGridSet {
 }
 
 pub fn deinit(self: *SharedGridSet) void {
+    self.clearRecent();
     var it = self.map.iterator();
     while (it.next()) |entry| {
-        entry.key_ptr.deinit();
-        const v = entry.value_ptr.*;
-        v.grid.deinit(self.alloc);
-        self.alloc.destroy(v.grid);
+        self.destroyGrid(.{ .key = entry.key_ptr.*, .grid = entry.value_ptr.grid });
     }
     self.map.deinit(self.alloc);
 
@@ -78,7 +89,7 @@ pub fn deinit(self: *SharedGridSet) void {
     self.font_lib.deinit();
 }
 
-/// Returns the number of cached grids.
+/// Returns the number of grids with live references.
 pub fn count(self: *SharedGridSet) usize {
     self.lock.lockUncancelable(global.io());
     defer self.lock.unlock(global.io());
@@ -89,10 +100,7 @@ pub fn count(self: *SharedGridSet) usize {
 /// SharedGrid is not present it will be initialized with a ref count of
 /// 1. If it is present, the ref count will be incremented.
 ///
-/// This is NOT thread-safe.
-///
-/// The returned data (key and grid) should never be freed. The memory is
-/// owned by the set and will be freed when the ref count reaches zero.
+/// The returned key and grid are owned by the set and valid until deref.
 pub fn ref(
     self: *SharedGridSet,
     config: *const DerivedConfig,
@@ -117,6 +125,26 @@ pub fn ref(
     }
     errdefer self.map.removeByPtr(gop.key_ptr);
 
+    for (self.recent[0..self.recent_len], 0..) |entry, i| {
+        if (!Key.eql(entry.key, key)) continue;
+
+        key.deinit();
+        self.recent_len -= 1;
+        std.mem.copyForwards(
+            RecentGrid,
+            self.recent[i..self.recent_len],
+            self.recent[i + 1 .. self.recent_len + 1],
+        );
+        // The glyph map can depend on which rendering constraint was
+        // used first for a glyph. Preserve allocations but start empty.
+        entry.grid.glyphs.clearRetainingCapacity();
+        entry.grid.atlas_grayscale.clear();
+        entry.grid.atlas_color.clear();
+        gop.key_ptr.* = entry.key;
+        gop.value_ptr.* = .{ .grid = entry.grid, .ref = 1, .generation = self.generation };
+        return .{ entry.key, entry.grid };
+    }
+
     log.debug("initializing new grid for font config", .{});
 
     // A new font config, initialize the cache.
@@ -125,30 +153,18 @@ pub fn ref(
     gop.value_ptr.* = .{
         .grid = grid,
         .ref = 1,
+        .generation = self.generation,
     };
 
-    grid.* = try .init(self.alloc, resolver: {
-        // Build our collection. This is the expensive operation that
-        // involves finding fonts, loading them (maybe, some are deferred),
-        // etc.
-        var c = try self.collection(&key, font_size, config);
-        errdefer c.deinit(self.alloc);
-
-        // Setup our enabled/disabled styles
-        var styles = CodepointResolver.StyleStatus.initFill(true);
-        styles.set(.bold, config.@"font-style-bold" != .false);
-        styles.set(.italic, config.@"font-style-italic" != .false);
-        styles.set(.bold_italic, config.@"font-style-bold-italic" != .false);
-
-        // Init our resolver which just requires setting fields.
-        break :resolver .{
-            .collection = c,
-            .styles = styles,
-            .discover = try self.discover(),
-            .codepoint_map = key.codepoint_map,
-        };
-    });
-    errdefer grid.deinit(self.alloc);
+    const discoverer = try self.discover();
+    var resolver: CodepointResolver = .{
+        .collection = try self.collection(&key, font_size, discoverer),
+        .styles = key.styles,
+        .discover = discoverer,
+        .codepoint_map = key.codepoint_map,
+    };
+    errdefer resolver.deinit(self.alloc);
+    grid.* = try .init(self.alloc, resolver);
 
     return .{ gop.key_ptr.*, gop.value_ptr.grid };
 }
@@ -159,7 +175,7 @@ fn collection(
     self: *SharedGridSet,
     key: *const Key,
     size: DesiredSize,
-    config: *const DerivedConfig,
+    discoverer: ?*Discover,
 ) !Collection {
     // A quick note on memory management:
     // - font_lib is owned by the SharedGridSet
@@ -178,7 +194,7 @@ fn collection(
 
     // Search for fonts
     if (Discover != void) discover: {
-        const disco = try self.discover() orelse {
+        const disco = discoverer orelse {
             log.warn(
                 "font discovery not available, cannot search for fonts",
                 .{},
@@ -255,7 +271,7 @@ fn collection(
     // possible style request. We do this before adding our built-in font
     // because we want to ensure our built-in styles are fallbacks to
     // the configured styles.
-    try c.completeStyles(self.alloc, config.@"font-synthetic-style");
+    try c.completeStyles(self.alloc, key.synthetic_style);
 
     // Our built-in font will be used as a backup
     _ = try c.add(
@@ -408,26 +424,58 @@ fn collection(
     return c;
 }
 
-/// Decrement the ref count for the given key. If the ref count is zero,
-/// the grid will be deinitialized and removed from the map.j:w
+/// Decrement the ref count. The final release may move the grid to the
+/// recent cache, where no caller owns a reference.
 pub fn deref(self: *SharedGridSet, key: Key) void {
     self.lock.lockUncancelable(global.io());
     defer self.lock.unlock(global.io());
 
     const entry = self.map.getEntry(key) orelse return;
     assert(entry.value_ptr.ref >= 1);
+    entry.value_ptr.ref -= 1;
+    if (entry.value_ptr.ref != 0) return;
 
-    // If we have more than one reference, decrement and return.
-    if (entry.value_ptr.ref > 1) {
-        entry.value_ptr.ref -= 1;
+    const value = entry.value_ptr.*;
+    const recent: RecentGrid = .{ .key = entry.key_ptr.*, .grid = value.grid };
+    self.map.removeByPtr(entry.key_ptr);
+
+    if (value.generation != self.generation or
+        !value.grid.resolver.selection_static or
+        (value.grid.atlas_grayscale.data.len +| value.grid.atlas_color.data.len) > max_recent_atlas_bytes)
+    {
+        self.destroyGrid(recent);
         return;
     }
 
-    // We are at a zero ref count so deinit the group and remove.
-    entry.key_ptr.deinit();
-    entry.value_ptr.grid.deinit(self.alloc);
-    self.alloc.destroy(entry.value_ptr.grid);
-    self.map.removeByPtr(entry.key_ptr);
+    if (self.recent_len == recent_capacity) {
+        self.destroyGrid(self.recent[0]);
+        self.recent_len -= 1;
+        std.mem.copyForwards(RecentGrid, self.recent[0..self.recent_len], self.recent[1..]);
+    }
+
+    self.recent[self.recent_len] = recent;
+    self.recent_len += 1;
+}
+
+/// Prevent grids from before a configuration change from entering the
+/// recent cache, without interrupting surfaces that still use them.
+pub fn invalidateRecent(self: *SharedGridSet) void {
+    self.lock.lockUncancelable(global.io());
+    defer self.lock.unlock(global.io());
+    self.generation +%= 1;
+    self.clearRecent();
+}
+
+fn clearRecent(self: *SharedGridSet) void {
+    for (self.recent[0..self.recent_len]) |entry| self.destroyGrid(entry);
+    self.recent_len = 0;
+}
+
+fn destroyGrid(self: *SharedGridSet, entry: RecentGrid) void {
+    entry.grid.deinit(self.alloc);
+    self.alloc.destroy(entry.grid);
+    var key = entry.key;
+    key.deinit();
 }
 
 /// Map of font configurations to grid instances. The grid
@@ -444,8 +492,8 @@ pub const Map = std.HashMapUnmanaged(
             return k.hashcode();
         }
 
-        pub fn eql(ctx: @This(), a: KeyType, b: KeyType) bool {
-            return ctx.hash(a) == ctx.hash(b);
+        pub fn eql(_: @This(), a: KeyType, b: KeyType) bool {
+            return Key.eql(a, b);
         }
     },
     std.hash_map.default_max_load_percentage,
@@ -468,7 +516,8 @@ fn discover(self: *SharedGridSet) !?*Discover {
 /// Ref-counted SharedGrid.
 const ReffedGrid = struct {
     grid: *SharedGrid,
-    ref: u32 = 0,
+    ref: u32,
+    generation: usize,
 };
 
 /// This is the configuration required to create a key without having
@@ -571,6 +620,9 @@ pub const Key = struct {
     /// offsets[@backingInt(.bold) - 1] to
     /// offsets[@backingInt(.bold)].
     style_offsets: StyleOffsets = @splat(0),
+
+    styles: CodepointResolver.StyleStatus = .initFill(true),
+    synthetic_style: configpkg.FontSyntheticStyle = .{},
 
     /// The codepoint map configuration.
     codepoint_map: CodepointMap = .{},
@@ -698,9 +750,16 @@ pub const Key = struct {
         const italic_offset = bold_offset + config.@"font-family-italic".list.items.len;
         const bold_italic_offset = italic_offset + config.@"font-family-bold-italic".list.items.len;
 
+        var styles = CodepointResolver.StyleStatus.initFill(true);
+        styles.set(.bold, config.@"font-style-bold" != .false);
+        styles.set(.italic, config.@"font-style-italic" != .false);
+        styles.set(.bold_italic, config.@"font-style-bold-italic" != .false);
+
         return .{
             .arena = arena,
             .descriptors = try descriptors.toOwnedSlice(alloc),
+            .styles = styles,
+            .synthetic_style = config.@"font-synthetic-style",
             .style_offsets = .{
                 regular_offset,
                 bold_offset,
@@ -739,6 +798,9 @@ pub const Key = struct {
         autoHash(hasher, @as(u32, @bitCast(self.font_size.points)));
         autoHash(hasher, self.font_size.xdpi);
         autoHash(hasher, self.font_size.ydpi);
+        autoHash(hasher, self.style_offsets);
+        autoHash(hasher, self.styles.values);
+        autoHash(hasher, self.synthetic_style);
         autoHash(hasher, self.descriptors.len);
         for (self.descriptors) |d| d.hash(hasher);
         self.codepoint_map.hash(hasher);
@@ -755,8 +817,42 @@ pub const Key = struct {
         }
     }
 
-    /// Returns a hash code that can be used to uniquely identify this
-    /// action.
+    fn eql(a: Key, b: Key) bool {
+        if (@as(u32, @bitCast(a.font_size.points)) != @as(u32, @bitCast(b.font_size.points)) or
+            a.font_size.xdpi != b.font_size.xdpi or
+            a.font_size.ydpi != b.font_size.ydpi or
+            !std.meta.eql(a.style_offsets, b.style_offsets) or
+            !std.meta.eql(a.styles, b.styles) or
+            !std.meta.eql(a.synthetic_style, b.synthetic_style) or
+            a.descriptors.len != b.descriptors.len or
+            a.codepoint_map.list.len != b.codepoint_map.list.len or
+            a.metric_modifiers.count() != b.metric_modifiers.count()) return false;
+
+        if (comptime font.face.FreetypeLoadFlags != void) {
+            if (!std.meta.eql(a.freetype_load_flags, b.freetype_load_flags)) return false;
+        }
+        for (a.descriptors, b.descriptors) |x, y| if (!x.eql(y)) return false;
+        const a_map = a.codepoint_map.list.slice();
+        const b_map = b.codepoint_map.list.slice();
+        for (0..a_map.len) |i| {
+            const x = a_map.get(i);
+            const y = b_map.get(i);
+            if (!std.meta.eql(x.range, y.range) or !x.descriptor.eql(y.descriptor)) return false;
+        }
+
+        var it = a.metric_modifiers.iterator();
+        while (it.next()) |item| {
+            const x = item.value_ptr.*;
+            const y = b.metric_modifiers.get(item.key_ptr.*) orelse return false;
+            switch (x) {
+                .absolute => |v| if (y != .absolute or v != y.absolute) return false,
+                .percent => |v| if (y != .percent or
+                    @as(u64, @bitCast(v)) != @as(u64, @bitCast(y.percent))) return false,
+            }
+        }
+        return true;
+    }
+
     pub fn hashcode(self: Key) u64 {
         var hasher = std.hash.Wyhash.init(0);
         self.hash(&hasher);
@@ -848,6 +944,47 @@ test SharedGridSet {
     try testing.expectEqual(@as(usize, 1), set.count());
 
     // If I deref grid1 then we should have a count of 0
+    const original_id = grid1.id;
     set.deref(key1);
     try testing.expectEqual(@as(usize, 0), set.count());
+
+    const warm_key, const warm_grid = try set.ref(&keycfg, .{ .points = 12 });
+    try testing.expectEqual(original_id, warm_grid.id);
+    const glyph = @backingInt(font.Sprite.underline);
+    const opts: font.Glyph.RenderOptions = .{ .grid_metrics = warm_grid.metrics };
+    const original_render = try warm_grid.renderGlyph(alloc, font.sprite_index, glyph, opts);
+    set.deref(warm_key);
+
+    const reused_key, const reused_grid = try set.ref(&keycfg, .{ .points = 12 });
+    try testing.expectEqual(original_id, reused_grid.id);
+    try testing.expectEqualDeep(
+        original_render,
+        try reused_grid.renderGlyph(alloc, font.sprite_index, glyph, opts),
+    );
+    set.deref(reused_key);
+
+    // Releasing two other sizes evicts the least recently released grid.
+    for ([_]f32{ 13, 14 }) |points| {
+        const key, _ = try set.ref(&keycfg, .{ .points = points });
+        set.deref(key);
+    }
+
+    const cold_key, const cold_grid = try set.ref(&keycfg, .{ .points = 12 });
+    const cold_id = cold_grid.id;
+    try testing.expect(cold_id != original_id);
+
+    // Invalidation drops idle entries, but does not destroy active grids
+    // or let an earlier generation reenter the cache on release.
+    const older_key, const older_grid = try set.ref(&keycfg, .{ .points = 14 });
+    const older_id = older_grid.id;
+    set.deref(older_key);
+    set.invalidateRecent();
+    try testing.expectEqual(@as(usize, 1), set.count());
+    set.deref(cold_key);
+
+    for ([_]f32{ 12, 14 }, [_]usize{ cold_id, older_id }) |points, old_id| {
+        const key, const grid = try set.ref(&keycfg, .{ .points = points });
+        try testing.expect(grid.id != old_id);
+        set.deref(key);
+    }
 }

@@ -173,8 +173,14 @@ pub fn getIndex(
     style: Style,
     p: ?Presentation,
 ) !?Collection.Index {
-    const key = CodepointKey.from(.{ .style = style, .codepoint = cp, .presentation = p });
+    return self.getIndexByKey(alloc, CodepointKey.from(.{
+        .style = style,
+        .codepoint = cp,
+        .presentation = p,
+    }));
+}
 
+fn getIndexByKey(self: *SharedGrid, alloc: Allocator, key: CodepointKey) !?Collection.Index {
     // Fast path: the cache has the value. This is almost always true and
     // only requires a read lock.
     {
@@ -193,13 +199,23 @@ pub fn getIndex(
     errdefer self.codepoints.removeByPtr(gop.key_ptr);
 
     // Load a value and cache it. This even caches negative matches.
-    const value = self.resolver.getIndex(alloc, cp, style, p);
+    const cp = key.codepoint;
+    const p: ?Presentation = if (key.has_presentation) key.presentation else null;
+    const value = self.resolver.getIndex(alloc, cp, key.style, p);
     gop.value_ptr.* = value;
 
     if (value) |idx| preload: {
         // If the font is a sprite font then we don't need to preload
         // because getFace doesn't work with special fonts.
         if (idx.special() != null) break :preload;
+
+        if (self.resolver.selection_static) {
+            // A loaded face can report different coverage or presentation
+            // than the metadata consulted before loading it.
+            if (self.resolver.collection.getEntry(idx)) |entry| {
+                if (entry.face == .deferred) self.resolver.selection_static = false;
+            } else |_| {}
+        }
 
         // Load the face in case its deferred. The errors listed below
         // mean the face has no file we can open or read, so it never will
@@ -424,9 +440,20 @@ pub fn renderGlyph(
     glyph_index: u32,
     opts: RenderOptions,
 ) RenderGlyphError!Render {
-    const tw = renderGlyph_tw;
+    return self.renderGlyphByKey(alloc, GlyphKey.from(.{
+        .index = index,
+        .glyph = glyph_index,
+        .opts = opts,
+    }), opts);
+}
 
-    const key = GlyphKey.from(.{ .index = index, .glyph = glyph_index, .opts = opts });
+fn renderGlyphByKey(
+    self: *SharedGrid,
+    alloc: Allocator,
+    key: GlyphKey,
+    opts: RenderOptions,
+) RenderGlyphError!Render {
+    const tw = renderGlyph_tw;
 
     // Fast path: the cache has the value. This is almost always true and
     // only requires a read lock.
@@ -446,6 +473,8 @@ pub fn renderGlyph(
 
     // Get the presentation to determine what atlas to use
     try tw.check(.get_presentation);
+    const index = key.index;
+    const glyph_index = key.glyph;
     const p = try self.resolver.getPresentation(index, glyph_index);
     const atlas: *font.Atlas = switch (p) {
         .text => &self.atlas_grayscale,
@@ -502,6 +531,96 @@ pub fn renderGlyph(
     };
 
     return gop.value_ptr.*;
+}
+
+/// A renderer's lookaside cache for a single grid. The authoritative maps
+/// never remove successful entries and atlas growth preserves coordinates.
+pub const LocalCache = struct {
+    indexes: DirectCache(CodepointKey, ?Collection.Index) = .{},
+    glyphs: DirectCache(GlyphKey, Render) = .{},
+
+    pub fn clear(self: *LocalCache) void {
+        self.indexes.valid = .empty;
+        self.glyphs.valid = .empty;
+    }
+
+    pub inline fn getIndex(
+        self: *LocalCache,
+        grid: *SharedGrid,
+        alloc: Allocator,
+        cp: u32,
+        style: Style,
+        p: ?Presentation,
+    ) !?Collection.Index {
+        const key = CodepointKey.from(.{ .style = style, .codepoint = cp, .presentation = p });
+        const slot = self.indexes.slot(key);
+        if (self.indexes.get(slot, key)) |value| return value;
+
+        const value = try grid.getIndexByKey(alloc, key);
+        self.indexes.put(slot, key, value);
+        return value;
+    }
+
+    pub inline fn renderGlyph(
+        self: *LocalCache,
+        grid: *SharedGrid,
+        alloc: Allocator,
+        index: Collection.Index,
+        glyph_index: u32,
+        opts: RenderOptions,
+    ) RenderGlyphError!Render {
+        const key = GlyphKey.from(.{ .index = index, .glyph = glyph_index, .opts = opts });
+        const slot = self.glyphs.slot(key);
+        if (self.glyphs.get(slot, key)) |value| return value;
+
+        const value = try grid.renderGlyphByKey(alloc, key, opts);
+        self.glyphs.put(slot, key, value);
+        return value;
+    }
+};
+
+fn DirectCache(comptime Key: type, comptime Value: type) type {
+    return struct {
+        const Self = @This();
+        const index_bits = 9;
+        const capacity = 1 << index_bits;
+        const Entry = struct { key: Key, value: Value };
+
+        entries: [capacity]Entry = undefined,
+        valid: std.StaticBitSet(capacity) = .empty,
+
+        inline fn slot(_: *const Self, key: Key) usize {
+            const x: u64 = @bitCast(key);
+            const mixed = (x ^ (x >> 32)) *% 0x9E3779B97F4A7C15;
+            return @intCast(mixed >> (64 - index_bits));
+        }
+
+        inline fn get(self: *const Self, i: usize, key: Key) ?Value {
+            if (!self.valid.isSet(i)) return null;
+            const entry = &self.entries[i];
+            if (!Key.Context.eql(.{}, entry.key, key)) return null;
+            return entry.value;
+        }
+
+        inline fn put(self: *Self, i: usize, key: Key, value: Value) void {
+            self.entries[i] = .{ .key = key, .value = value };
+            self.valid.set(i);
+        }
+    };
+}
+
+test "local lookup cache checks the full key and keeps negative results" {
+    const testing = std.testing;
+    var cache: DirectCache(CodepointKey, ?Collection.Index) = .{};
+    const a = CodepointKey.from(.{ .codepoint = 'A', .style = .regular, .presentation = null });
+    const b = CodepointKey.from(.{ .codepoint = 'A', .style = .regular, .presentation = .text });
+    const i = cache.slot(a);
+    cache.put(i, a, null);
+    try testing.expect(cache.get(i, a) != null);
+    try testing.expect(cache.get(i, b) == null);
+    cache.put(i, b, .initSpecial(.sprite));
+    try testing.expectEqual(.sprite, cache.get(i, b).?.?.special().?);
+    try testing.expect(cache.get(i, a) == null);
 }
 
 const CodepointKey = packed struct(u64) {
