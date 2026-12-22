@@ -1,7 +1,6 @@
-//! Benchmarks searching a terminal's primary screen, including all of its
-//! scrollback. Like the search thread, it calls `ScreenSearch.tick` until the
-//! search needs more history and then `feed`, which the thread calls with the
-//! terminal lock held.
+//! Benchmarks terminal search, including the primary screen's scrollback.
+//! The single-screen modes search the primary screen; `live` and `edit`
+//! use the same terminal-level search as the search thread.
 //!
 //! ## Input
 //!
@@ -23,6 +22,16 @@
 //! * `report` runs `typing` and prints the timings of each prefix's search,
 //!   including the longest single history `feed`. It is intended for
 //!   inspecting a corpus rather than timing comparisons.
+//! * `completed-feed` completes a search during setup, then writes one line
+//!   and calls `ScreenSearch.feed` on that search in each iteration.
+//! * `navigate` completes a search during setup, then selects one result per
+//!   iteration, moving forward through the matches and then backward.
+//! * `live` keeps a `TerminalSearch` open. Each iteration writes `--live-lines`
+//!   deterministic lines, feeds the search, and runs it until it catches up.
+//! * `edit` runs a `TerminalSearch` for each UTF-8 code point added to or
+//!   deleted from the needle, ending each iteration with no active search.
+//!
+//! `--loops` is the number of iterations of the selected workload.
 //!
 //! ## Examples
 //!
@@ -41,6 +50,7 @@ const options = @import("options.zig");
 const Terminal = terminalpkg.Terminal;
 const Screen = terminalpkg.Screen;
 const ScreenSearch = terminalpkg.search.Screen;
+const TerminalSearch = terminalpkg.search.Terminal;
 const global = @import("../global.zig");
 
 const log = std.log.scoped(.@"scrollback-search-bench");
@@ -48,6 +58,11 @@ const log = std.log.scoped(.@"scrollback-search-bench");
 alloc: Allocator,
 opts: Options,
 terminal: Terminal,
+prepared: union(enum) {
+    none,
+    screen: ScreenSearch,
+    terminal: TerminalSearch,
+} = .none,
 
 pub const Options = struct {
     /// Set by the shared CLI parser so string options remain valid for the
@@ -57,8 +72,14 @@ pub const Options = struct {
     /// Select the search performed inside the timed benchmark.
     mode: Mode = .typing,
 
-    /// Every prefix of this is searched in turn.
+    /// The term to search for (or to type in the prefix-based modes).
     needle: []const u8 = "error",
+
+    /// Number of iterations in each benchmark step.
+    loops: u32 = 1,
+
+    /// Number of output lines in each live search iteration.
+    @"live-lines": u32 = 10,
 
     /// Compress cold scrollback during setup.
     compress: bool = false,
@@ -90,6 +111,18 @@ pub const Mode = enum {
 
     /// Like typing, but print per-prefix timings.
     report,
+
+    /// Feed a complete screen search once per new line of output.
+    @"completed-feed",
+
+    /// Select matches in a complete screen search.
+    navigate,
+
+    /// Keep an active terminal search while output arrives.
+    live,
+
+    /// Type and erase a term using terminal searches.
+    edit,
 };
 
 pub fn create(
@@ -112,6 +145,7 @@ pub fn create(
 }
 
 pub fn destroy(self: *ScrollbackSearch, alloc: Allocator) void {
+    teardown(self);
     self.terminal.deinit(alloc);
     alloc.destroy(self);
 }
@@ -122,8 +156,13 @@ pub fn benchmark(self: *ScrollbackSearch) Benchmark {
             .noop => stepNoop,
             .typing => stepTyping,
             .report => stepReport,
+            .@"completed-feed" => stepCompletedFeed,
+            .navigate => stepNavigate,
+            .live => stepLive,
+            .edit => stepEdit,
         },
         .setupFn = setup,
+        .teardownFn = teardown,
     });
 }
 
@@ -143,6 +182,85 @@ fn setup(ptr: *anyopaque) Benchmark.Error!void {
         log.warn("scrollback compression is unsupported on this target", .{});
         return error.BenchmarkFailed;
     }
+
+    self.prepareSearch() catch |err| {
+        log.warn("failed to prepare search state err={}", .{err});
+        return error.BenchmarkFailed;
+    };
+}
+
+fn teardown(ptr: *anyopaque) void {
+    const self: *ScrollbackSearch = @ptrCast(@alignCast(ptr));
+    switch (self.prepared) {
+        .none => {},
+        .screen => |*s| s.deinit(),
+        .terminal => |*s| s.deinit(&self.terminal),
+    }
+    self.prepared = .none;
+}
+
+fn prepareSearch(self: *ScrollbackSearch) !void {
+    const needle = self.opts.needle;
+    switch (self.opts.mode) {
+        .noop, .typing, .report => {},
+        .edit => if (!std.unicode.utf8ValidateSlice(needle)) return error.InvalidUtf8,
+        .@"completed-feed", .navigate => {
+            if (needle.len == 0) return error.EmptyNeedle;
+            if (self.opts.mode == .@"completed-feed") {
+                _ = try self.terminal.switchScreen(.primary);
+                try self.prepareOutput();
+            }
+            var s: ScreenSearch = try .init(self.alloc, self.screen(), needle);
+            errdefer s.deinit();
+            try s.searchAll();
+            self.prepared = .{ .screen = s };
+        },
+        .live => {
+            if (needle.len == 0) return error.EmptyNeedle;
+            try self.prepareOutput();
+            var s: TerminalSearch = try .init(self.alloc, needle);
+            errdefer s.deinit(&self.terminal);
+            try self.catchUp(&s, false);
+            self.prepared = .{ .terminal = s };
+        },
+    }
+}
+
+fn prepareOutput(self: *ScrollbackSearch) !void {
+    const t = &self.terminal;
+    // New output starts on a blank line and scrolls the whole screen.
+    t.status_display = .main;
+    t.scrolling_region = .{
+        .top = 0,
+        .bottom = t.rows - 1,
+        .left = 0,
+        .right = t.cols - 1,
+    };
+    t.setCursorPos(t.rows, 1);
+    try t.linefeed();
+}
+
+fn writeLine(self: *ScrollbackSearch) !void {
+    const t = &self.terminal;
+    const text = "error: benchmark output";
+    try t.printSliceAscii(text[0..@min(t.cols, text.len)]);
+    t.carriageReturn();
+    try t.linefeed();
+}
+
+/// Feed a terminal change, then drive ticks until the thread would go idle.
+fn catchUp(self: *ScrollbackSearch, s: *TerminalSearch, active_dirty: bool) !void {
+    const t = &self.terminal;
+    s.feed(t, active_dirty);
+    if (s.activeScreenSearch() == null) return error.SearchInitializationFailed;
+    while (!s.isComplete()) {
+        switch (s.tick()) {
+            .progress => {},
+            .blocked => s.feed(t, false),
+            .complete => if (!s.isComplete()) return error.SearchDidNotComplete,
+        }
+    }
+    std.mem.doNotOptimizeAway((try s.viewportMatches()).len);
 }
 
 /// Feed the corpus in the same 64 KiB chunks used by the real IO thread.
@@ -223,36 +341,102 @@ fn stepNoop(ptr: *anyopaque) Benchmark.Error!void {
 
 fn stepTyping(ptr: *anyopaque) Benchmark.Error!void {
     const self: *ScrollbackSearch = @ptrCast(@alignCast(ptr));
-    for (1..self.opts.needle.len + 1) |len| {
-        var s = ScreenSearch.init(
-            self.alloc,
-            self.screen(),
-            self.opts.needle[0..len],
-        ) catch return error.BenchmarkFailed;
-        defer s.deinit();
-        s.searchAll() catch return error.BenchmarkFailed;
-        std.mem.doNotOptimizeAway(s.matchesLen());
+    for (0..self.opts.loops) |_| {
+        for (1..self.opts.needle.len + 1) |len| {
+            var s = ScreenSearch.init(
+                self.alloc,
+                self.screen(),
+                self.opts.needle[0..len],
+            ) catch return error.BenchmarkFailed;
+            defer s.deinit();
+            s.searchAll() catch return error.BenchmarkFailed;
+            std.mem.doNotOptimizeAway(s.matchesLen());
+        }
     }
 }
 
 fn stepReport(ptr: *anyopaque) Benchmark.Error!void {
     const self: *ScrollbackSearch = @ptrCast(@alignCast(ptr));
-    for (1..self.opts.needle.len + 1) |len| {
-        const needle = self.opts.needle[0..len];
-        const stats = self.search(needle) catch return error.BenchmarkFailed;
-        std.debug.print(
-            "scrollback-search needle=\"{s}\" matches={d} total_us={d} " ++
-                "feed_us={d} feeds={d} max_feed_us={d}\n",
-            .{
-                needle,
-                stats.matches,
-                stats.total_ns / std.time.ns_per_us,
-                stats.feed_ns / std.time.ns_per_us,
-                stats.feeds,
-                stats.max_feed_ns / std.time.ns_per_us,
-            },
-        );
+    for (0..self.opts.loops) |_| {
+        for (1..self.opts.needle.len + 1) |len| {
+            const needle = self.opts.needle[0..len];
+            const stats = self.search(needle) catch return error.BenchmarkFailed;
+            std.debug.print(
+                "scrollback-search needle=\"{s}\" matches={d} total_us={d} " ++
+                    "feed_us={d} feeds={d} max_feed_us={d}\n",
+                .{
+                    needle,
+                    stats.matches,
+                    stats.total_ns / std.time.ns_per_us,
+                    stats.feed_ns / std.time.ns_per_us,
+                    stats.feeds,
+                    stats.max_feed_ns / std.time.ns_per_us,
+                },
+            );
+        }
     }
+}
+
+fn stepCompletedFeed(ptr: *anyopaque) Benchmark.Error!void {
+    const self: *ScrollbackSearch = @ptrCast(@alignCast(ptr));
+    const s = &self.prepared.screen;
+    for (0..self.opts.loops) |_| {
+        self.writeLine() catch return error.BenchmarkFailed;
+        s.feed() catch return error.BenchmarkFailed;
+        std.mem.doNotOptimizeAway(s.matchesLen());
+    }
+}
+
+fn stepNavigate(ptr: *anyopaque) Benchmark.Error!void {
+    const self: *ScrollbackSearch = @ptrCast(@alignCast(ptr));
+    const s = &self.prepared.screen;
+    const loops = self.opts.loops;
+    const forward = loops - loops / 2;
+    for (0..loops) |i| {
+        const selected = s.select(if (i < forward) .next else .prev) catch
+            return error.BenchmarkFailed;
+        std.mem.doNotOptimizeAway(selected);
+    }
+}
+
+fn stepLive(ptr: *anyopaque) Benchmark.Error!void {
+    const self: *ScrollbackSearch = @ptrCast(@alignCast(ptr));
+    for (0..self.opts.loops) |_| {
+        for (0..self.opts.@"live-lines") |_| {
+            self.writeLine() catch return error.BenchmarkFailed;
+        }
+        self.catchUp(&self.prepared.terminal, self.opts.@"live-lines" > 0) catch
+            return error.BenchmarkFailed;
+    }
+}
+
+fn stepEdit(ptr: *anyopaque) Benchmark.Error!void {
+    const self: *ScrollbackSearch = @ptrCast(@alignCast(ptr));
+    const needle = self.opts.needle;
+    const utf8 = std.unicode.Utf8View.initUnchecked(needle);
+    var active: ?TerminalSearch = null;
+    defer if (active) |*s| s.deinit(&self.terminal);
+    for (0..self.opts.loops) |_| {
+        var it = utf8.iterator();
+        var len: usize = 0;
+        while (it.nextCodepointSlice()) |cp| {
+            len += cp.len;
+            self.changeNeedle(&active, needle[0..len]) catch return error.BenchmarkFailed;
+        }
+        while (len > 0) {
+            len -= 1;
+            while ((needle[len] & 0xc0) == 0x80) len -= 1;
+            self.changeNeedle(&active, needle[0..len]) catch return error.BenchmarkFailed;
+        }
+    }
+}
+
+fn changeNeedle(self: *ScrollbackSearch, active: *?TerminalSearch, needle: []const u8) !void {
+    if (active.*) |*s| s.deinit(&self.terminal);
+    active.* = null;
+    if (needle.len == 0) return;
+    active.* = try .init(self.alloc, needle);
+    try self.catchUp(&active.*.?, false);
 }
 
 test ScrollbackSearch {
@@ -262,6 +446,48 @@ test ScrollbackSearch {
 
     const bench = impl.benchmark();
     _ = try bench.run(.once);
+}
+
+test "ScrollbackSearch interactive modes" {
+    const testing = std.testing;
+    for ([_]Mode{ .@"completed-feed", .navigate, .live, .edit }) |mode| {
+        const impl: *ScrollbackSearch = try .create(testing.allocator, .{
+            .mode = mode,
+            .needle = if (mode == .edit) "érror" else "error",
+            .loops = 3,
+            .@"live-lines" = 2,
+            .@"terminal-rows" = 4,
+            .@"terminal-cols" = 40,
+            .@"max-scrollback" = 1_000_000,
+        });
+        defer impl.destroy(testing.allocator);
+
+        {
+            var stream = impl.terminal.vtStream();
+            defer stream.deinit();
+            for (0..1000) |_| stream.nextSlice("an error or érror\r\n");
+        }
+        try impl.prepareSearch();
+        const bench = impl.benchmark();
+        try bench.vtable.stepFn(bench.ptr);
+        switch (mode) {
+            .@"completed-feed" => {
+                try testing.expect(impl.prepared.screen.state.isComplete());
+                try testing.expectEqual(1000, impl.prepared.screen.matchesLen());
+            },
+            .navigate => {
+                try testing.expect(impl.prepared.screen.selectedMatch() != null);
+                try testing.expectEqual(0, impl.prepared.screen.selected.?.idx);
+            },
+            .live => {
+                const s = &impl.prepared.terminal;
+                try testing.expect(s.isComplete());
+                try testing.expectEqual(1006, s.activeScreenSearch().?.matchesLen());
+            },
+            .edit => {},
+            else => unreachable,
+        }
+    }
 }
 
 test "ScrollbackSearch finds matches in scrollback" {

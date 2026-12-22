@@ -2,6 +2,20 @@
 //! function. This is useful because it is one of the primary lock
 //! holders that impact IO performance when the renderer is active.
 //! We do this very frequently.
+//!
+//! ## Overlay modes
+//!
+//! * `render-selection` keeps a two-line selection near the bottom of
+//!   scrollback from `--data`, and dirties one other visible row per update.
+//! * `render-selection-drag` updates the same selection, moving its end
+//!   one cell per frame and reversing at the bounds of the last two rows.
+//! * `render-highlights` applies a dense set of search highlight ranges to
+//!   the viewport populated by `--data`, reusing the render state each time.
+//! * `render-link-hover` looks up the hovered OSC 8 link in a viewport
+//!   filled with hyperlinks, including occurrences on different rows.
+//!
+//! The viewport, selection, and highlight ranges are prepared before
+//! timing. `--loops` sets the number of frames for each overlay mode.
 const ScreenClone = @This();
 
 const std = @import("std");
@@ -11,15 +25,36 @@ const terminalpkg = @import("../terminal/main.zig");
 const Benchmark = @import("Benchmark.zig");
 const options = @import("options.zig");
 const Terminal = terminalpkg.Terminal;
+const RenderState = terminalpkg.RenderState;
+const Flattened = terminalpkg.highlight.Flattened;
 const global = @import("../global.zig");
 
 const log = std.log.scoped(.@"terminal-stream-bench");
 
 opts: Options,
 terminal: Terminal,
+overlays: ?Overlays = null,
+
+const Overlays = struct {
+    state: RenderState = .empty,
+    highlights: std.ArrayList(Flattened) = .empty,
+    drag_forward: bool = true,
+
+    fn deinit(self: *Overlays, alloc: Allocator) void {
+        for (self.highlights.items) |*hl| hl.deinit(alloc);
+        self.highlights.deinit(alloc);
+        self.state.deinit(alloc);
+    }
+
+    fn applyHighlights(self: *Overlays, alloc: Allocator) Allocator.Error!void {
+        self.state.clean();
+        for (self.state.row_data.items(.highlights)) |*row| row.clearRetainingCapacity();
+        try self.state.updateHighlightsFlattened(alloc, 0, self.highlights.items);
+    }
+};
 
 pub const Options = struct {
-    /// The type of codepoint width calculation to use.
+    /// Select the screen or render operation to measure.
     mode: Mode = .clone,
 
     /// Multiplier on the number of iterations each step runs. This is
@@ -39,9 +74,7 @@ pub const Options = struct {
 
     /// The data to read as a filepath. If this is "-" then
     /// we will read stdin. If this is unset, then we will
-    /// do nothing (benchmark is a noop). It'd be more unixy to
-    /// use stdin by default but I find that a hanging CLI command
-    /// with no interaction is a bit annoying.
+    /// use a built-in screen fixture.
     ///
     /// This will be used to initialize the terminal screen state before
     /// cloning. This data can switch to alt screen if it wants. The time
@@ -120,6 +153,18 @@ pub const Mode = enum {
     @"render-scroll-overscan",
     @"render-output-overscan",
     @"render-clean-overscan",
+
+    /// Update one unselected row with a fixed two-line selection.
+    @"render-selection",
+
+    /// Update after dragging one selection endpoint.
+    @"render-selection-drag",
+
+    /// Apply many flattened search highlights to the viewport.
+    @"render-highlights",
+
+    /// Find cells matching the hovered OSC 8 hyperlink.
+    @"render-link-hover",
 };
 
 /// The overscan request used by the overscan modes.
@@ -162,14 +207,14 @@ pub fn create(
         .cols = opts.@"terminal-cols",
     };
 
-    // The scroll modes need real scrollback to move through. The
-    // default limit is small enough that the setup lines would be
-    // pruned immediately.
+    // Keep deep scrollback for viewport scrolling and selections.
     switch (opts.mode) {
         .@"render-scroll",
         .@"render-scroll-kitty-fixed",
         .@"render-scroll-page",
         .@"render-scroll-overscan",
+        .@"render-selection",
+        .@"render-selection-drag",
         => terminal_opts.max_scrollback_bytes = 256 * 1024 * 1024,
         else => {},
     }
@@ -185,6 +230,7 @@ pub fn create(
 }
 
 pub fn destroy(self: *ScreenClone, alloc: Allocator) void {
+    teardown(self);
     self.terminal.deinit(alloc);
     alloc.destroy(self);
 }
@@ -211,6 +257,10 @@ pub fn benchmark(self: *ScreenClone) Benchmark {
             .@"render-output",
             .@"render-output-overscan",
             => stepRenderOutput,
+            .@"render-selection" => stepRenderSelection,
+            .@"render-selection-drag" => stepRenderSelectionDrag,
+            .@"render-highlights" => stepRenderHighlights,
+            .@"render-link-hover" => stepRenderLinkHover,
         },
         .setupFn = setup,
         .teardownFn = teardown,
@@ -228,14 +278,18 @@ fn setup(ptr: *anyopaque) Benchmark.Error!void {
     defer s.deinit();
     s.nextSlice("\x1b[48;2;20;40;60m");
 
-    // The scroll modes need scrollback above the screen so the
-    // viewport has somewhere to go.
+    // Use generated scrollback for scrolling and for selection without a corpus.
     switch (self.opts.mode) {
         .@"render-scroll",
         .@"render-scroll-kitty-fixed",
         .@"render-scroll-page",
         .@"render-scroll-overscan",
         => for (0..scroll_setup_lines) |_| s.nextSlice("hello\r\n"),
+        .@"render-selection",
+        .@"render-selection-drag",
+        => if (self.opts.data == null) {
+            for (0..scroll_setup_lines) |_| s.nextSlice("hello\r\n");
+        },
         else => {},
     }
 
@@ -261,7 +315,21 @@ fn setup(ptr: *anyopaque) Benchmark.Error!void {
         else => {},
     }
 
-    // Setup our terminal state
+    try self.loadCorpus();
+    switch (self.opts.mode) {
+        .@"render-selection",
+        .@"render-selection-drag",
+        .@"render-highlights",
+        .@"render-link-hover",
+        => self.prepareOverlays() catch |err| {
+            log.warn("error preparing render overlays err={}", .{err});
+            return error.BenchmarkFailed;
+        },
+        else => {},
+    }
+}
+
+fn loadCorpus(self: *ScreenClone) Benchmark.Error!void {
     const data_f: std.Io.File = (options.dataFile(
         self.opts.data,
     ) catch |err| {
@@ -284,6 +352,91 @@ fn setup(ptr: *anyopaque) Benchmark.Error!void {
         };
         if (n == 0) break; // EOF reached
         stream.nextSlice(buf[0..n]);
+    }
+}
+
+fn prepareOverlays(self: *ScreenClone) !void {
+    const t = &self.terminal;
+    switch (self.opts.mode) {
+        .@"render-selection", .@"render-selection-drag" => {
+            const min_rows: u16 = if (self.opts.mode == .@"render-selection") 3 else 2;
+            if (t.rows < min_rows) return error.OutOfRows;
+
+            _ = try t.switchScreen(.primary);
+            t.scrollViewport(.bottom);
+            const s = t.screens.active;
+            const bottom = s.pages.pin(.{ .viewport = .{ .x = 0, .y = t.rows - 1 } }).?;
+            try s.select(.init(bottom.up(1).?, bottom, false));
+        },
+        .@"render-link-hover" => {
+            try self.writeLinks();
+            t.scrollViewport(.bottom);
+        },
+        .@"render-highlights" => {},
+        else => unreachable,
+    }
+
+    const alloc = t.screens.active.alloc;
+    var work: Overlays = .{};
+    errdefer work.deinit(alloc);
+    try work.state.update(alloc, t);
+
+    if (self.opts.mode == .@"render-highlights") {
+        const stride = 8;
+        const cols: usize = work.state.cols;
+        const pins = work.state.row_data.items(.pin);
+        const matches_per_row = (cols + stride - 1) / stride;
+        try work.highlights.ensureTotalCapacity(alloc, pins.len * matches_per_row);
+        for (pins) |pin| {
+            var x: usize = 0;
+            while (x < cols) : (x += stride) {
+                var hl: Flattened = .{
+                    .chunks = .empty,
+                    .top_x = @intCast(x),
+                    .bot_x = @intCast(@min(x + 2, cols - 1)),
+                };
+                try hl.chunks.append(alloc, .{
+                    .node = pin.node,
+                    .serial = pin.node.serial,
+                    .start = pin.y,
+                    .end = pin.y + 1,
+                });
+                work.highlights.appendAssumeCapacity(hl);
+            }
+        }
+        try work.applyHighlights(alloc);
+    }
+    self.overlays = work;
+}
+
+fn writeLinks(self: *ScreenClone) !void {
+    const t = &self.terminal;
+    const screen = t.screens.active;
+    t.status_display = .main;
+    t.modes.set(.origin, false);
+    t.modes.set(.insert, false);
+    t.scrolling_region = .{
+        .top = 0,
+        .bottom = t.rows - 1,
+        .left = 0,
+        .right = t.cols - 1,
+    };
+    defer screen.endHyperlink();
+
+    const text: [128]u8 = @splat('x');
+    for (0..t.rows) |y| {
+        t.setCursorPos(y + 1, 1);
+        if (y % 8 == 0) {
+            try screen.startHyperlink("https://example.com/hover", "hover");
+        } else {
+            try screen.startHyperlink("https://example.com/other", null);
+        }
+        var remaining: usize = t.cols;
+        while (remaining > 0) {
+            const n = @min(remaining, text.len);
+            try t.printSliceAscii(text[0..n]);
+            remaining -= n;
+        }
     }
 }
 
@@ -324,7 +477,8 @@ fn addFixedPlacements(self: *ScreenClone, span: usize) !void {
 
 fn teardown(ptr: *anyopaque) void {
     const self: *ScreenClone = @ptrCast(@alignCast(ptr));
-    _ = self;
+    if (self.overlays) |*work| work.deinit(self.terminal.screens.active.alloc);
+    self.overlays = null;
 }
 
 fn stepNoop(ptr: *anyopaque) Benchmark.Error!void {
@@ -573,6 +727,65 @@ fn renderScrollLoop(
     }
 }
 
+fn stepRenderSelection(ptr: *anyopaque) Benchmark.Error!void {
+    const self: *ScreenClone = @ptrCast(@alignCast(ptr));
+    const alloc = self.terminal.screens.active.alloc;
+    const state = &self.overlays.?.state;
+    const dirty = state.row_data.items(.pin)[0];
+    for (0..self.opts.loops) |_| {
+        state.clean();
+        dirty.markDirty();
+        state.update(alloc, &self.terminal) catch return error.BenchmarkFailed;
+        std.mem.doNotOptimizeAway(state);
+    }
+}
+
+fn stepRenderSelectionDrag(ptr: *anyopaque) Benchmark.Error!void {
+    const self: *ScreenClone = @ptrCast(@alignCast(ptr));
+    const screen = self.terminal.screens.active;
+    const work = &self.overlays.?;
+    const start = screen.selection.?.start();
+    var end = screen.selection.?.end();
+
+    for (0..self.opts.loops) |_| {
+        if (end.eql(start)) work.drag_forward = true;
+        end = if (work.drag_forward)
+            end.rightWrap(1) orelse turn: {
+                work.drag_forward = false;
+                break :turn end.leftWrap(1).?;
+            }
+        else
+            end.leftWrap(1).?;
+
+        screen.select(.init(start, end, false)) catch return error.BenchmarkFailed;
+        work.state.clean();
+        work.state.update(screen.alloc, &self.terminal) catch return error.BenchmarkFailed;
+        std.mem.doNotOptimizeAway(&work.state);
+    }
+}
+
+fn stepRenderHighlights(ptr: *anyopaque) Benchmark.Error!void {
+    const self: *ScreenClone = @ptrCast(@alignCast(ptr));
+    const alloc = self.terminal.screens.active.alloc;
+    const work = &self.overlays.?;
+    for (0..self.opts.loops) |_| {
+        work.applyHighlights(alloc) catch return error.BenchmarkFailed;
+        std.mem.doNotOptimizeAway(&work.state);
+    }
+}
+
+fn stepRenderLinkHover(ptr: *anyopaque) Benchmark.Error!void {
+    const self: *ScreenClone = @ptrCast(@alignCast(ptr));
+    const alloc = self.terminal.screens.active.alloc;
+    const state = &self.overlays.?.state;
+    for (0..self.opts.loops) |_| {
+        var cells = state.linkCells(alloc, .{ .x = 0, .y = 0 }) catch
+            return error.BenchmarkFailed;
+        defer cells.deinit(alloc);
+        std.mem.doNotOptimizeAway(cells.count());
+    }
+}
+
 fn stepRenderOutput(ptr: *anyopaque) Benchmark.Error!void {
     const self: *ScreenClone = @ptrCast(@alignCast(ptr));
 
@@ -597,5 +810,65 @@ fn stepRenderOutput(ptr: *anyopaque) Benchmark.Error!void {
             return error.BenchmarkFailed;
         };
         std.mem.doNotOptimizeAway(&state);
+    }
+}
+
+test "ScreenClone overlay modes" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const rows = 9;
+    const cols = 20;
+    for ([_]Mode{
+        .@"render-selection",
+        .@"render-selection-drag",
+        .@"render-highlights",
+        .@"render-link-hover",
+    }) |mode| {
+        const impl = try ScreenClone.create(alloc, .{
+            .mode = mode,
+            .loops = 3,
+            .@"terminal-rows" = rows,
+            .@"terminal-cols" = cols,
+        });
+        defer impl.destroy(alloc);
+
+        const bench = impl.benchmark();
+        try bench.vtable.setupFn.?(bench.ptr);
+        defer bench.vtable.teardownFn.?(bench.ptr);
+        try bench.vtable.stepFn(bench.ptr);
+
+        const state = &impl.overlays.?.state;
+        const row_data = state.row_data.slice();
+        switch (mode) {
+            .@"render-selection" => {
+                const dirty = row_data.items(.dirty);
+                try testing.expect(dirty[0]);
+                for (dirty[1..]) |d| try testing.expect(!d);
+                const selection = row_data.items(.selection);
+                try testing.expectEqual(null, selection[0]);
+                try testing.expectEqual([2]u16{ 0, cols - 1 }, selection[rows - 2].?);
+                try testing.expectEqual([2]u16{ 0, 0 }, selection[rows - 1].?);
+            },
+            .@"render-selection-drag" => {
+                const selection = row_data.items(.selection);
+                try testing.expectEqual([2]u16{ 0, 3 }, selection[rows - 1].?);
+            },
+            .@"render-highlights" => {
+                for (row_data.items(.highlights)) |row| {
+                    try testing.expectEqual(3, row.items.len);
+                    try testing.expectEqual([2]u16{ 16, 18 }, row.items[2].range);
+                }
+            },
+            .@"render-link-hover" => {
+                for (row_data.items(.cells)) |cells| {
+                    for (cells.items(.raw)) |cell| try testing.expect(cell.hyperlink);
+                }
+                var links = try state.linkCells(alloc, .{ .x = 0, .y = 0 });
+                defer links.deinit(alloc);
+                try testing.expectEqual(cols * 2, links.count());
+                try testing.expect(links.contains(.{ .x = cols - 1, .y = rows - 1 }));
+            },
+            else => unreachable,
+        }
     }
 }
