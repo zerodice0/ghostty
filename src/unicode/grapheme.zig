@@ -53,6 +53,29 @@ pub inline fn graphemeBreak(
     return value.result;
 }
 
+pub const BreakContext = struct {
+    last: u21,
+    last_break: uucode.types.GraphemeBreakNoControl,
+    state: uucode.grapheme.BreakState = .default,
+
+    pub inline fn init(cp: u21) BreakContext {
+        return .{ .last = cp, .last_break = table.get(cp).grapheme_break };
+    }
+
+    pub inline fn replay(base: BreakContext, suffix: []const u21) BreakContext {
+        var result = base;
+        for (suffix) |cp| {
+            // Legacy printing can store internal breaks. Feed them to the
+            // state machine too so it resets context for the next pair.
+            const next_break = table.get(cp).grapheme_break;
+            _ = graphemeBreak(result.last_break, next_break, &result.state);
+            result.last = cp;
+            result.last_break = next_break;
+        }
+        return result;
+    }
+};
+
 /// Returns the width effect of appending cp after prev within a grapheme.
 ///
 /// This is the shared width-decision kernel for the streaming terminal

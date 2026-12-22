@@ -277,10 +277,16 @@ pub fn BitmapAllocator(comptime chunk_size: comptime_int) type {
 /// of the first chunk. If no chunks are found, return `null`. This also updates
 /// the bitmap to mark the chunks as used.
 fn findFreeChunks(bitmaps: []u64, n: usize) ?usize {
-    // NOTE: This is a naive implementation that just iterates through the
-    // bitmaps. There is very likely a more efficient way to do this but
-    // I'm not a bit twiddling expert. Perhaps even SIMD could be used here
-    // but unsure. Contributor friendly: let's benchmark and improve this!
+    if (n == 1) {
+        for (bitmaps, 0..) |*bitmap, idx| {
+            const free = ~bitmap.*;
+            if (free == 0) continue;
+            const bit = @ctz(free);
+            bitmap.* |= @as(u64, 1) << @intCast(bit);
+            return idx * 64 + bit;
+        }
+        return null;
+    }
 
     // Large chunks require special handling.
     if (n > @bitSizeOf(u64)) {
@@ -341,29 +347,21 @@ fn findFreeChunks(bitmaps: []u64, n: usize) ?usize {
         return null;
     }
 
-    assert(n <= @bitSizeOf(u64));
+    assert(n > 0);
     for (bitmaps, 0..) |*bitmap, idx| {
-        // Shift the bitmap to find `n` sequential free chunks.
-        // EXAMPLE:
-        // n = 4
-        // shifted = 001111001011110010
-        //         & 000111100101111001
-        //         & 000011110010111100
-        //         & 000001111001011110
-        //         = 000001000000010000
-        //                ^       ^
-        // In this example there are 2 places with at least 4 sequential 1s.
-        // Work on the inverted word so that free chunks are 1 bits.
-        const free = ~bitmap.*;
-        var shifted: u64 = free;
-        for (1..n) |i| shifted &= free >> @intCast(i);
+        // A set bit starts a run of `len` free chunks in this word.
+        // Intersect two runs that overlap or touch, doubling their
+        // length until the last step reaches exactly `n`.
+        var starts = ~bitmap.*;
+        var len: usize = 1;
+        while (len < n and starts != 0) {
+            const step = @min(len, n - len);
+            starts &= starts >> @intCast(step);
+            len += step;
+        }
+        if (starts == 0) continue;
 
-        // If we have zero then we have no matches
-        if (shifted == 0) continue;
-
-        // Trailing zeroes gets us the index of the first bit index with at
-        // least `n` sequential 1s. In the example above, that would be `4`.
-        const bit = @ctz(shifted);
+        const bit = @ctz(starts);
 
         // Calculate the mask so we can mark it as used
         const mask = (@as(u64, std.math.maxInt(u64)) >> @intCast(64 - n)) << @intCast(bit);
@@ -373,6 +371,54 @@ fn findFreeChunks(bitmaps: []u64, n: usize) ?usize {
     }
 
     return null;
+}
+
+test "findFreeChunks agrees with sequential first fit" {
+    const reference = struct {
+        fn alloc(bitmaps: []u64, n: usize) ?usize {
+            var run: usize = 0;
+            for (0..bitmaps.len * 64) |bit| {
+                if (n <= 64 and bit % 64 == 0) run = 0;
+                if (bitmaps[bit / 64] & (@as(u64, 1) << @intCast(bit % 64)) != 0) {
+                    run = 0;
+                    continue;
+                }
+
+                run += 1;
+                if (run != n) continue;
+                const start = bit + 1 - n;
+                for (start..bit + 1) |i| {
+                    bitmaps[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+                }
+                return start;
+            }
+            return null;
+        }
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x340b_13c1);
+    const rand = prng.random();
+    for (0..96) |_| {
+        var words: [6]u64 = undefined;
+        for (&words) |*word| word.* = rand.int(u64);
+
+        const word_count = rand.intRangeAtMost(usize, 0, words.len);
+        const start = rand.intRangeAtMost(usize, 0, word_count * 64);
+        const end = rand.intRangeAtMost(usize, start, word_count * 64);
+        for (start..end) |bit| {
+            words[bit / 64] &= ~(@as(u64, 1) << @intCast(bit % 64));
+        }
+
+        for (1..201) |n| {
+            var expected = words;
+            var actual = words;
+            try std.testing.expectEqual(
+                reference.alloc(expected[0..word_count], n),
+                findFreeChunks(actual[0..word_count], n),
+            );
+            try std.testing.expectEqualSlices(u64, &expected, &actual);
+        }
+    }
 }
 
 test "findFreeChunks single found" {

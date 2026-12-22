@@ -13,6 +13,7 @@ const Allocator = std.mem.Allocator;
 const fastmem = @import("../fastmem.zig");
 const simd = @import("../simd/main.zig");
 const unicode = @import("../unicode/main.zig");
+const grapheme = @import("../unicode/grapheme.zig");
 const uucode = @import("uucode");
 
 const ansi = @import("ansi.zig");
@@ -828,12 +829,15 @@ fn printSliceBatched(
             continue;
         }
 
-        // Consuming zero bytes means that the fast path can't handle
-        // the next codepoint or the terminal is in a state we can't
-        // fast-path. Fall back to the slow cp-by-cp print then try
-        // fast paths again.
-        try self.print(@intCast(cps[i]));
-        i += 1;
+        // Fall back to print, which may also consume a run of codepoints
+        // that attach to the same cell without changing its width.
+        if (comptime Cp == u32) {
+            const extra = try self.printWithTail(@intCast(cps[i]), cps[i + 1 ..], true);
+            i += 1 + extra;
+        } else {
+            try self.print(cps[i]);
+            i += 1;
+        }
     }
 }
 
@@ -932,8 +936,8 @@ fn printSliceFast(
         // An empty previous cell is necessarily a grapheme break.
         if (prev.codepoint() == 0) break :gate;
 
-        // Grapheme data on the previous cell requires the full
-        // cluster state machine replay; only print() can do that.
+        // A managed previous cell may require replaying its stored suffix.
+        // Fall back to print, which also handles continuation and width changes.
         if (prev.hasGrapheme()) return 0;
 
         // A simple single-codepoint previous cell: print() would run
@@ -2004,12 +2008,22 @@ inline fn printSliceCheckExpected(style_id: style.Id) u64 {
 }
 
 pub fn print(self: *Terminal, c: u21) !void {
+    _ = try self.printWithTail(c, &.{}, true);
+}
+
+/// Print c and return the number of additional codepoints consumed from tail.
+fn printWithTail(
+    self: *Terminal,
+    c: u21,
+    tail: []const u32,
+    comptime use_cache: bool,
+) !usize {
     // log.debug("print={x} y={} x={}", .{ c, self.screens.active.cursor.y, self.screens.active.cursor.x });
 
     // If we're not on the main display, do nothing for now
     if (self.status_display != .main) {
         @branchHint(.cold);
-        return;
+        return 0;
     }
 
     // After doing any printing, wrapping, scrolling, etc. we want to ensure
@@ -2083,43 +2097,30 @@ pub fn print(self: *Terminal, c: u21) !void {
         // necessarily a grapheme break.
         if (prev.cell.codepoint() == 0) break :grapheme;
 
-        var previous_codepoint: u21 = prev.cell.content.codepoint.data;
-        const grapheme_break = brk: {
-            var state: uucode.grapheme.BreakState = .default;
-            if (prev.cell.hasGrapheme()) {
-                const cps = self.screens.active.cursor.page_pin.node.page().lookupGrapheme(prev.cell).?;
-                for (cps) |cp2| {
-                    // log.debug("cp1={x} cp2={x}", .{ previous_codepoint, cp2 });
-                    // With mode 2027 disabled, zero-width codepoints are
-                    // attached without applying grapheme boundary rules. If
-                    // the mode is enabled later, an existing cell can
-                    // therefore contain one or more breaks. Feed those breaks
-                    // into the state machine so it can reset its context and
-                    // determine the boundary for the new codepoint.
-                    _ = unicode.graphemeBreak(
-                        unicode.table.get(previous_codepoint).grapheme_break,
-                        unicode.table.get(cp2).grapheme_break,
-                        &state,
-                    );
-                    previous_codepoint = cp2;
-                }
-            }
+        const base: grapheme.BreakContext = .init(prev.cell.content.codepoint.data);
+        const page = if (prev.cell.hasGrapheme()) self.screens.active.cursor.page_pin.node.page() else null;
+        var entry: ?*pagepkg.Grapheme = null;
+        const context = if (page) |p| context: {
+            if (!use_cache) break :context base.replay(p.lookupGrapheme(prev.cell).?);
+            const record = p.graphemeEntry(prev.cell).?;
+            entry = record;
+            break :context record.breakContext(p, base);
+        } else base;
 
-            // log.debug("cp1={x} cp2={x} end", .{ previous_codepoint, c });
-            break :brk unicode.graphemeBreak(
-                unicode.table.get(previous_codepoint).grapheme_break,
-                unicode.table.get(c).grapheme_break,
-                &state,
-            );
-        };
+        var next: grapheme.BreakContext = .init(c);
+        next.state = context.state;
+        const grapheme_break = unicode.graphemeBreak(context.last_break, next.last_break, &next.state);
 
         // If we can NOT break, this means that "c" is part of a grapheme
         // with the previous char.
         if (!grapheme_break) {
-            switch (unicode.graphemeWidthEffect(previous_codepoint, c)) {
-                .ignore => return,
+            switch (unicode.graphemeWidthEffect(context.last, c)) {
+                .ignore => return 0,
                 .wide => wide: {
                     if (prev.cell.wide == .wide) break :wide;
+
+                    // The spacer write can replace the page and map.
+                    entry = null;
 
                     // Move our cursor back to the previous. We'll move
                     // the cursor within this block to the proper location.
@@ -2128,7 +2129,7 @@ pub fn print(self: *Terminal, c: u21) !void {
                     // If we don't have space for the wide char, we need to
                     // insert spacers and wrap.
                     if (self.screens.active.cursor.x == right_limit - 1) {
-                        if (!self.modes.get(.wraparound)) return;
+                        if (!self.modes.get(.wraparound)) return 0;
 
                         // This path can write a spacer_head before printWrap
                         // which can trigger integrity violations so mark
@@ -2199,8 +2200,10 @@ pub fn print(self: *Terminal, c: u21) !void {
                 },
 
                 .narrow => narrow: {
-                    // Prev cell is no longer wide
+                    // Prev cell is no longer wide. Subsequent codepoints
+                    // must resolve it relative to the new cursor position.
                     if (prev.cell.wide != .wide) break :narrow;
+                    entry = null;
                     prev.cell.wide = .narrow;
 
                     // Remove the wide spacer tail. The previous cell may be
@@ -2227,6 +2230,23 @@ pub fn print(self: *Terminal, c: u21) !void {
                 .no_change => {},
             }
 
+            if (entry) |record| {
+                const p = page.?;
+                const prev_len = record.len();
+                if (record.appendInPlace(p, c, .{ .base = base.last_break, .state = next.state })) {
+                    defer p.assertIntegrity();
+                    self.screens.active.cursorMarkDirty();
+                    if (prev_len < pagepkg.Grapheme.cache_min_len or tail.len == 0) return 0;
+                    return printGraphemeTail(
+                        p,
+                        record,
+                        base.last_break,
+                        if (prev_len == pagepkg.grapheme_max_len) context else next,
+                        tail,
+                    );
+                }
+            }
+
             log.debug("c={X} grapheme attach to left={} primary_cp={X}", .{
                 c,
                 prev.left,
@@ -2234,7 +2254,7 @@ pub fn print(self: *Terminal, c: u21) !void {
             });
             self.screens.active.cursorMarkDirty();
             try self.screens.active.appendGrapheme(prev.cell, c);
-            return;
+            return 0;
         }
     }
 
@@ -2256,7 +2276,7 @@ pub fn print(self: *Terminal, c: u21) !void {
         // If we have grapheme clustering enabled, we don't blindly attach
         // any zero width character to our cells and we instead just ignore
         // it.
-        if (self.modes.get(.grapheme_cluster)) return;
+        if (self.modes.get(.grapheme_cluster)) return 0;
 
         // If we have wraparound enabled and a pending wrap, the character
         // we're attaching to is still under the cursor. Otherwise, it's the
@@ -2269,7 +2289,7 @@ pub fn print(self: *Terminal, c: u21) !void {
         // character at the time of writing.
         if (self.screens.active.cursor.x == 0 and left == 1) {
             log.warn("zero-width character with no prior character, ignoring", .{});
-            return;
+            return 0;
         }
 
         // Find our previous cell
@@ -2282,18 +2302,18 @@ pub fn print(self: *Terminal, c: u21) !void {
         // If our previous cell has no text, just ignore the zero-width character
         if (!prev.hasText()) {
             log.warn("zero-width character with no prior character, ignoring", .{});
-            return;
+            return 0;
         }
 
         // If this is a emoji variation selector, prev must be an emoji
         if (c == 0xFE0F or c == 0xFE0E) {
             const prev_props = unicode.table.get(prev.content.codepoint.data);
             const emoji = prev_props.grapheme_break == .extended_pictographic;
-            if (!emoji) return;
+            if (!emoji) return 0;
         }
 
         try self.screens.active.appendGrapheme(prev, c);
-        return;
+        return 0;
     }
 
     // We have a printable character, save it
@@ -2337,7 +2357,7 @@ pub fn print(self: *Terminal, c: u21) !void {
                 // If we don't have wraparound enabled then we don't print
                 // this character at all and don't move the cursor. This is
                 // how xterm behaves.
-                if (!self.modes.get(.wraparound)) return;
+                if (!self.modes.get(.wraparound)) return 0;
 
                 // We only create a spacer head if we're at the real edge
                 // of the screen. Otherwise, we clear the space with a narrow.
@@ -2372,11 +2392,36 @@ pub fn print(self: *Terminal, c: u21) !void {
     // In this case, we don't move the cursor.
     if (self.screens.active.cursor.x == right_limit - 1) {
         self.screens.active.cursor.pending_wrap = true;
-        return;
+        return 0;
     }
 
     // Move the cursor
     self.screens.active.cursorRight(1);
+    return 0;
+}
+
+/// Consume only suffix codepoints that need neither a cursor move nor an
+/// allocation. The cursor, charset, row and map entry therefore stay valid.
+fn printGraphemeTail(
+    page: *const Page,
+    entry: *pagepkg.Grapheme,
+    base_break: uucode.types.GraphemeBreakNoControl,
+    initial: grapheme.BreakContext,
+    cps: []const u32,
+) usize {
+    var context = initial;
+    for (cps, 0..) |raw, i| {
+        if (raw <= 0xFF or raw > 0x10FFFF) return i;
+        var next: grapheme.BreakContext = .init(@intCast(raw));
+        next.state = context.state;
+        if (unicode.graphemeBreak(context.last_break, next.last_break, &next.state) or
+            unicode.graphemeWidthEffect(context.last, next.last) != .no_change) return i;
+
+        const capped = entry.len() == pagepkg.grapheme_max_len;
+        if (!entry.appendInPlace(page, next.last, .{ .base = base_break, .state = next.state })) return i;
+        if (!capped) context = next;
+    }
+    return cps.len;
 }
 
 /// Prints the character unmapped_c into the cell under the cursor, mapped
@@ -6234,6 +6279,29 @@ test "Terminal: caps zero-width codepoints attached to one cell" {
         initial_capacity,
         list_cell.node.capacity().grapheme_bytes,
     );
+}
+
+test "Terminal: capped grapheme keeps boundary context of stored suffix" {
+    var t = try init(testing.io, testing.allocator, .{ .cols = 8, .rows = 2 });
+    defer t.deinit(testing.allocator);
+    t.modes.set(.grapheme_cluster, true);
+
+    // An extended pictograph follows the stored ZWJ, not the discarded
+    // combining marks. It must still attach to the capped wide cell.
+    try t.print(0x1F469);
+    var cps: [80]u32 = @splat(0x0301);
+    cps[pagepkg.grapheme_max_len - 1] = 0x200D;
+    cps[cps.len - 1] = 0x1F469;
+    try t.printSlice(&cps);
+
+    const got = t.screens.active.pages.getCell(.{ .screen = .{ .x = 0, .y = 0 } }).?;
+    const suffix = got.node.page().lookupGrapheme(got.cell).?;
+    try testing.expectEqual(pagepkg.grapheme_max_len, suffix.len);
+    for (suffix, cps[0..suffix.len]) |cp, expected| {
+        try testing.expectEqual(@as(u21, @intCast(expected)), cp);
+    }
+    try testing.expectEqual(.wide, got.cell.wide);
+    try testing.expectEqual(2, t.screens.active.cursor.x);
 }
 
 // https://github.com/mitchellh/ghostty/issues/1400
@@ -16869,9 +16937,9 @@ test "Terminal: printSlice pending wrap state" {
 }
 
 /// Differential testing helper: applies the same logical print
-/// operations to two terminals, one using per-codepoint print() and
-/// the other using printSlice() with random chunking, verifying that
-/// the results are identical.
+/// operations to two terminals, one replaying each suffix before
+/// per-codepoint printing and the other using printSlice() with
+/// random chunking, verifying that the results are identical.
 fn testPrintSliceDifferential(
     io_impl: std.Io,
     alloc: Allocator,
@@ -16896,7 +16964,7 @@ fn testPrintSliceDifferential(
     var last_n: usize = 0;
 
     for (0..ops) |_| {
-        switch (rand.intRangeAtMost(u8, 0, 21)) {
+        switch (rand.intRangeAtMost(u8, 0, 22)) {
             // Print a run of codepoints (most common op).
             0...9 => {
                 const n = rand.intRangeAtMost(usize, 1, cps_buf.len);
@@ -16905,8 +16973,8 @@ fn testPrintSliceDifferential(
                     cp.* = alphabet[rand.intRangeLessThan(usize, 0, alphabet.len)];
                 }
 
-                // t1: per-codepoint print
-                for (cps_buf[0..n]) |cp| try t1.print(@intCast(cp));
+                // t1: replay the stored suffix for every codepoint.
+                for (cps_buf[0..n]) |cp| _ = try t1.printWithTail(@intCast(cp), &.{}, false);
 
                 // t2: printSlice with random chunking
                 var i: usize = 0;
@@ -17015,6 +17083,16 @@ fn testPrintSliceDifferential(
                 t1.setCursorPos(row, col);
                 t2.setCursorPos(row, col);
             },
+            22 => {
+                const mode: csi.EraseLine = switch (rand.intRangeAtMost(u8, 0, 2)) {
+                    0 => .left,
+                    1 => .right,
+                    2 => .complete,
+                    else => unreachable,
+                };
+                t1.eraseLine(mode, false);
+                t2.eraseLine(mode, false);
+            },
             else => unreachable,
         }
 
@@ -17046,6 +17124,11 @@ fn testPrintSliceDifferential(
                     std.debug.print("last print cps: {any}\n", .{cps_buf[0..last_n]});
                     return error.TestExpectedEqual;
                 }
+                if (c1.hasGrapheme()) try testing.expectEqualSlices(
+                    u21,
+                    p1.grapheme(&cells1[x]).?,
+                    p2.grapheme(&cells2[x]).?,
+                );
             }
         }
 

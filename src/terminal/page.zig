@@ -9,6 +9,8 @@ const testing = std.testing;
 const posix = std.posix;
 const windows = @import("../os/windows.zig");
 const fastmem = @import("../fastmem.zig");
+const grapheme = @import("../unicode/grapheme.zig");
+const uucode = @import("uucode");
 const color = @import("color.zig");
 const hyperlink = @import("hyperlink.zig");
 const kitty = @import("kitty.zig");
@@ -95,9 +97,106 @@ const grapheme_count_default = GraphemeAlloc.bitmap_bit_size;
 pub const grapheme_bytes_default = grapheme_count_default * grapheme_chunk;
 const GraphemeMap = AutoOffsetHashMap(
     Offset(Cell),
-    Offset(u21).Slice,
+    Grapheme,
     hash_map.default_max_load_percentage,
 );
+
+pub const Grapheme = struct {
+    location: Location,
+    stored_len: usize,
+
+    pub const cache_min_len = grapheme_chunk_len;
+
+    // Use the slice's alignment padding when present, keeping a plain
+    // length in the hot path; otherwise use the high bits of the length.
+    const has_padding = @sizeOf(usize) > @sizeOf(Offset(u21));
+    const Len = std.math.IntFittingRange(0, grapheme_max_len);
+
+    const Location = struct {
+        offset: Offset(u21),
+        cache: if (has_padding) Cache else void = if (has_padding) .invalid else {},
+    };
+
+    pub const Cache = packed struct(u9) {
+        base: uucode.types.GraphemeBreakNoControl,
+        state: uucode.grapheme.BreakState,
+        valid: bool = true,
+
+        const invalid: Cache = .{ .base = .other, .state = .default, .valid = false };
+    };
+
+    comptime {
+        std.debug.assert(@sizeOf(Grapheme) == @sizeOf(Offset(u21).Slice));
+        std.debug.assert(@alignOf(Grapheme) == @alignOf(Offset(u21).Slice));
+    }
+
+    inline fn slice(self: *const Grapheme, base: anytype) []u21 {
+        return self.location.offset.ptr(base)[0..self.len()];
+    }
+
+    pub inline fn len(self: *const Grapheme) usize {
+        if (comptime has_padding) return self.stored_len;
+        return @as(Len, @truncate(self.stored_len));
+    }
+
+    inline fn readCache(self: *const Grapheme) Cache {
+        if (comptime has_padding) return self.location.cache;
+        return @bitCast(@as(u9, @truncate(self.stored_len >> @bitSizeOf(Len))));
+    }
+
+    inline fn writeCache(self: *Grapheme, n: usize, cache: Cache) void {
+        if (comptime has_padding) {
+            self.stored_len = n;
+            self.location.cache = cache;
+        } else {
+            self.stored_len = n | (@as(usize, @as(u9, @bitCast(cache))) << @bitSizeOf(Len));
+        }
+    }
+
+    /// The record owns the suffix and its cache. The base cell is separate,
+    /// so its break property must match before using the cached state.
+    pub inline fn breakContext(
+        self: *Grapheme,
+        page: *const Page,
+        base: grapheme.BreakContext,
+    ) grapheme.BreakContext {
+        const cps = self.slice(page.memory);
+        if (cps.len < cache_min_len) return base.replay(cps);
+
+        const cache = self.readCache();
+        if (cache.valid and cache.base == base.last_break) {
+            var context: grapheme.BreakContext = .init(cps[cps.len - 1]);
+            context.state = cache.state;
+            return context;
+        }
+
+        const context = base.replay(cps);
+        self.writeCache(cps.len, .{ .base = base.last_break, .state = context.state });
+        return context;
+    }
+
+    /// Returns false if appending requires allocation. A discarded codepoint
+    /// at the length limit leaves both storage and boundary state unchanged.
+    pub inline fn appendInPlace(
+        self: *Grapheme,
+        page: *const Page,
+        cp: u21,
+        cache: Cache,
+    ) bool {
+        const n = self.len();
+        if (n < grapheme_chunk_len) {
+            self.location.offset.ptr(page.memory)[n] = cp;
+            self.stored_len = n + 1;
+            return true;
+        }
+
+        if (n == grapheme_max_len) return true;
+        if (n % grapheme_chunk_len == 0) return false;
+        self.location.offset.ptr(page.memory)[n] = cp;
+        self.writeCache(n + 1, cache);
+        return true;
+    }
+};
 
 /// The allocator used for shared utf8-encoded strings within a page.
 /// Note the chunk size below is the minimum size of a single allocation
@@ -1994,8 +2093,8 @@ pub const Page = struct {
         @memcpy(slice, stored_cps);
 
         map.putNoClobber(cell_offset, .{
-            .offset = getOffset(u21, self.memory, @ptrCast(slice.ptr)),
-            .len = slice.len,
+            .location = .{ .offset = getOffset(u21, self.memory, @ptrCast(slice.ptr)) },
+            .stored_len = slice.len,
         }) catch |e| {
             comptime assert(@TypeOf(e) == error{OutOfMemory});
             // The grapheme map capacity needs to be increased.
@@ -2027,8 +2126,8 @@ pub const Page = struct {
             cps[0] = cp;
 
             try map.putNoClobber(cell_offset, .{
-                .offset = getOffset(u21, self.memory, @ptrCast(cps.ptr)),
-                .len = 1,
+                .location = .{ .offset = getOffset(u21, self.memory, @ptrCast(cps.ptr)) },
+                .stored_len = 1,
             });
             errdefer map.remove(cell_offset);
 
@@ -2042,46 +2141,34 @@ pub const Page = struct {
         // grapheme slice and update the map.
         assert(row.grapheme);
 
-        const slice = map.getPtr(cell_offset).?;
+        const entry = map.getPtr(cell_offset).?;
+        if (entry.appendInPlace(self, cp, .invalid)) return;
 
-        // Terminal input is untrusted. In addition to bounding memory, this
-        // prevents repeated chunk growth and copying from becoming quadratic.
-        if (slice.len >= grapheme_max_len) return;
-
-        // If our slice len doesn't divide evenly by the grapheme chunk
-        // length then we can utilize the additional chunk space.
-        if (slice.len % grapheme_chunk_len != 0) {
-            const cps = slice.offset.ptr(self.memory);
-            cps[slice.len] = cp;
-            slice.len += 1;
-            return;
-        }
-
-        // We are out of chunk space. There is no fast path here. We need
-        // to allocate a larger chunk. This is a very slow path. We expect
-        // most graphemes to fit within our chunk size.
-        const cps = try self.grapheme_alloc.alloc(u21, self.memory, slice.len + 1);
-        errdefer self.grapheme_alloc.free(self.memory, cps);
-        const old_cps = slice.slice(self.memory);
+        // Reserve the new block while the old one is still occupied.
+        const old_cps = entry.slice(self.memory);
+        const cps = try self.grapheme_alloc.alloc(u21, self.memory, old_cps.len + 1);
         fastmem.copy(u21, cps[0..old_cps.len], old_cps);
-        cps[slice.len] = cp;
-        slice.* = .{
-            .offset = getOffset(u21, self.memory, @ptrCast(cps.ptr)),
-            .len = slice.len + 1,
+        cps[old_cps.len] = cp;
+        entry.* = .{
+            .location = .{ .offset = getOffset(u21, self.memory, @ptrCast(cps.ptr)) },
+            .stored_len = cps.len,
         };
 
-        // Free our old chunk
         self.grapheme_alloc.free(self.memory, old_cps);
     }
 
     /// Returns the codepoints for the given cell. These are the codepoints
     /// in addition to the first codepoint. The first codepoint is NOT
     /// included since it is on the cell itself.
-    pub inline fn lookupGrapheme(self: *const Page, cell: *const Cell) ?[]u21 {
+    pub inline fn lookupGrapheme(self: *const Page, cell: *const Cell) ?[]const u21 {
+        const entry = self.graphemeEntry(cell) orelse return null;
+        return entry.slice(self.memory);
+    }
+
+    /// The entry is only valid until the next mutation of the map or page.
+    pub inline fn graphemeEntry(self: *const Page, cell: *const Cell) ?*Grapheme {
         const cell_offset = getOffset(Cell, self.memory, cell);
-        const map = self.grapheme_map.map(self.memory);
-        const slice = map.get(cell_offset) orelse return null;
-        return slice.slice(self.memory);
+        return self.grapheme_map.map(self.memory).getPtr(cell_offset);
     }
 
     /// Move the graphemes from one cell to another. This can't fail
@@ -2120,8 +2207,7 @@ pub const Page = struct {
         const entry = map.getEntry(cell_offset).?;
 
         // Free our grapheme data
-        const cps = entry.value_ptr.slice(self.memory);
-        self.grapheme_alloc.free(self.memory, cps);
+        self.grapheme_alloc.free(self.memory, entry.value_ptr.slice(self.memory));
 
         // Remove the entry
         map.removeByPtr(entry.key_ptr);
@@ -3927,6 +4013,10 @@ test "Page appendGrapheme larger than chunk" {
     const count = grapheme_chunk_len * 10;
     for (0..count) |i| {
         try page.appendGrapheme(rac.row, rac.cell, @intCast(0x0A + i));
+        try testing.expectEqual(
+            GraphemeAlloc.bytesRequired(u21, i + 1),
+            page.usage().grapheme_bytes.used,
+        );
     }
 
     const cps = page.lookupGrapheme(rac.cell).?;
@@ -3934,6 +4024,39 @@ test "Page appendGrapheme larger than chunk" {
     for (0..count) |i| {
         try testing.expectEqual(@as(u21, @intCast(0x0A + i)), cps[i]);
     }
+
+    page.clearGrapheme(rac.cell);
+    page.updateRowGraphemeFlag(rac.row);
+    try testing.expectEqual(0, page.usage().grapheme_bytes.used);
+}
+
+test "Page appendGrapheme preserves suffix when growth fails" {
+    var page = try Page.init(.{
+        .cols = 10,
+        .rows = 10,
+        .styles = 8,
+        .grapheme_bytes = grapheme_bytes_default,
+    });
+    defer page.deinit();
+
+    const rac = page.getRowAndCell(0, 0);
+    rac.cell.* = .init('A');
+    const suffix = [_]u21{ 0x0300, 0x0301, 0x0302, 0x0303 };
+    try page.setGraphemes(rac.row, rac.cell, &suffix);
+
+    const adjacent = try page.grapheme_alloc.alloc(u21, page.memory, grapheme_chunk_len);
+    const occupied = try page.grapheme_alloc.alloc(
+        u21,
+        page.memory,
+        (GraphemeAlloc.bitmap_bit_size - 2) * grapheme_chunk_len,
+    );
+    page.grapheme_alloc.free(page.memory, adjacent);
+    try testing.expectError(error.OutOfMemory, page.appendGrapheme(rac.row, rac.cell, 0x0304));
+    try testing.expectEqualSlices(u21, &suffix, page.lookupGrapheme(rac.cell).?);
+
+    page.grapheme_alloc.free(page.memory, occupied);
+    try page.appendGrapheme(rac.row, rac.cell, 0x0304);
+    try testing.expectEqualSlices(u21, &(suffix ++ [_]u21{0x0304}), page.lookupGrapheme(rac.cell).?);
 }
 
 test "Page appendGrapheme caps codepoints per cell" {
