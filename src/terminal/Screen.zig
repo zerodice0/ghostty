@@ -3453,11 +3453,13 @@ pub fn selectWordBetween(
     const dir: PageList.Direction = if (start.before(end)) .right_down else .left_up;
     var it = start.cellIterator(dir, end);
     while (it.next()) |pin| {
-        // Boundary conditions
-        switch (dir) {
-            .right_down => if (end.before(pin)) return null,
-            .left_up => if (pin.before(end)) return null,
-        }
+        // The iterator stops after the row of end, so only the columns past
+        // end within that row are left to exclude. Comparing the full pins
+        // for every cell would walk the page list each time.
+        if (pin.node == end.node and pin.y == end.y) switch (dir) {
+            .right_down => if (pin.x > end.x) return null,
+            .left_up => if (pin.x < end.x) return null,
+        };
 
         // If we found a word, then return it
         if (self.selectWord(pin, boundary_codepoints)) |sel| return sel;
@@ -10921,6 +10923,63 @@ test "Screen: selectWord whitespace across soft-wrap" {
             .x = 2,
             .y = 1,
         } }, s.pages.pointFromPin(.screen, sel.end()).?);
+    }
+}
+
+test "Screen: selectWordBetween stops at the end pin across pages" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try init(testing.io, alloc, .{
+        .cols = 10,
+        .rows = 5,
+        .max_scrollback_bytes = 10_000_000,
+    });
+    defer s.deinit();
+
+    // Leave the gaps unwritten: a written space is selectable by itself.
+    s.cursorHorizontalAbsolute(2);
+    try s.testWriteString("ab");
+    s.cursorHorizontalAbsolute(6);
+    try s.testWriteString("cd");
+    const first = s.pages.getTopLeft(.screen);
+    while (s.pages.pages.first == s.pages.pages.last) try s.testWriteString("\n");
+    try s.testWriteString("\n\n");
+    s.cursorHorizontalAbsolute(2);
+    try s.testWriteString("ef");
+    s.cursorHorizontalAbsolute(6);
+    try s.testWriteString("gh");
+    const last = s.pages.getBottomRight(.screen).?;
+    try testing.expect(first.node != last.node);
+
+    const at = struct {
+        fn at(pin: Pin, x: size.CellCountInt) Pin {
+            var result = pin;
+            result.x = x;
+            return result;
+        }
+    }.at;
+    const Case = struct { start: Pin, end: Pin, word: ?[2]Pin };
+    const cases = [_]Case{
+        // Down through blank rows on several pages.
+        .{ .start = at(first, 8), .end = at(last, 1), .word = null },
+        .{ .start = at(first, 8), .end = at(last, 2), .word = .{ at(last, 2), at(last, 3) } },
+        // Up through the same rows.
+        .{ .start = at(last, 1), .end = at(first, 8), .word = null },
+        .{ .start = at(last, 1), .end = at(first, 7), .word = .{ at(first, 6), at(first, 7) } },
+        // Within one row.
+        .{ .start = at(last, 4), .end = at(last, 5), .word = null },
+        .{ .start = at(last, 4), .end = at(last, 6), .word = .{ at(last, 6), at(last, 7) } },
+        .{ .start = at(last, 5), .end = at(last, 4), .word = null },
+        .{ .start = at(last, 5), .end = at(last, 3), .word = .{ at(last, 2), at(last, 3) } },
+        .{ .start = at(last, 5), .end = at(last, 5), .word = null },
+    };
+    for (cases) |case| {
+        const sel = s.selectWordBetween(case.start, case.end, &.{ 0, ' ' });
+        if (case.word) |word| {
+            try testing.expect(sel.?.start().eql(word[0]));
+            try testing.expect(sel.?.end().eql(word[1]));
+        } else try testing.expect(sel == null);
     }
 }
 
