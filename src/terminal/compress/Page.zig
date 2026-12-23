@@ -21,7 +21,7 @@
 //! 3. Replace the PageList node's resident state with this value.
 //! 4. To restore, recommit the retained range and call `restore`.
 //! 5. After committing the resident state, call `deinit` to free the encoded
-//!    bytes.
+//!    bytes and optional search filter.
 //!
 //! If decommit is unavailable or fails, the caller should deinitialize the
 //! compressed candidate and leave the source page resident. This type does not
@@ -51,11 +51,17 @@ page: TerminalPage,
 /// Exact raw LZ4 block for `page.memory`.
 encoded: []u8,
 
+/// Optional bitmap built on demand from a reverse search's formatted text.
+search_filter: ?[*]u64 = null,
+
+/// Log2 of the bitmap's length in words. Only used when the pointer is set.
+filter_log_len: u4 = 0,
+
 /// Facts about the page contents, so that callers can skip the page without
 /// decoding it.
 summary: Summary,
 
-/// Allocator which owns `encoded`.
+/// Allocator which owns the encoded block and its optional search filter.
 ///
 /// The allocator's backing state must outlive this compressed page. Storing
 /// the allocator here lets a PageList node restore and discard its compressed
@@ -98,13 +104,209 @@ pub const Summary = packed struct(u8) {
     }
 };
 
+/// The ASCII bigrams and trigrams in a page's reversed search text. A set
+/// bit only means possibly present; an unset bit proves absence.
+pub const SearchFilter = struct {
+    const bitmap_words = (64 * 1024) / @bitSizeOf(u64);
+    const min_words = 512 / @bitSizeOf(u64);
+    const lanes = std.simd.suggestVectorLength(u32) orelse 1;
+    const Bytes = @Vector(lanes, u8);
+    const Keys = @Vector(lanes, u32);
+    const Hashes = @Vector(lanes, u16);
+
+    inline fn pairKey(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
+        const T = @TypeOf(a);
+        return (a *% constant(T, 256)) | b | constant(T, 1 << 16);
+    }
+
+    inline fn tripleKey(pair: anytype, c: @TypeOf(pair)) @TypeOf(pair) {
+        return (pair *% constant(@TypeOf(pair), 256)) | c;
+    }
+
+    inline fn constant(comptime T: type, comptime value: comptime_int) T {
+        return if (@typeInfo(T) == .vector) @splat(value) else value;
+    }
+
+    inline fn mix(key: anytype) @TypeOf(key) {
+        const T = @TypeOf(key);
+        const mixed = key *% constant(T, 0x9E37_79B1);
+        const high = if (@typeInfo(T) == .vector) mixed >> constant(T, 16) else mixed >> 16;
+        return mixed ^ high;
+    }
+
+    inline fn lowerPair(a: u8, b: u8) u32 {
+        return pairKey(@as(u32, std.ascii.toLower(a)), @as(u32, std.ascii.toLower(b)));
+    }
+
+    /// Hash one bigram or trigram in the order it appears in the window.
+    pub fn hashGram(gram: []const u8) u16 {
+        assert(gram.len == 2 or gram.len == 3);
+        const pair = lowerPair(gram[0], gram[1]);
+        return @truncate(mix(if (gram.len == 2) pair else tripleKey(pair, std.ascii.toLower(gram[2]))));
+    }
+
+    /// Hash all longest usable ASCII n-grams in the needle's stored order,
+    /// once per search. Newline needles can cross otherwise skippable
+    /// boundaries, and a single ASCII byte does not have a bigram.
+    pub fn hashNeedle(alloc: Allocator, needle: []const u8) Allocator.Error![]u16 {
+        var longest: u2 = 0;
+        var len: u2 = 0;
+        var count: usize = 0;
+        for (needle) |byte| {
+            if (byte == '\n') return &.{};
+            len = if (byte < 0x80) len +| 1 else 0;
+            if (len < 2 or len < longest) continue;
+            if (len > longest) {
+                longest = len;
+                count = 0;
+            }
+            count += 1;
+        }
+        if (count == 0) return &.{};
+
+        const hashes = try alloc.alloc(u16, count);
+        len = 0;
+        var i: usize = 0;
+        for (needle, 0..) |byte, end| {
+            len = if (byte < 0x80) len +| 1 else 0;
+            if (len < longest) continue;
+            hashes[i] = hashGram(needle[end + 1 - longest .. end + 1]);
+            i += 1;
+        }
+        return hashes;
+    }
+
+    inline fn bit(hash: u16) u64 {
+        return @as(u64, 1) << @as(u6, @truncate(hash));
+    }
+
+    pub fn excludes(bitmap: []const u64, hashes: []const u16) bool {
+        if (bitmap.len == 0) return false;
+        const mask = bitmap.len - 1;
+        for (hashes) |hash| {
+            if (bitmap[(@as(usize, hash) >> 6) & mask] & bit(hash) == 0) return true;
+        }
+        return false;
+    }
+
+    const Bitmap = struct {
+        words: [bitmap_words]u64 = @splat(0),
+
+        inline fn mark(self: *Bitmap, hash: u16) void {
+            self.words[hash >> 6] |= bit(hash);
+        }
+
+        /// The window may wrap in its ring. Hash all contiguous grams in
+        /// each part, then include the at most three grams crossing the split.
+        fn add(self: *Bitmap, text: [2][]const u8) void {
+            const a, const b = text;
+            self.addContiguous(a);
+            self.addContiguous(b);
+            if (a.len == 0 or b.len == 0) return;
+
+            const pair = lowerPair(a[a.len - 1], b[0]);
+            self.mark(@truncate(mix(pair)));
+            if (a.len >= 2) {
+                const previous = lowerPair(a[a.len - 2], a[a.len - 1]);
+                self.mark(@truncate(mix(tripleKey(previous, std.ascii.toLower(b[0])))));
+            }
+            if (b.len >= 2)
+                self.mark(@truncate(mix(tripleKey(pair, std.ascii.toLower(b[1])))));
+        }
+
+        inline fn loadLower(text: *const [lanes]u8) Keys {
+            const bytes: Bytes = text.*;
+            const upper = bytes -% @as(Bytes, @splat('A')) <= @as(Bytes, @splat('Z' - 'A'));
+            return @intCast(bytes | @select(u8, upper, @as(Bytes, @splat(0x20)), @as(Bytes, @splat(0))));
+        }
+
+        fn addContiguous(self: *Bitmap, text: []const u8) void {
+            // Probes use only ASCII grams. We can mark non-ASCII grams
+            // too, without per-byte checks: they can only add set bits.
+            var i: usize = 0;
+            if (comptime lanes > 1) {
+                while (text.len - i >= lanes + 2) : (i += lanes) {
+                    const a = loadLower(text[i..][0..lanes]);
+                    const b = loadLower(text[i + 1 ..][0..lanes]);
+                    const c = loadLower(text[i + 2 ..][0..lanes]);
+                    const pairs = pairKey(a, b);
+                    const hashes2: Hashes = @truncate(mix(pairs));
+                    const hashes3: Hashes = @truncate(mix(tripleKey(pairs, c)));
+                    inline for (0..lanes) |lane| {
+                        self.mark(hashes2[lane]);
+                        self.mark(hashes3[lane]);
+                    }
+                }
+            }
+            self.addScalar(text[i..]);
+        }
+
+        fn addScalar(self: *Bitmap, text: []const u8) void {
+            if (text.len < 2) return;
+            for (0..text.len - 2) |i| {
+                const pair = lowerPair(text[i], text[i + 1]);
+                self.mark(@truncate(mix(pair)));
+                self.mark(@truncate(mix(tripleKey(pair, std.ascii.toLower(text[i + 2])))));
+            }
+            self.mark(hashGram(text[text.len - 2 ..]));
+        }
+
+        /// Folding discards one high hash bit. OR both halves so it cannot
+        /// turn a bit for a present n-gram off.
+        fn fold(self: *Bitmap) []const u64 {
+            var len: usize = self.words.len;
+            while (len > min_words) {
+                const half = len / 2;
+                const lower = self.words[0..half];
+                const upper = self.words[half..len];
+                var set_bits: usize = 0;
+                for (lower, upper) |lo, hi| set_bits += @popCount(lo | hi);
+                if (set_bits * 5 >= half * @bitSizeOf(u64) * 2) break;
+                for (lower, upper) |*lo, hi| lo.* |= hi;
+                len = half;
+            }
+            return self.words[0..len];
+        }
+    };
+
+    noinline fn retain(alloc: Allocator, text: [2][]const u8, budget: usize) ?[]u64 {
+        var bitmap: Bitmap = .{};
+        bitmap.add(text);
+        const folded = bitmap.fold();
+        if (folded.len * @sizeOf(u64) > budget) return null;
+        return alloc.dupe(u64, folded) catch null;
+    }
+};
+
+/// Borrow the current bitmap. An empty slice means filtering is unavailable.
+pub fn searchFilter(self: *const Page) []const u64 {
+    const ptr = self.search_filter orelse return &.{};
+    return ptr[0 .. @as(usize, 1) << self.filter_log_len];
+}
+
+/// Attach a bitmap of the full page text in reverse search order. The caller
+/// must hold the lock protecting the owning PageList.
+pub fn cacheSearchFilter(self: *Page, text: [2][]const u8) void {
+    if (self.search_filter != null) return;
+    const budget = maxPayloadBytes(self.page.memory.len) - self.encoded.len;
+    if (budget < SearchFilter.min_words * @sizeOf(u64)) return;
+
+    const bitmap = SearchFilter.retain(self.alloc, text, budget) orelse return;
+    self.filter_log_len = @intCast(std.math.log2_int(usize, bitmap.len));
+    self.search_filter = bitmap.ptr;
+}
+
+/// The savings comparison is strict, including both representation structs.
+fn maxPayloadBytes(raw_len: usize) usize {
+    return raw_len -| (@sizeOf(Page) - @sizeOf(TerminalPage) + 1);
+}
+
 /// Return the largest scratch buffer that can produce a useful compressed
 /// representation for `raw_len` bytes.
 ///
 /// This is deliberately smaller than the general LZ4 compression bound. The
-/// compressed representation includes an additional slice compared to a
-/// resident terminal page, so an encoded block which fills more than this
-/// buffer cannot reduce resident memory. Limiting the output here lets a
+/// compressed representation has metadata overhead, so an encoded block
+/// larger than this buffer cannot reduce resident memory. Limiting it lets a
 /// PageList borrow a standard page-pool item as scratch instead of retaining a
 /// larger, compression-bound allocation.
 ///
@@ -115,12 +317,7 @@ pub fn requiredScratch(raw_len: usize) lz4.CompressError!usize {
     // raw size. The bound itself is intentionally not returned; see above.
     _ = try lz4.compressBound(raw_len);
 
-    const representation_overhead = @sizeOf(Page) - @sizeOf(TerminalPage);
-    if (raw_len <= representation_overhead) return 0;
-
-    // The savings comparison is strict, so reserve one fewer byte than the
-    // break-even encoded size.
-    return raw_len - representation_overhead - 1;
+    return maxPayloadBytes(raw_len);
 }
 
 /// Create a compressed representation of `source`.
@@ -128,9 +325,8 @@ pub fn requiredScratch(raw_len: usize) lz4.CompressError!usize {
 /// `source` is not modified and continues to own its backing allocation. The
 /// scratch buffer must be at least `requiredScratch(source.memory.len)` bytes.
 /// It must not overlap the source memory. On success, the returned value aliases
-/// the source's resident mapping and owns only its exact-sized `encoded`
-/// allocation. The allocator and its backing state must remain valid until
-/// `deinit` is called.
+/// the source's resident mapping and owns only its exact-sized encoded block.
+/// The allocator must remain valid until `deinit` is called.
 ///
 /// Returns null if retaining the compressed representation would not use less
 /// memory than the resident representation. An `OutputTooSmall` result from
@@ -183,11 +379,12 @@ pub fn init(
     };
 }
 
-/// Free the encoded block.
+/// Free the encoded block and its optional search filter.
 ///
 /// This intentionally does not free `page.memory`. The PageList node which
 /// supplied the source page continues to own that pool or heap allocation.
 pub fn deinit(self: *Page) void {
+    self.alloc.free(self.searchFilter());
     self.alloc.free(self.encoded);
     self.* = undefined;
 }
@@ -487,4 +684,49 @@ test "compressed Page summary" {
         .output_only = false,
         .has_ink = true,
     }, Summary.init(&page));
+}
+
+test "vector search bitmap matches scalar across lengths, high bytes, and ring splits" {
+    const testing = std.testing;
+    var prng: std.Random.DefaultPrng = .init(0x103D_5EED);
+    const random = prng.random();
+    var sample: [130]u8 = undefined;
+    for (&sample) |*byte| byte.* = random.int(u7);
+
+    for (0..sample.len + 1) |len| {
+        const text = sample[0..len];
+        for (0..len + 1) |pos| {
+            // Exercise every high-byte placement and the all-ASCII input.
+            if (pos < len) text[pos] |= 0x80;
+            const split = (pos * 7 + len / 2) % (len + 1);
+            var scalar: SearchFilter.Bitmap = .{};
+            scalar.addScalar(text);
+            var vector: SearchFilter.Bitmap = .{};
+            vector.add(.{ text[0..split], text[split..] });
+            try testing.expectEqualSlices(u64, &scalar.words, &vector.words);
+            if (pos < len) text[pos] &= 0x7F;
+        }
+    }
+}
+
+test "compressed page retains only its encoding until searched" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var resident: TerminalPage = try .init(.{ .cols = 20, .rows = 10 });
+    defer resident.deinit();
+    const scratch = try alloc.alloc(u8, try requiredScratch(resident.memory.len));
+    defer alloc.free(scratch);
+    var table: lz4.HashTable = undefined;
+    var failing: testing.FailingAllocator = .init(alloc, .{ .fail_index = 1 });
+
+    var compressed = (try Page.init(failing.allocator(), &resident, scratch, &table)).?;
+    defer compressed.deinit();
+    try testing.expectEqual(compressed.encoded.len, failing.allocated_bytes);
+    try testing.expectEqual(@as(usize, 0), compressed.searchFilter().len);
+    try testing.expect(!failing.has_induced_failure);
+
+    compressed.cacheSearchFilter(.{ "\n", &.{} });
+    try testing.expect(failing.has_induced_failure);
+    try testing.expectEqual(compressed.encoded.len, failing.allocated_bytes);
+    try testing.expectEqual(@as(usize, 0), compressed.searchFilter().len);
 }

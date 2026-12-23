@@ -236,6 +236,30 @@ const Node = struct {
         };
     }
 
+    /// Borrow the compressed search filter without decoding the page.
+    pub inline fn searchFilter(self: *const Node) []const u64 {
+        return switch (self.data) {
+            .resident => &.{},
+            .compressed => |*compressed| compressed.searchFilter(),
+        };
+    }
+
+    /// Attach a filter from the full reversed search text just appended by
+    /// PageListSearch.feed. The caller must hold the PageList lock.
+    pub inline fn cacheSearchFilter(self: *Node, text: [2][]const u8) void {
+        switch (self.data) {
+            .resident => {},
+            .compressed => |*compressed| compressed.cacheSearchFilter(text),
+        }
+    }
+
+    /// Check the boundary with the next page without decoding this page.
+    pub inline fn lastRowWrapped(self: *Node) bool {
+        if (self.summary()) |info| return info.last_row_wrapped;
+        const resident = self.pageIfResident().?;
+        return resident.getRow(resident.size.rows - 1).wrap;
+    }
+
     /// Return a page which the caller knows is already resident.
     ///
     /// This avoids the representation check in hot paths which already hold
@@ -282,8 +306,8 @@ const Node = struct {
     ///
     /// Preserve mode reconstructs the page contents and is used by `page`.
     /// Discard mode skips decoding for callers which will overwrite or destroy
-    /// the page. Both modes recommit the retained mapping, free the encoded
-    /// allocation, and leave the node in a valid resident state.
+    /// the page. Both modes recommit the retained mapping, free the compressed
+    /// allocations, and leave the node in a valid resident state.
     noinline fn restore(self: *Node, comptime mode: RestoreMode) *Page {
         const compressed = switch (self.data) {
             .resident => |*page_| return page_,
@@ -8237,17 +8261,20 @@ pub const MemoryStats = struct {
     /// its initialized range, but the unused tail of the item stays resident.
     resident_backing_bytes: usize = 0,
 
-    /// Exact encoded allocations retained for compressed pages.
+    /// Exact raw LZ4 block bytes retained for compressed pages.
     encoded_bytes: usize = 0,
+
+    /// Search filter bytes retained for compressed pages.
+    search_filter_bytes: usize = 0,
 
     /// Estimate resident page backing storage after compression.
     pub fn estimatedResidentBytes(self: MemoryStats) usize {
-        return self.resident_backing_bytes + self.encoded_bytes;
+        return self.resident_backing_bytes + self.encoded_bytes + self.search_filter_bytes;
     }
 
     /// Estimate physical bytes avoided by compressed page backing storage.
     pub fn estimatedSavings(self: MemoryStats) usize {
-        return self.decommitted_raw_bytes -| self.encoded_bytes;
+        return self.decommitted_raw_bytes -| (self.encoded_bytes + self.search_filter_bytes);
     }
 };
 
@@ -8274,13 +8301,14 @@ pub fn memoryStats(self: *const PageList) MemoryStats {
                 result.resident_backing_bytes += backing_len;
             },
 
-            .compressed => |compressed| {
+            .compressed => |*compressed| {
                 result.compressed_pages += 1;
                 result.decommitted_raw_bytes += raw_len;
                 // Strict reclamation covers only Page.memory. A standard pool
                 // item can have an unused tail which remains resident.
                 result.resident_backing_bytes += backing_len - raw_len;
                 result.encoded_bytes += compressed.encoded.len;
+                result.search_filter_bytes += compressed.searchFilter().len * @sizeOf(u64);
             },
         }
     }
@@ -8301,16 +8329,16 @@ pub const MemoryUsage = struct {
     virtual_bytes: usize = 0,
 
     /// Bytes of physical memory used by pages. A resident page counts its
-    /// full allocated size. A compressed page counts its encoded data plus
-    /// any unused tail of its pool item, which compression doesn't release.
+    /// full allocated size. A compressed page counts its compressed data,
+    /// search filter, and any unused tail of its pool item.
     /// This is the same as `MemoryStats.estimatedResidentBytes`.
     resident_bytes: usize = 0,
 
     /// Number of pages stored compressed.
     compressed_pages: usize = 0,
 
-    /// Total size of the encoded data of compressed pages. This is already
-    /// part of `resident_bytes`.
+    /// Total size of the encoded data and search filters of compressed
+    /// pages. This is already part of `resident_bytes`.
     compressed_bytes: usize = 0,
 };
 
@@ -8329,7 +8357,7 @@ pub fn memoryUsage(self: *const PageList) MemoryUsage {
             self.pool.pages.freeCount() * PagePool.item_size,
         .resident_bytes = stats.estimatedResidentBytes(),
         .compressed_pages = stats.compressed_pages,
-        .compressed_bytes = stats.encoded_bytes,
+        .compressed_bytes = stats.encoded_bytes + stats.search_filter_bytes,
     };
 }
 
@@ -10655,19 +10683,32 @@ test "PageList memory stats do not restore compressed pages" {
         after.resident_raw_bytes + after.decommitted_raw_bytes,
     );
     try testing.expectEqual(
-        after.resident_backing_bytes + after.encoded_bytes,
+        after.resident_backing_bytes + after.encoded_bytes + after.search_filter_bytes,
         after.estimatedResidentBytes(),
     );
     try testing.expectEqual(
-        after.decommitted_raw_bytes - after.encoded_bytes,
+        after.decommitted_raw_bytes - after.encoded_bytes - after.search_filter_bytes,
         after.estimatedSavings(),
     );
 
+    try testing.expectEqual(@as(usize, 0), after.search_filter_bytes);
+    const before_warm_usage = s.memoryUsage();
+    first.cacheSearchFilter(.{ "\n", &.{} });
+    const warmed = s.memoryStats();
+    const warmed_usage = s.memoryUsage();
     const first_raw_len = first.metadata().memory.len;
     const first_encoded_len = first.data.compressed.encoded.len;
+    const first_filter_len = first.searchFilter().len * @sizeOf(u64);
+    try testing.expect(first_filter_len > 0);
+    try testing.expectEqual(first_filter_len, warmed.search_filter_bytes);
+    try testing.expectEqual(after.encoded_bytes, warmed.encoded_bytes);
+    try testing.expectEqual(after.compressed_pages, warmed.compressed_pages);
+    try testing.expectEqual(before_warm_usage.resident_bytes + first_filter_len, warmed_usage.resident_bytes);
+    try testing.expectEqual(before_warm_usage.compressed_bytes + first_filter_len, warmed_usage.compressed_bytes);
     _ = first.page();
     try testing.expectEqual(Node.Storage.resident, first.storage());
     try testing.expect(first.pageIfResident() != null);
+    try testing.expectEqual(@as(usize, 0), first.searchFilter().len);
 
     const restored = s.memoryStats();
     try testing.expectEqual(after.resident_pages + 1, restored.resident_pages);
@@ -10688,6 +10729,10 @@ test "PageList memory stats do not restore compressed pages" {
     try testing.expectEqual(
         after.encoded_bytes - first_encoded_len,
         restored.encoded_bytes,
+    );
+    try testing.expectEqual(
+        warmed.search_filter_bytes - first_filter_len,
+        restored.search_filter_bytes,
     );
 }
 

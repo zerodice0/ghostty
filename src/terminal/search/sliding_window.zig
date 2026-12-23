@@ -659,22 +659,25 @@ pub const SlidingWindow = struct {
         return self.appendPage(node, page, last_row_wrapped, revision, .full, 0);
     }
 
+    /// Borrow the bytes from the most recent append, in search order.
+    /// The slices are invalidated by the next window mutation.
+    pub fn appendedText(self: *SlidingWindow, len: usize) [2][]const u8 {
+        const slices = self.data.getPtrSlice(self.data.len() - len, len);
+        return .{ slices[0], slices[1] };
+    }
+
     /// Append a node only when its last row is soft wrapped.
     ///
-    /// This acquires one preserved page for both the wrap check and formatting
-    /// so a compressed node is decoded at most once. It is used when loading
-    /// the overlap around an otherwise complete search region.
+    /// Use the node's wrap bit without decoding when no overlap is needed.
     pub fn appendIfWrapped(
         self: *SlidingWindow,
         node: *PageList.List.Node,
     ) Allocator.Error!?AppendResult {
+        if (!node.lastRowWrapped()) return null;
         var preserved = try node.pagePreservingState(self.alloc);
         defer preserved.deinit();
 
-        const page = preserved.page();
-        const last_row_wrapped = page.getRow(page.size.rows - 1).wrap;
-        if (!last_row_wrapped) return null;
-        return try self.appendPage(node, page, last_row_wrapped, 0, .full, 0);
+        return try self.appendPage(node, preserved.page(), true, 0, .full, 0);
     }
 
     const PageRange = enum { full, prefix, suffix };
@@ -686,12 +689,11 @@ pub const SlidingWindow = struct {
         len: usize,
         cross_hard: bool,
     ) Allocator.Error!?usize {
+        const wrapped = node.lastRowWrapped();
+        if (!wrapped and !cross_hard) return null;
         var preserved = try node.pagePreservingState(self.alloc);
         defer preserved.deinit();
-        const page = preserved.page();
-        const wrapped = page.getRow(page.size.rows - 1).wrap;
-        if (!wrapped and !cross_hard) return null;
-        return (try self.appendPage(node, page, wrapped, revision, .suffix, len)).content_len;
+        return (try self.appendPage(node, preserved.page(), wrapped, revision, .suffix, len)).content_len;
     }
 
     /// Load one candidate page and only the newer context it can use.
