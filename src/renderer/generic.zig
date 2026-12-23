@@ -279,6 +279,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         preedit_text: std.ArrayList(renderer.State.Preedit.Codepoint) = .empty,
         links: terminal.RenderState.CellSet = .empty,
         link_mouse: ?renderer.State.Mouse = null,
+        link_cache: link.Cache = .{},
 
         /// A held terminal is not a source of new cells or animation frames.
         synchronized_output: bool = false,
@@ -969,6 +970,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             if (self.overlay) |*overlay| overlay.deinit(self.alloc);
             self.preedit_text.deinit(self.alloc);
             self.links.deinit(self.alloc);
+            self.link_cache.deinit(self.alloc);
             self.terminal_state.deinit(self.alloc);
             if (self.search_selected_match) |*m| m.arena.deinit();
             if (self.search_matches) |*m| m.arena.deinit();
@@ -1225,6 +1227,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Mark the full screen as dirty so that we redraw everything.
         pub inline fn markDirty(self: *Self) void {
             self.terminal_state.dirty = .full;
+            self.link_cache.invalidate();
         }
 
         /// Called when the window moves to a different display, with
@@ -1527,6 +1530,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.terminal_state.deinit(self.alloc);
                 self.terminal_state = .empty;
                 self.terminal_state_frame_count = 0;
+                self.link_cache.invalidate();
             }
             // Data we extract out of the critical area.
             const Critical = struct {
@@ -1613,8 +1617,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.terminal_state.beginUpdate(self.alloc, state.terminal) catch |err| {
                     self.terminal_state.deinit(self.alloc);
                     self.terminal_state = .empty;
+                    self.link_cache.invalidate();
                     return err;
                 };
+                self.link_cache.observe(&self.terminal_state);
 
                 // If our terminal state is dirty at all we need to redo
                 // the viewport search.
@@ -1703,6 +1709,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.link_mouse = if (critical.link_lookup_failed) null else critical.mouse;
                 self.config.links.renderCellMap(
                     self.alloc,
+                    &self.link_cache,
                     links,
                     &self.terminal_state,
                     critical.mouse.point,
@@ -2392,6 +2399,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             self.config.deinit();
             self.config = config.*;
+            self.link_cache.clearMatches(self.alloc);
+            self.link_mouse = null;
 
             // If our background image path changed, prepare the new bg image.
             if (bg_image_changed) try self.prepBackgroundImage();

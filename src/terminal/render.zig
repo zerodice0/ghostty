@@ -1883,21 +1883,31 @@ pub const RenderState = struct {
                 cells_slice.items(.raw),
                 cells_slice.items(.grapheme),
             ) |x, cell, graphemes| {
-                var len: usize = std.unicode.utf8CodepointSequenceLength(cell.codepoint()) catch
-                    return error.WriteFailed;
-                try writer.print("{u}", .{cell.codepoint()});
+                const cp = cell.codepoint();
+                var len: usize = 1;
+                if (cp <= 0x7f) {
+                    try writer.writeByte(@intCast(cp));
+                } else {
+                    len = std.unicode.utf8CodepointSequenceLength(cp) catch
+                        return error.WriteFailed;
+                    try writer.print("{u}", .{cp});
+                }
+
                 if (cell.hasGrapheme()) {
-                    for (graphemes) |cp| {
-                        len += std.unicode.utf8CodepointSequenceLength(cp) catch
+                    for (graphemes) |extra| {
+                        len += std.unicode.utf8CodepointSequenceLength(extra) catch
                             return error.WriteFailed;
-                        try writer.print("{u}", .{cp});
+                        try writer.print("{u}", .{extra});
                     }
                 }
 
-                if (map) |m| try m.map.appendNTimes(m.alloc, .{
-                    .x = @intCast(x),
-                    .y = @intCast(y),
-                }, len);
+                if (map) |m| {
+                    const coord: point.Coordinate = .{ .x = @intCast(x), .y = @intCast(y) };
+                    if (len == 1)
+                        try m.map.append(m.alloc, coord)
+                    else
+                        try m.map.appendNTimes(m.alloc, coord, len);
+                }
             }
 
             if (!row.wrap) {

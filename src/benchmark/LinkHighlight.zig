@@ -11,6 +11,7 @@
 //!   advancing one cell per loop in row-major order and wrapping at the end.
 //! * `regex-static`: run the same matcher without moving the mouse or using
 //!   the renderer's unchanged-mouse shortcut.
+//! * `regex-output`: print a new line and update the snapshot before matching.
 //! * `osc8`: find the matching OSC 8 cells under the fixed mouse position.
 //! * `link-at-pin`: search the logical line on the active screen for a link
 //!   containing the mouse pin, advancing as in `regex-hover`.
@@ -24,7 +25,8 @@ const Allocator = std.mem.Allocator;
 const oni = @import("oniguruma");
 const Config = @import("../config/Config.zig");
 const input = @import("../input.zig");
-const LinkSet = @import("../renderer/link.zig").Set;
+const linkpkg = @import("../renderer/link.zig");
+const LinkSet = linkpkg.Set;
 const terminalpkg = @import("../terminal/main.zig");
 const Benchmark = @import("Benchmark.zig");
 const options = @import("options.zig");
@@ -41,6 +43,7 @@ opts: Options,
 terminal: Terminal,
 render_state: RenderState = .empty,
 links: ?LinkSet,
+link_cache: linkpkg.Cache = .{},
 mouse: Coordinate = .{},
 
 pub const Options = struct {
@@ -66,6 +69,7 @@ pub const Mode = enum {
     string,
     @"regex-hover",
     @"regex-static",
+    @"regex-output",
     osc8,
     @"link-at-pin",
 };
@@ -82,7 +86,7 @@ pub fn create(alloc: Allocator, opts: Options) !*LinkHighlight {
     errdefer terminal.deinit(alloc);
 
     const links: ?LinkSet = switch (opts.mode) {
-        .@"regex-hover", .@"regex-static", .@"link-at-pin" => links: {
+        .@"regex-hover", .@"regex-static", .@"regex-output", .@"link-at-pin" => links: {
             var config = try Config.default(alloc);
             defer config.deinit();
             break :links try LinkSet.fromConfig(alloc, config.link.links.items);
@@ -101,6 +105,7 @@ pub fn create(alloc: Allocator, opts: Options) !*LinkHighlight {
 
 pub fn destroy(self: *LinkHighlight, alloc: Allocator) void {
     if (self.links) |*links| links.deinit(alloc);
+    self.link_cache.deinit(alloc);
     self.render_state.deinit(alloc);
     self.terminal.deinit(alloc);
     alloc.destroy(self);
@@ -114,6 +119,7 @@ pub fn benchmark(self: *LinkHighlight) Benchmark {
             .string => stepString,
             .@"regex-hover" => stepRegexHover,
             .@"regex-static" => stepRegexStatic,
+            .@"regex-output" => stepRegexOutput,
             .osc8 => stepOsc8,
             .@"link-at-pin" => stepLinkAtPin,
         },
@@ -124,6 +130,8 @@ fn setup(ptr: *anyopaque) Benchmark.Error!void {
     const self: *LinkHighlight = @ptrCast(@alignCast(ptr));
     self.render_state.deinit(self.alloc);
     self.render_state = .empty;
+    self.render_state.reuse_rows = self.opts.mode == .@"regex-output";
+    self.link_cache.invalidate();
     self.terminal.fullReset();
 
     self.loadCorpus() catch |err| {
@@ -135,6 +143,8 @@ fn setup(ptr: *anyopaque) Benchmark.Error!void {
         log.warn("failed to build link highlight render snapshot err={}", .{err});
         return error.BenchmarkFailed;
     };
+    self.link_cache.observe(&self.render_state);
+    self.render_state.dirty = .false;
     self.mouse = .{ .x = self.opts.@"mouse-x", .y = self.opts.@"mouse-y" };
     if (self.mouse.x >= self.render_state.cols or self.mouse.y >= self.render_state.rows) {
         log.warn("mouse position is outside the viewport x={} y={}", .{ self.mouse.x, self.mouse.y });
@@ -189,10 +199,10 @@ fn stepString(ptr: *anyopaque) Benchmark.Error!void {
     }
 }
 
-fn regexCells(self: *const LinkHighlight, mouse: Coordinate) !RenderState.CellSet {
+fn regexCells(self: *LinkHighlight, mouse: Coordinate) !RenderState.CellSet {
     var cells: RenderState.CellSet = .empty;
     errdefer cells.deinit(self.alloc);
-    try self.links.?.renderCellMap(self.alloc, &cells, &self.render_state, mouse, mouse_mods);
+    try self.links.?.renderCellMap(self.alloc, &self.link_cache, &cells, &self.render_state, mouse, mouse_mods);
     return cells;
 }
 
@@ -204,6 +214,26 @@ fn stepRegexHover(ptr: *anyopaque) Benchmark.Error!void {
 fn stepRegexStatic(ptr: *anyopaque) Benchmark.Error!void {
     const self: *LinkHighlight = @ptrCast(@alignCast(ptr));
     return self.stepRegex(false);
+}
+
+fn stepRegexOutput(ptr: *anyopaque) Benchmark.Error!void {
+    const self: *LinkHighlight = @ptrCast(@alignCast(ptr));
+    var stream = self.terminal.vtStream();
+    defer stream.deinit();
+
+    for (0..self.opts.loops) |i| {
+        var buf: [64]u8 = undefined;
+        const line = std.mem.print(&buf, "https://example.org/{x}", .{i}) catch unreachable;
+        stream.nextSlice("\r\n");
+        stream.nextSlice(line[line.len - @min(line.len, self.render_state.cols) ..]);
+        self.render_state.update(self.alloc, &self.terminal) catch return error.BenchmarkFailed;
+        self.link_cache.observe(&self.render_state);
+        self.render_state.dirty = .false;
+
+        var cells = self.regexCells(self.mouse) catch return error.BenchmarkFailed;
+        defer cells.deinit(self.alloc);
+        std.mem.doNotOptimizeAway(cells.keys());
+    }
 }
 
 fn stepRegex(self: *LinkHighlight, comptime moving: bool) Benchmark.Error!void {
@@ -311,6 +341,11 @@ test LinkHighlight {
                     }));
                 }
                 try testing.expect(impl.mouse.eql(.{ .x = 0, .y = 3 }));
+            },
+            .@"regex-output" => {
+                var cells = try impl.regexCells(.{ .x = 0, .y = 5 });
+                defer cells.deinit(alloc);
+                try testing.expectEqual("https://example.org/0".len, cells.count());
             },
             .osc8 => {
                 var cells = try impl.render_state.linkCells(alloc, osc8_mouse);
