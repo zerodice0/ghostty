@@ -1589,6 +1589,9 @@ fn resizeCols(
     {
         var reflow_cursor: ReflowCursor = .init(first_rewritten_node);
 
+        // Cells of row capacity that reused pages left unused so far.
+        var reuse_waste: usize = 0;
+
         // Check each row against `blank.start` before reflowing it,
         // because reflowing that row moves the pin into the new pages.
         var blank_start: ?*const Pin = if (opts.blank) |b| b.start else null;
@@ -1599,6 +1602,18 @@ fn resizeCols(
             const rows = page.rows.ptr(page.memory)[0..page.size.rows];
             const has_pins = pins.startPage(node);
             reflow_cursor.startSource(page);
+
+            // A page whose rows all keep their place at the new width
+            // moves over as it is, without copying its rows.
+            const next = node.next;
+            if (!blanking and
+                (blank_start == null or blank_start.?.node != node) and
+                (preserved_cursor == null or preserved_cursor.?.tracked_pin.node != node) and
+                try reflow_cursor.reusePage(self, node, &pins, &reuse_waste))
+            {
+                source = next;
+                continue;
+            }
 
             if (!has_pins and blank_start == null and !blanking) {
                 if (page.styles.count() == 0 and page.hyperlinkCount() == 0 and page.graphemeCount() == 0) {
@@ -1717,6 +1732,10 @@ fn resizeCols(
     }
 }
 
+/// Tests turn this off to compare against reflowing every row.
+pub var test_reuse_pages: if (builtin.is_test) bool else void =
+    if (builtin.is_test) true else {};
+
 const ReflowPins = struct {
     entries: []Entry = &.{},
     heap: bool = false,
@@ -1767,6 +1786,71 @@ const ReflowPins = struct {
         }
         self.remaining = self.entries[lo..];
         return self.remaining.len != 0 and self.remaining[0].node == node;
+    }
+
+    /// If reflowing every row of the page to `cols` columns would write
+    /// the same rows again, returns how many of them it would write before
+    /// the blank rows at the end, which reflow defers. Returns null if the
+    /// page has to be reflowed row by row.
+    ///
+    /// The result is the same when no row is part of a wrapped line and
+    /// the columns that go away are all zero:
+    ///
+    ///   8 columns   6 columns   4 columns
+    ///   "ab      "  "ab    "    "ab  "
+    ///   "cdefg   "  "cdefg "    "cdef"  <- wraps, so not reusable
+    ///                           "g   "
+    ///
+    /// Must be called after `startPage` for the page, and the page must not
+    /// have the cursor, which can keep blank cells past the new width.
+    fn reusableRows(
+        self: *const ReflowPins,
+        page: *const Page,
+        cols: size.CellCountInt,
+    ) ?size.CellCountInt {
+        if (comptime builtin.is_test) if (!test_reuse_pages) return null;
+        if (self.fallback.len != 0) return null;
+        if (page.capacity.cols < cols) return null;
+
+        const rows = page.rows.ptr(page.memory)[0..page.size.rows];
+        const wrap_mask: Row.Backing = comptime @bitCast(Row{
+            .cells = .{ .offset = 0 },
+            .wrap = true,
+            .wrap_continuation = true,
+        });
+        var row_bits: Row.Backing = 0;
+        for (rows) |row| row_bits |= @as(Row.Backing, @bitCast(row));
+        if (row_bits & wrap_mask != 0) return null;
+
+        if (cols < page.size.cols) for (rows) |*row| {
+            if (row.blank) continue;
+            var cell_bits: pagepkg.Cell.Backing = 0;
+            const cells = row.cells.ptr(page.memory)[cols..page.size.cols];
+            for (cells) |cell| cell_bits |= @as(pagepkg.Cell.Backing, @bitCast(cell));
+            if (cell_bits != 0) return null;
+        };
+
+        // A row with a pin is written even if it's blank.
+        var pinned: usize = 0;
+        for (self.pageEntries()) |entry| pinned = entry.y + 1;
+
+        var keep = rows.len;
+        while (keep > pinned) : (keep -= 1) {
+            const row = &rows[keep - 1];
+            if (row.semantic_prompt != .none) break;
+            if (row.blank) continue;
+            const cells = row.cells.ptr(page.memory)[0..page.size.cols];
+            if (!pagepkg.Cell.isEmptyAll(cells)) break;
+        }
+        return if (keep == 0) null else @intCast(keep);
+    }
+
+    /// The entries of the page given to `startPage`, in row order.
+    fn pageEntries(self: *const ReflowPins) []const Entry {
+        var end: usize = 0;
+        while (end < self.remaining.len and
+            self.remaining[end].node == self.remaining[0].node) end += 1;
+        return self.remaining[0..end];
     }
 
     fn takeRow(self: *ReflowPins, row: Pin) RowPins {
@@ -1900,6 +1984,87 @@ const ReflowCursor = struct {
         self.source_cap = source_cap;
         self.source_uniform_link = source_uniform_link;
         self.source_link_id = source_link_id;
+    }
+
+    /// True if nothing was written yet, so the only page is an empty one.
+    fn fresh(self: *const ReflowCursor) bool {
+        return self.total_rows == 1 and self.x == 0 and
+            !self.pending_wrap and self.new_rows == 0;
+    }
+
+    /// Move the source page into the new list as it is, if reflowing its
+    /// rows would only write the same rows again (see
+    /// `ReflowPins.reusableRows`). Returns false if the page has to be
+    /// reflowed row by row instead, or an error with the page still in the
+    /// source list.
+    ///
+    /// A reused page keeps its old column capacity, and the page before it
+    /// can no longer be filled up. The scrollback limit counts whole pages,
+    /// so both make the limit hold fewer rows. We allow that to cost at most
+    /// a quarter of the cells the text needs, and pack rows beyond that.
+    ///
+    /// This runs once per page. Inlining it slows down the loop over rows.
+    noinline fn reusePage(
+        self: *ReflowCursor,
+        list: *PageList,
+        node: *Node,
+        pins: *const ReflowPins,
+        reuse_waste: *usize,
+    ) Allocator.Error!bool {
+        const page = node.page();
+        const cols = list.cols;
+        const keep = pins.reusableRows(page, cols) orelse return false;
+
+        const is_fresh = self.fresh();
+        if (!is_fresh) {
+            // The last row wraps onto the first row of this page.
+            if (self.new_rows == 0) return false;
+
+            // The page has content, so deferred blank rows are followed by
+            // content. The last deferred row is the page's own first row.
+            while (self.new_rows > 1) {
+                try self.cursorScrollOrNewPage(list, page);
+                self.new_rows -= 1;
+            }
+        }
+        errdefer comptime unreachable;
+
+        const total_rows = if (is_fresh) 0 else self.total_rows;
+        const waste = reuse_waste.* +
+            @as(usize, keep) * (page.capacity.cols - cols) +
+            if (is_fresh) 0 else @as(usize, self.page.capacity.rows - self.page.size.rows) *
+                self.page.capacity.cols;
+        if (waste * 4 > (total_rows + keep) * cols) return false;
+        reuse_waste.* = waste;
+
+        const rows = page.rows.ptr(page.memory);
+        const deferred = page.size.rows - keep;
+        for (rows[keep..page.size.rows]) |*row| page.resetRow(row);
+        page.size.rows = keep;
+        page.size.cols = cols;
+
+        // We may continue writing into the unused rows, which expects them
+        // like in a new page rather than marked blank.
+        for (rows[keep..page.capacity.rows]) |*row| row.* = .{ .cells = row.cells };
+
+        const prev = self.node;
+        list.pages.insertAfter(prev, node);
+        if (is_fresh) {
+            list.pages.remove(prev);
+            list.destroyNode(prev);
+        }
+
+        // Coordinates into the page from before the resize are stale.
+        list.renewNodeSerial(node);
+
+        self.resetDestination(node);
+        self.cursorAbsolute(0, keep - 1);
+        self.total_rows = total_rows + keep;
+        self.new_rows = @as(usize, deferred) + 1;
+
+        for (pins.pageEntries()) |entry| entry.pin.x = @min(entry.pin.x, cols - 1);
+        page.assertIntegrity();
+        return true;
     }
 
     const RowMode = enum { unmanaged, managed, pinned };
@@ -21776,6 +21941,10 @@ test "PageList resize reflow moves a row that packs worse on its own" {
     // more link is out of space, size the grapheme memory, then write
     // a row that only fits behind the row above it.
     const testing = std.testing;
+
+    // Reusing the first page would leave out the page this is about.
+    test_reuse_pages = false;
+    defer test_reuse_pages = true;
     const alloc = testing.allocator;
 
     var s = try init(alloc, .{ .cols = 24, .rows = 10, .max_size = 0 });

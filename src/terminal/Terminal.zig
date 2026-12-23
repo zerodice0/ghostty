@@ -21734,3 +21734,154 @@ test "Terminal: reflow after a hyperlink capacity step that adds no room" {
     }
     try testing.expectEqual(1763, link_cells);
 }
+
+/// Expects both page lists to have the same rows, tracked pins, and limits
+/// of the active area. Managed memory is compared by value, because the
+/// same content can have other IDs in another page.
+fn testExpectSamePages(a: *PageList, b: *PageList, pins: []const [2]*PageList.Pin) !void {
+    try testing.expectEqual(a.total_rows, b.total_rows);
+    try testing.expectEqual(a.cols, b.cols);
+    var a_it = a.rowIterator(.right_down, .{ .screen = .{} }, null);
+    var b_it = b.rowIterator(.right_down, .{ .screen = .{} }, null);
+    while (a_it.next()) |a_pin| {
+        const b_pin = b_it.next().?;
+        const a_page = a_pin.node.page();
+        const b_page = b_pin.node.page();
+        const a_row = a_pin.rowAndCell().row;
+        const b_row = b_pin.rowAndCell().row;
+        try testing.expectEqual(a_row.wrap, b_row.wrap);
+        try testing.expectEqual(a_row.wrap_continuation, b_row.wrap_continuation);
+        try testing.expectEqual(a_row.semantic_prompt, b_row.semantic_prompt);
+        for (a_page.getCells(a_row), b_page.getCells(b_row)) |*a_cell, *b_cell| {
+            var a_raw = a_cell.*;
+            var b_raw = b_cell.*;
+            a_raw.style_id = 0;
+            b_raw.style_id = 0;
+            try testing.expectEqual(a_raw, b_raw);
+            try testing.expectEqual(a_cell.hasStyling(), b_cell.hasStyling());
+            if (a_cell.hasStyling()) try testing.expect(a_page.styles.get(
+                a_page.memory,
+                a_cell.style_id,
+            ).eql(b_page.styles.get(b_page.memory, b_cell.style_id).*));
+            if (a_cell.hasGrapheme()) try testing.expectEqualSlices(
+                u21,
+                a_page.lookupGrapheme(a_cell).?,
+                b_page.lookupGrapheme(b_cell).?,
+            );
+            if (a_cell.hyperlink) {
+                const a_link = a_page.hyperlink_set.get(a_page.memory, a_page.lookupHyperlink(a_cell).?);
+                const b_link = b_page.hyperlink_set.get(b_page.memory, b_page.lookupHyperlink(b_cell).?);
+                try testing.expectEqualStrings(
+                    a_link.uri.slice(a_page.memory),
+                    b_link.uri.slice(b_page.memory),
+                );
+            }
+        }
+    }
+    try testing.expect(b_it.next() == null);
+    for (pins) |pair| try testing.expectEqual(
+        a.pointFromPin(.screen, pair[0].*),
+        b.pointFromPin(.screen, pair[1].*),
+    );
+}
+
+/// Writes one line of random text, most of it shorter than `max` columns.
+fn testRandomLine(rand: std.Random, buf: []u8, max: usize) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    switch (rand.uintLessThan(u8, 24)) {
+        0...4 => {},
+        5 => w.writeAll("\x1b]133;A\x07$ \x1b]133;B\x07make\x1b]133;C\x07") catch unreachable,
+        6 => w.writeAll("\x1b[44m\x1b[K\x1b[m") catch unreachable,
+        7 => w.print("\x1b[3{d}mstyled \x1b[4m   \x1b[m", .{rand.uintLessThan(u8, 8)}) catch unreachable,
+        8 => w.print("\x1b]8;;https://e/{d}\x07link\x1b]8;;\x07 x", .{rand.uintLessThan(u8, 9)}) catch unreachable,
+        9 => w.writeAll("e\u{301}a\u{308} 漢字 한글") catch unreachable,
+        else => for (0..rand.uintLessThan(usize, max)) |_| {
+            w.writeByte(rand.intRangeAtMost(u8, ' ', 'z')) catch unreachable;
+        },
+    }
+    w.writeAll("\r\n") catch unreachable;
+    return w.buffered();
+}
+
+test "Terminal: resize reuses pages with the same result as reflowing them" {
+    const alloc = testing.allocator;
+    defer PageList.test_reuse_pages = true;
+
+    var reused_pages: usize = 0;
+    for (0..2) |seed| {
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const rand = prng.random();
+        const opts: Options = .{ .cols = 200, .rows = 24, .max_scrollback_bytes = null };
+        var a: Terminal = try .init(testing.io, alloc, opts);
+        defer a.deinit(alloc);
+        var b: Terminal = try .init(testing.io, alloc, opts);
+        defer b.deinit(alloc);
+        a.flags.shell_redraws_prompt = .true;
+        b.flags.shell_redraws_prompt = .true;
+
+        var buf: [1024]u8 = undefined;
+        var pins: [6][2]*PageList.Pin = undefined;
+        for (0..6) |step| {
+            {
+                var a_stream = a.vtStream();
+                defer a_stream.deinit();
+                var b_stream = b.vtStream();
+                defer b_stream.deinit();
+                // Only some of the text has lines that wrap when shrinking.
+                const max: usize = if (rand.uintLessThan(u8, 3) == 0) 260 else 120;
+                const lines: usize = if (step == 0) 700 else rand.uintLessThan(usize, 40);
+                for (0..lines) |_| {
+                    const line = testRandomLine(rand, &buf, max);
+                    a_stream.nextSlice(line);
+                    b_stream.nextSlice(line);
+                }
+                if (rand.boolean()) {
+                    // A blank end of the history and active area.
+                    a_stream.nextSlice("\x1b[22J\x1b[H\x1b]133;A\x07$ ");
+                    b_stream.nextSlice("\x1b[22J\x1b[H\x1b]133;A\x07$ ");
+                }
+            }
+
+            const a_pages = &a.screens.active.pages;
+            const b_pages = &b.screens.active.pages;
+            if (step == 0) for (&pins) |*pair| {
+                const pt: point.Point = .{ .screen = .{
+                    .x = rand.uintLessThan(size.CellCountInt, 200),
+                    .y = rand.uintLessThan(u32, @intCast(a_pages.total_rows)),
+                } };
+                pair.* = .{
+                    try a_pages.trackPin(a_pages.pin(pt).?),
+                    try b_pages.trackPin(b_pages.pin(pt).?),
+                };
+            };
+
+            const cols: size.CellCountInt = switch (rand.uintLessThan(u8, 8)) {
+                0 => rand.intRangeAtMost(size.CellCountInt, 1, 260),
+                1...4 => a.cols -| rand.uintLessThan(size.CellCountInt, 12),
+                else => a.cols + rand.uintLessThan(size.CellCountInt, 12),
+            };
+            const rows = rand.intRangeAtMost(size.CellCountInt, 5, 40);
+            PageList.test_reuse_pages = true;
+            try a.resize(alloc, .{ .cols = @max(1, cols), .rows = rows });
+            PageList.test_reuse_pages = false;
+            try b.resize(alloc, .{ .cols = @max(1, cols), .rows = rows });
+
+            try testExpectSamePages(a_pages, b_pages, &pins);
+            try testing.expectEqual(b.screens.active.cursor.x, a.screens.active.cursor.x);
+            try testing.expectEqual(b.screens.active.cursor.y, a.screens.active.cursor.y);
+
+            var allocated: usize = 0;
+            var node_ = a_pages.pages.first;
+            while (node_) |node| : (node_ = node.next) {
+                const page = node.page();
+                try page.verifyIntegrity(alloc);
+                if (page.capacity.cols != page.size.cols) reused_pages += 1;
+                if (node.next != null) allocated += @as(usize, page.capacity.rows) * page.capacity.cols;
+            }
+            // Blank rows can start a page of their own before a reused page.
+            const page_cells = @as(usize, a_pages.pages.first.?.capacity().rows) * a.cols;
+            try testing.expect(allocated * 4 <= (a_pages.total_rows * a.cols + 2 * page_cells) * 5);
+        }
+    }
+    try testing.expect(reused_pages > 0);
+}
