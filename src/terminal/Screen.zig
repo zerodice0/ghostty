@@ -3383,57 +3383,36 @@ pub fn selectLine(self: *const Screen, opts: SelectLine) ?Selection {
 /// Return the selection for all contents on the screen. Surrounding
 /// whitespace is omitted. If there is no selection, this returns null.
 pub fn selectAll(self: *Screen) ?Selection {
-    const whitespace = &[_]u32{ 0, ' ', '\t' };
-
-    const start: Pin = start: {
-        var it = self.pages.cellIterator(
-            .right_down,
-            .{ .screen = .{} },
-            null,
-        );
-        while (it.next()) |p| {
-            const cell = p.rowAndCell().cell;
-            if (!cell.hasText()) continue;
-
-            // Non-empty means we found it.
-            const this_whitespace = std.mem.indexOfAny(
-                u32,
-                whitespace,
-                &[_]u32{cell.content.codepoint.data},
-            ) != null;
-            if (this_whitespace) continue;
-
-            break :start p;
-        }
-
-        return null;
-    };
-
-    const end: Pin = end: {
-        var it = self.pages.cellIterator(
-            .left_up,
-            .{ .screen = .{} },
-            null,
-        );
-        while (it.next()) |p| {
-            const cell = p.rowAndCell().cell;
-            if (!cell.hasText()) continue;
-
-            // Non-empty means we found it.
-            const this_whitespace = std.mem.indexOfAny(
-                u32,
-                whitespace,
-                &[_]u32{cell.content.codepoint.data},
-            ) != null;
-            if (this_whitespace) continue;
-
-            break :end p;
-        }
-
-        return null;
-    };
-
+    const start = selectAllBoundary(self.pages.getTopLeft(.screen), .right_down) orelse return null;
+    const end = selectAllBoundary(self.pages.getBottomRight(.screen).?, .left_up).?;
     return .init(start, end, false);
+}
+
+fn selectAllBoundary(at: Pin, comptime direction: PageList.Direction) ?Pin {
+    var it = at.pageIterator(direction, null);
+    while (it.next()) |chunk| {
+        if (chunk.node.summary()) |summary| {
+            if (!summary.has_ink) continue;
+        }
+
+        const page = chunk.node.page();
+        const rows = page.rows.ptr(page.memory);
+        var y = if (direction == .right_down) chunk.start else chunk.end;
+        while (if (direction == .right_down) y < chunk.end else y > chunk.start) {
+            if (direction == .left_up) y -= 1;
+            const row = &rows[y];
+            if (!row.blank) {
+                const cells = page.getCells(row);
+                const found = switch (direction) {
+                    .right_down => Cell.findFirst(cells, .ink),
+                    .left_up => Cell.findLast(cells, .ink),
+                };
+                if (found) |x| return .{ .node = chunk.node, .y = y, .x = @intCast(x) };
+            }
+            if (direction == .right_down) y += 1;
+        }
+    }
+    return null;
 }
 
 /// Select the nearest word to start point that is between start_pt and
@@ -3579,10 +3558,17 @@ fn selectWordCodepoint(pin: Pin) ?u21 {
 ///  - the point pt is outside of the written screen space.
 ///  - the point pt is on a prompt / input line.
 pub fn selectOutput(self: *Screen, pin: Pin) ?Selection {
-    // If our pin right now is not on output, then we return nothing.
-    if (pin.rowAndCell().cell.semantic_content != .output) return null;
+    // If our pin is not on output, return nothing. A compressed page
+    // containing only output doesn't require reading the cell.
+    const is_output = output: {
+        if (pin.node.summary()) |summary| {
+            if (summary.output_only) break :output true;
+        }
+        break :output pin.rowAndCell().cell.semantic_content == .output;
+    };
+    if (!is_output) return null;
 
-    // Get the post prior prompt from this pin. This is the prompt whose
+    // Get the prior prompt from this pin. This is the prompt whose
     // output we'll be capturing.
     const prompt_pin: Pin = prompt: {
         // If we have a prompt above this point (including this point),
@@ -3600,34 +3586,11 @@ pub fn selectOutput(self: *Screen, pin: Pin) ?Selection {
         const start_pin = self.pages.getTopLeft(.screen);
         var end_pin = next.up(1) orelse return null;
         end_pin.x = end_pin.node.cols() - 1;
-        var cell_it = end_pin.cellIterator(.left_up, start_pin);
-        while (cell_it.next()) |p| {
-            const cell = p.rowAndCell().cell;
-            end_pin = p;
-            if (cell.hasText()) break;
-        }
-
-        return .init(
-            start_pin,
-            end_pin,
-            false,
-        );
+        return .init(start_pin, end_pin.lastText(start_pin) orelse start_pin, false);
     };
 
-    // Grab our content
-    var hl = self.pages.highlightSemanticContent(
-        prompt_pin,
-        .output,
-    ) orelse return null;
-
-    // Trim our trailing whitespace
-    var cell_it = hl.end.cellIterator(.left_up, hl.start);
-    while (cell_it.next()) |p| {
-        const cell = p.rowAndCell().cell;
-        hl.end = p;
-        if (cell.hasText()) break;
-    }
-
+    // The output highlight already ends at a cell with text.
+    const hl = self.pages.highlightSemanticContent(prompt_pin, .output) orelse return null;
     return .init(hl.start, hl.end, false);
 }
 

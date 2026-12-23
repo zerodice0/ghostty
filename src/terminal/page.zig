@@ -3440,6 +3440,90 @@ pub const Cell = packed struct(u64) {
         for (cells[i..]) |cell| if (cell.hasInk()) return true;
         return false;
     }
+
+    pub const Match = enum {
+        ink,
+        text,
+        output_text,
+        output,
+        not_output,
+        input,
+        not_prompt,
+
+        fn cell(comptime self: Match, value: Cell) bool {
+            return switch (self) {
+                .ink => value.hasInk(),
+                .text => value.hasText(),
+                .output_text => value.semantic_content == .output and value.hasText(),
+                .output => value.semantic_content == .output,
+                .not_output => value.semantic_content != .output,
+                .input => value.semantic_content == .input,
+                .not_prompt => value.semantic_content != .prompt,
+            };
+        }
+
+        fn group(comptime self: Match, cells: *const [any_group_len]Cell) bool {
+            const bits: AnyGroup = @bitCast(cells.*);
+            const zeros: AnyGroup = @splat(0);
+            const semantic = bits & @as(AnyGroup, @splat(semantic_bits));
+            return switch (self) {
+                .ink, .text, .output_text => text: {
+                    // The background color tags reuse the codepoint bits.
+                    const codepoints = bits & @as(AnyGroup, @splat(codepoint_bits));
+                    const codepoint_tags = bits & @as(AnyGroup, @splat(bg_tag_bit)) == zeros;
+                    const nonzero = codepoints != zeros;
+                    break :text @reduce(.Or, switch (self) {
+                        .ink => ink: {
+                            const offset = @bitOffsetOf(Cell, "content");
+                            const space: AnyGroup = @splat(@as(Backing, ' ') << offset);
+                            const tab: AnyGroup = @splat(@as(Backing, '\t') << offset);
+                            break :ink codepoint_tags & nonzero & (codepoints != space) & (codepoints != tab);
+                        },
+                        .text => codepoint_tags & nonzero,
+                        .output_text => codepoint_tags & nonzero & (semantic == zeros),
+                        else => unreachable,
+                    });
+                },
+                .output => @reduce(.Or, semantic == zeros),
+                .not_output => @reduce(.Or, semantic) != 0,
+                .input => @reduce(.Or, semantic == semanticGroup(.input)),
+                .not_prompt => @reduce(.Or, semantic != semanticGroup(.prompt)),
+            };
+        }
+
+        fn semanticGroup(comptime value: SemanticContent) AnyGroup {
+            return @splat(@as(Backing, @backingInt(value)) << @bitOffsetOf(Cell, "semantic_content"));
+        }
+    };
+
+    /// Index of the first matching cell, skipping groups without a match.
+    pub fn findFirst(cells: []const Cell, comptime match: Match) ?usize {
+        var i: usize = 0;
+        while (i + any_group_len <= cells.len) : (i += any_group_len) {
+            const group = cells[i..][0..any_group_len];
+            if (!match.group(group)) continue;
+            for (group, i..) |cell, x| if (match.cell(cell)) return x;
+            unreachable;
+        }
+        for (cells[i..], i..) |cell, x| if (match.cell(cell)) return x;
+        return null;
+    }
+
+    /// Index of the last matching cell, skipping groups without a match.
+    pub fn findLast(cells: []const Cell, comptime match: Match) ?usize {
+        var end = cells.len;
+        if (end != 0 and match.cell(cells[end - 1])) return end - 1;
+        while (end >= any_group_len) {
+            const start = end - any_group_len;
+            if (match.group(cells[start..][0..any_group_len])) break;
+            end = start;
+        }
+        while (end > 0) {
+            end -= 1;
+            if (match.cell(cells[end])) return end;
+        }
+        return null;
+    }
 };
 
 /// Returns a mask with all bits set for the given fields of the packed
@@ -6536,5 +6620,50 @@ test "Cell isOutputAll and hasInkAny match single cell checks" {
         }
         try testing.expectEqual(output, Cell.isOutputAll(cells[0..len]));
         try testing.expectEqual(ink, Cell.hasInkAny(cells[0..len]));
+    }
+}
+
+test "selection scan cell finders match scalar predicates" {
+    var prng = std.Random.DefaultPrng.init(0x4649_4e44_4345_4c4c);
+    const random = prng.random();
+    for (0..4096) |_| {
+        var cells: [33]Cell = @splat(.{});
+        for (0..random.uintAtMost(usize, cells.len * 2)) |_| {
+            const x = random.uintLessThan(usize, cells.len);
+            cells[x] = switch (random.uintLessThan(u8, 8)) {
+                0 => .init(' '),
+                1 => .init('\t'),
+                2 => .init(0x10fffd),
+                3 => .{ .content_tag = .bg_color_palette, .content = .{ .color_palette = .{ .data = 'x' } } },
+                4 => .{ .content_tag = .bg_color_rgb, .content = .{ .color_rgb = .{ .r = 1, .g = 2, .b = 3 } } },
+                5 => .{ .wide = .spacer_head },
+                6 => .{ .wide = .spacer_tail },
+                else => .{ .content_tag = .codepoint_grapheme, .content = .{ .codepoint = .{ .data = 'b' } } },
+            };
+            cells[x].semantic_content = random.enumValue(Cell.SemanticContent);
+        }
+
+        const start = random.uintAtMost(usize, cells.len);
+        const end = random.intRangeAtMost(usize, start, cells.len);
+        const slice = cells[start..end];
+        inline for (comptime std.meta.tags(Cell.Match)) |match| {
+            var first: ?usize = null;
+            var last: ?usize = null;
+            for (slice, 0..) |cell, i| {
+                if (!switch (match) {
+                    .ink => cell.hasText() and cell.codepoint() != ' ' and cell.codepoint() != '\t',
+                    .text => cell.hasText(),
+                    .output_text => cell.hasText() and cell.semantic_content == .output,
+                    .output => cell.semantic_content == .output,
+                    .not_output => cell.semantic_content != .output,
+                    .input => cell.semantic_content == .input,
+                    .not_prompt => cell.semantic_content != .prompt,
+                }) continue;
+                if (first == null) first = i;
+                last = i;
+            }
+            try testing.expectEqual(first, Cell.findFirst(slice, match));
+            try testing.expectEqual(last, Cell.findLast(slice, match));
+        }
     }
 }

@@ -912,14 +912,69 @@ fn dragSelectionOutput(
     drag_pin: Pin,
 ) ?Selection {
     var sel = screen.selectOutput(click_pin) orelse return null;
-    const current = screen.selectOutput(drag_pin) orelse return sel;
+    if (drag_pin.eql(click_pin)) return sel;
+    if (drag_pin.node.pageIfResident()) |page| {
+        if (page.getRowAndCell(drag_pin.x, drag_pin.y).cell.semantic_content != .output) return sel;
+    }
 
-    if (drag_pin.before(click_pin)) {
+    const position = outputDragPosition(drag_pin, click_pin, sel);
+    if (position.inside) {
+        // selectOutput first checks the cell and then uses the nearest
+        // prompt at or above its row (or the next prompt if there is none).
+        // With no prompt mark after the earlier row and through the later
+        // row, both searches use the same prompt, including continuations.
+        // A non-output drag cell would return null and leave sel unchanged
+        // anyway, so we don't have to read it to take this shortcut.
+        const earlier = if (position.before_click) drag_pin else click_pin;
+        var later = if (position.before_click) click_pin else drag_pin;
+        if (earlier.node == later.node and earlier.y == later.y) return sel;
+        var start = earlier.down(1).?;
+        start.x = 0;
+        later.x = 0;
+        var it = start.promptIterator(.right_down, later);
+        if (it.next() == null) return sel;
+    }
+
+    const current = screen.selectOutput(drag_pin) orelse return sel;
+    if (position.before_click) {
         sel.startPtr().* = current.start();
     } else {
         sel.endPtr().* = current.end();
     }
     return sel;
+}
+
+fn outputDragPosition(drag_pin: Pin, click: Pin, sel: Selection) struct {
+    before_click: bool,
+    inside: bool,
+} {
+    const pins = [3]Pin{ click, sel.start(), sel.end() };
+    var order: [3]?std.math.Order = @splat(null);
+    for (pins, &order) |pin, *o| {
+        if (pin.node != drag_pin.node) continue;
+        o.* = std.math.order(drag_pin.y, pin.y);
+        if (o.* == .eq) o.* = std.math.order(drag_pin.x, pin.x);
+    }
+
+    // Compare against all three pins in one walk, without traversing any
+    // page twice. Stop checking the bounds as soon as one excludes the drag_pin.
+    var above = drag_pin.node.prev;
+    var below = drag_pin.node.next;
+    while (order[0] == null or (order[1] != .lt and order[2] != .gt and
+        (order[1] == null or order[2] == null)))
+    {
+        for (pins, &order) |pin, *o| {
+            if (above == pin.node) o.* = .gt;
+            if (below == pin.node) o.* = .lt;
+        }
+        if (above) |node| above = node.prev;
+        if (below) |node| below = node.next;
+    }
+
+    return .{
+        .before_click = order[0].? == .lt,
+        .inside = order[1] != .lt and order[2] != .gt,
+    };
 }
 
 fn untrackPin(self: *SelectionGesture, t: *Terminal) void {
@@ -934,6 +989,746 @@ fn untrackPin(self: *SelectionGesture, t: *Terminal) void {
     // If we can't get a screen then its already freed.
     const screen = screens.get(self.left_click_screen) orelse return;
     screen.pages.untrackPin(pin);
+}
+
+const ScanHighlight = @import("highlight.zig").Untracked;
+const scan_page = @import("page.zig");
+
+// Scalar reference implementations for the selection scan differential tests.
+const ReferencePromptIterator = struct {
+    /// The pin that we are currently at. Also the starting pin when
+    /// initializing.
+    current: ?Pin,
+
+    /// The pin to end at or null if we end when we can't traverse
+    /// anymore.
+    limit: ?Pin,
+
+    /// The direction to do the traversal.
+    direction: PageList.Direction,
+
+    /// Return the next pin that represents the first row in a prompt.
+    /// From here, you can find the prompt input, command output, etc.
+    pub fn next(self: *ReferencePromptIterator) ?Pin {
+        switch (self.direction) {
+            .left_up => return self.nextLeftUp(),
+            .right_down => return self.nextRightDown(),
+        }
+    }
+
+    pub fn nextRightDown(self: *ReferencePromptIterator) ?Pin {
+        // Start at our current pin. If we have no current it means
+        // we reached the end and we're done.
+        const start: Pin = self.current orelse return null;
+
+        // We need to traverse downwards and look for prompts.
+        var current: ?Pin = start;
+        while (current) |p| : (current = p.down(1)) {
+            // Check our limit.
+            const at_limit = if (self.limit) |limit| limit.eql(p) else false;
+
+            const rac = p.rowAndCell();
+            switch (rac.row.semantic_prompt) {
+                // This row isn't a prompt. Keep looking.
+                .none => if (at_limit) break,
+
+                // This is a prompt line or continuation line. In either
+                // case we consider the first line the prompt, and then
+                // skip over any remaining prompt lines. This handles the
+                // case where scrollback pruned the prompt.
+                .prompt, .prompt_continuation => {
+                    // If we're at our limit just return this prompt.
+                    if (at_limit) {
+                        self.current = null;
+                        return p.left(p.x);
+                    }
+
+                    // Skip over any continuation lines that follow this prompt,
+                    // up to our limit.
+                    var end_pin = p;
+                    while (end_pin.down(1)) |next_pin| : (end_pin = next_pin) {
+                        switch (next_pin.rowAndCell().row.semantic_prompt) {
+                            .prompt_continuation => if (self.limit) |limit| {
+                                if (limit.eql(next_pin)) break;
+                            },
+
+                            .prompt, .none => {
+                                self.current = next_pin;
+                                return p.left(p.x);
+                            },
+                        }
+                    }
+
+                    self.current = null;
+                    return p.left(p.x);
+                },
+            }
+        }
+
+        self.current = null;
+        return null;
+    }
+
+    pub fn nextLeftUp(self: *ReferencePromptIterator) ?Pin {
+        // Start at our current pin. If we have no current it means
+        // we reached the end and we're done.
+        const start: Pin = self.current orelse return null;
+
+        // We need to traverse upwards and look for prompts.
+        var current: ?Pin = start;
+        while (current) |p| : (current = p.up(1)) {
+            // Check our limit.
+            const at_limit = if (self.limit) |limit| limit.eql(p) else false;
+
+            const rac = p.rowAndCell();
+            switch (rac.row.semantic_prompt) {
+                // This row isn't a prompt. Keep looking.
+                .none => if (at_limit) break,
+
+                // This is a prompt line.
+                .prompt => {
+                    self.current = if (at_limit) null else p.up(1);
+                    return p.left(p.x);
+                },
+
+                // If this is a prompt continuation, then we continue
+                // looking for the start of the prompt OR a non-prompt
+                // line, whichever is first. The non-prompt line is to handle
+                // poorly behaved programs or scrollback that's been cut-off.
+                .prompt_continuation => {
+                    // If we're at our limit just return this continuation as prompt.
+                    if (at_limit) {
+                        self.current = null;
+                        return p.left(p.x);
+                    }
+
+                    var end_pin = p;
+                    while (end_pin.up(1)) |prior| : (end_pin = prior) {
+                        if (self.limit) |limit| {
+                            if (limit.eql(prior)) break;
+                        }
+
+                        switch (prior.rowAndCell().row.semantic_prompt) {
+                            // No prompt. That means our last pin is good!
+                            .none => {
+                                self.current = prior;
+                                return end_pin.left(end_pin.x);
+                            },
+
+                            // Prompt continuation, keep looking.
+                            .prompt_continuation => {},
+
+                            // Prompt! Found it!
+                            .prompt => {
+                                self.current = prior.up(1);
+                                return prior.left(prior.x);
+                            },
+                        }
+                    }
+
+                    // No prior rows, trimmed scrollback probably.
+                    self.current = null;
+                    return p.left(p.x);
+                },
+            }
+        }
+
+        self.current = null;
+        return null;
+    }
+};
+
+fn referenceHighlightSemanticContent(
+    self: *const PageList,
+    at: Pin,
+    content: scan_page.Cell.SemanticContent,
+) ?ScanHighlight {
+    const end: Pin = end: {
+        // Safety assertion, our starting point should be a prompt row.
+        // so the first returned prompt should be ourselves.
+        var it: ReferencePromptIterator = .{ .current = at, .direction = .right_down, .limit = null };
+        assert(it.next().?.y == at.y);
+
+        // Our end is the end of the line just before the next prompt
+        // line, which should exist since we verified we have at least
+        // two prompts here.
+        if (it.next()) |next| next: {
+            var prev = next.up(1) orelse break :next;
+            prev.x = prev.node.cols() - 1;
+            break :end prev;
+        }
+
+        // Didn't find any further prompt so the end of our zone is
+        // the end of the screen.
+        break :end self.getBottomRight(.screen).?;
+    };
+
+    switch (content) {
+        // For the prompt, we select all the way up to command output.
+        // We include all the input lines, too.
+        .prompt => {
+            var result: ScanHighlight = .{
+                .start = at.left(at.x),
+                .end = at,
+            };
+
+            var it = at.cellIterator(.right_down, end);
+            while (it.next()) |p| {
+                switch (p.rowAndCell().cell.semantic_content) {
+                    .prompt, .input => result.end = p,
+                    .output => break,
+                }
+            }
+
+            return result;
+        },
+
+        // For input, we include the start of the input to the end of
+        // the input, which may include all the prompts in the middle, too.
+        .input => {
+            var result: ScanHighlight = .{
+                .start = undefined,
+                .end = undefined,
+            };
+
+            // Find the start
+            var it = at.cellIterator(.right_down, end);
+            while (it.next()) |p| {
+                switch (p.rowAndCell().cell.semantic_content) {
+                    .prompt => {},
+                    .input => {
+                        result.start = p;
+                        result.end = p;
+                        break;
+                    },
+                    .output => return null,
+                }
+            } else {
+                // No input found
+                return null;
+            }
+
+            // Find the end
+            while (it.next()) |p| {
+                switch (p.rowAndCell().cell.semantic_content) {
+                    // Prompts can be nested in our input for continuation
+                    .prompt => {},
+
+                    // Output means we're done
+                    .output => break,
+
+                    .input => result.end = p,
+                }
+            }
+
+            return result;
+        },
+
+        .output => {
+            var result: ScanHighlight = .{
+                .start = undefined,
+                .end = undefined,
+            };
+
+            // Find the start
+            var it = at.cellIterator(.right_down, end);
+            while (it.next()) |p| {
+                const cell = p.rowAndCell().cell;
+                switch (cell.semantic_content) {
+                    .prompt, .input => {},
+                    .output => {
+                        // Skip empty cells - they default to .output but aren't real output
+                        if (!cell.hasText()) continue;
+                        result.start = p;
+                        result.end = p;
+                        break;
+                    },
+                }
+            } else {
+                // No output found
+                return null;
+            }
+
+            // Find the end
+            while (it.next()) |p| {
+                const cell = p.rowAndCell().cell;
+                switch (cell.semantic_content) {
+                    .prompt, .input => break,
+                    .output => {
+                        // Only extend to cells with actual text
+                        if (cell.hasText()) result.end = p;
+                    },
+                }
+            }
+
+            return result;
+        },
+    }
+}
+
+fn referenceSelectAll(self: *Screen) ?Selection {
+    const whitespace = &[_]u32{ 0, ' ', '\t' };
+
+    const start: Pin = start: {
+        var it = self.pages.cellIterator(
+            .right_down,
+            .{ .screen = .{} },
+            null,
+        );
+        while (it.next()) |p| {
+            const cell = p.rowAndCell().cell;
+            if (!cell.hasText()) continue;
+
+            // Non-empty means we found it.
+            const this_whitespace = std.mem.indexOfAny(
+                u32,
+                whitespace,
+                &[_]u32{cell.content.codepoint.data},
+            ) != null;
+            if (this_whitespace) continue;
+
+            break :start p;
+        }
+
+        return null;
+    };
+
+    const end: Pin = end: {
+        var it = self.pages.cellIterator(
+            .left_up,
+            .{ .screen = .{} },
+            null,
+        );
+        while (it.next()) |p| {
+            const cell = p.rowAndCell().cell;
+            if (!cell.hasText()) continue;
+
+            // Non-empty means we found it.
+            const this_whitespace = std.mem.indexOfAny(
+                u32,
+                whitespace,
+                &[_]u32{cell.content.codepoint.data},
+            ) != null;
+            if (this_whitespace) continue;
+
+            break :end p;
+        }
+
+        return null;
+    };
+
+    return .init(start, end, false);
+}
+
+fn referenceSelectOutput(self: *Screen, pin: Pin) ?Selection {
+    // If our pin right now is not on output, then we return nothing.
+    if (pin.rowAndCell().cell.semantic_content != .output) return null;
+
+    // Get the post prior prompt from this pin. This is the prompt whose
+    // output we'll be capturing.
+    const prompt_pin: Pin = prompt: {
+        // If we have a prompt above this point (including this point),
+        // then thats the prompt we want to capture output from.
+        var it: ReferencePromptIterator = .{ .current = pin, .direction = .left_up, .limit = null };
+        if (it.next()) |p| break :prompt p;
+
+        // If we don't have a prompt, then we assume that we're
+        // capturing all the output up to the next prompt.
+        it = .{ .current = pin, .direction = .right_down, .limit = null };
+        const next = it.next() orelse return null;
+
+        // We'll capture from the start of the screen to just above
+        // the prompt and will trim the trailing whitespace.
+        const start_pin = self.pages.getTopLeft(.screen);
+        var end_pin = next.up(1) orelse return null;
+        end_pin.x = end_pin.node.cols() - 1;
+        var cell_it = end_pin.cellIterator(.left_up, start_pin);
+        while (cell_it.next()) |p| {
+            const cell = p.rowAndCell().cell;
+            end_pin = p;
+            if (cell.hasText()) break;
+        }
+
+        return .init(
+            start_pin,
+            end_pin,
+            false,
+        );
+    };
+
+    // Grab our content
+    var hl = referenceHighlightSemanticContent(
+        &self.pages,
+        prompt_pin,
+        .output,
+    ) orelse return null;
+
+    // Trim our trailing whitespace
+    var cell_it = hl.end.cellIterator(.left_up, hl.start);
+    while (cell_it.next()) |p| {
+        const cell = p.rowAndCell().cell;
+        hl.end = p;
+        if (cell.hasText()) break;
+    }
+
+    return .init(hl.start, hl.end, false);
+}
+
+fn referenceDragSelectionOutput(
+    screen: *Screen,
+    click_pin: Pin,
+    drag_pin: Pin,
+) ?Selection {
+    var sel = referenceSelectOutput(screen, click_pin) orelse return null;
+    const current = referenceSelectOutput(screen, drag_pin) orelse return sel;
+
+    if (drag_pin.before(click_pin)) {
+        sel.startPtr().* = current.start();
+    } else {
+        sel.endPtr().* = current.end();
+    }
+    return sel;
+}
+
+fn referenceScrollPrompt(self: *PageList, delta: isize) void {
+    // If we aren't jumping any prompts then we don't need to do anything.
+    if (delta == 0) return;
+    const delta_start: usize = @abs(delta);
+    var delta_rem: usize = delta_start;
+
+    // We start at the row before or after our viewport depending on the
+    // delta so that we don't land back on our current viewport.
+    const start_pin = start: {
+        const tl = self.getTopLeft(.viewport);
+
+        // If we're moving up we can just move the viewport up because
+        // promptIterator handles jumpting to the start of prompts.
+        if (delta <= 0) break :start tl.up(1) orelse return;
+
+        // If we're moving down and we're presently at some kind of
+        // prompt, we need to skip all the continuation lines because
+        // promptIterator can't know if we're cutoff or continuing.
+        var adjusted: Pin = tl.down(1) orelse return;
+        if (tl.rowAndCell().row.semantic_prompt != .none) skip: {
+            while (adjusted.rowAndCell().row.semantic_prompt == .prompt_continuation) {
+                adjusted = adjusted.down(1) orelse break :skip;
+            }
+        }
+
+        break :start adjusted;
+    };
+
+    // Go through prompts delta times
+    var it: ReferencePromptIterator = .{
+        .current = start_pin,
+        .direction = if (delta > 0) .right_down else .left_up,
+        .limit = null,
+    };
+    var prompt_pin: ?Pin = null;
+    while (it.next()) |next| {
+        prompt_pin = next;
+        delta_rem -= 1;
+        if (delta_rem == 0) break;
+    }
+
+    // If we found a prompt, we move to it. If the prompt is in the active
+    // area we keep our viewport as active because we can't scroll DOWN
+    // into the active area. Otherwise, we scroll up to the pin.
+    if (prompt_pin) |p| {
+        if (!p.before(self.getTopLeft(.active))) {
+            self.viewport = .active;
+        } else {
+            self.viewport_pin.* = p;
+            self.viewport = .pin;
+            self.viewport_pin_row_offset = null; // invalidate cache
+        }
+    }
+}
+
+const ScanFixture = struct {
+    const active_cols = 12;
+    const page_rows = 4;
+    const page_count = 4;
+    const rows = page_rows * page_count;
+
+    fn builder() !PageList.Builder {
+        return .init(testing.allocator, .{ .cols = active_cols, .rows = page_rows });
+    }
+
+    fn page(b: *PageList.Builder, cols: u16) !*scan_page.Page {
+        const p = try b.allocatePage(.{ .cols = cols, .rows = page_rows });
+        p.size.rows = page_rows;
+        return p;
+    }
+
+    fn finish(b: *PageList.Builder) !Screen {
+        var pages = try b.finish();
+        errdefer pages.deinit();
+        const cursor_pin = try pages.trackPin(pages.getTopLeft(.active));
+        const rac = cursor_pin.rowAndCell();
+        return .{
+            .io = testing.io,
+            .alloc = testing.allocator,
+            .pages = pages,
+            .cursor = .{ .page_pin = cursor_pin, .page_row = rac.row, .page_cell = rac.cell },
+        };
+    }
+
+    fn pin(screen: *const Screen, y: u32) Pin {
+        return screen.pages.pin(.{ .screen = .{ .y = y } }).?;
+    }
+
+    fn randomScreen(random: std.Random, fixture: usize) !Screen {
+        var b = try builder();
+        defer b.deinit();
+        var previous: ?struct { page: *scan_page.Page, row: *scan_page.Row } = null;
+        for (0..page_count) |page_index| {
+            const cols = if (page_index == page_count - 1) active_cols else random.intRangeAtMost(u16, 9, active_cols);
+            const p = try page(&b, cols);
+            p.pauseIntegrityChecks(true);
+            defer p.pauseIntegrityChecks(false);
+            for (0..page_rows) |y| {
+                const row = p.getRow(y);
+                row.wrap_continuation = if (previous) |prev| prev.row.wrap else false;
+                const cells = p.getCells(row);
+
+                if ((page_index == 1 and fixture % 3 == 0) or
+                    (fixture % 9 == 0) or random.uintLessThan(u8, 7) == 0)
+                {
+                    row.blank = true;
+                    previous = .{ .page = p, .row = row };
+                    continue;
+                }
+
+                row.blank = false;
+                row.wrap = random.boolean();
+                row.semantic_prompt = if (page_index == 2 and fixture % 3 == 0)
+                    .none
+                else switch (random.uintLessThan(u8, 5)) {
+                    0 => .prompt,
+                    1 => .prompt_continuation,
+                    else => .none,
+                };
+                const output_only = row.semantic_prompt == .none and random.boolean();
+                const input_start = random.uintLessThan(u16, cols);
+                const output_start = random.intRangeAtMost(u16, input_start, cols);
+                var x: usize = 0;
+                while (x < cells.len) : (x += 1) {
+                    const cell = &cells[x];
+                    const content: scan_page.Cell.SemanticContent = if (output_only or x >= output_start)
+                        .output
+                    else if (x >= input_start or row.semantic_prompt == .none)
+                        .input
+                    else
+                        .prompt;
+                    const kind = random.uintLessThan(u8, 9);
+                    cell.* = switch (kind) {
+                        0 => .init(' '),
+                        1 => .init('\t'),
+                        2 => .{ .content_tag = .bg_color_palette, .content = .{ .color_palette = .{ .data = 91 } } },
+                        3 => .{ .content_tag = .bg_color_rgb, .content = .{ .color_rgb = .{ .r = 37, .g = 4, .b = 0 } } },
+                        4, 5 => .init('a'),
+                        6 => if (x + 1 < cells.len) .init(0x4e00) else .{},
+                        else => .{},
+                    };
+                    cell.semantic_content = content;
+                    if (kind == 5) try p.appendGrapheme(row, cell, 0x0301);
+                    if (kind == 6 and x + 1 < cells.len) {
+                        cell.wide = .wide;
+                        cells[x + 1] = .{ .wide = .spacer_tail, .semantic_content = content };
+                        x += 1;
+                    }
+                }
+
+                if (previous) |prev| {
+                    const prev_cells = prev.page.getCells(prev.row);
+                    const last = &prev_cells[prev_cells.len - 1];
+                    if (row.wrap_continuation and cells[0].wide == .wide and last.isZero()) {
+                        last.wide = .spacer_head;
+                        prev.row.markWritten();
+                    }
+                }
+                previous = .{ .page = p, .row = row };
+            }
+        }
+        return try finish(&b);
+    }
+};
+
+fn expectScanPin(expected: ?Pin, actual: ?Pin) !void {
+    try testing.expectEqual(expected != null, actual != null);
+    if (expected) |p| {
+        try testing.expectEqual(p.node, actual.?.node);
+        try testing.expectEqual(p.y, actual.?.y);
+        try testing.expectEqual(p.x, actual.?.x);
+        try testing.expectEqual(p.garbage, actual.?.garbage);
+    }
+}
+
+fn expectScanSelection(expected: ?Selection, actual: ?Selection) !void {
+    try testing.expectEqual(expected != null, actual != null);
+    if (expected) |sel| {
+        try expectScanPin(sel.start(), actual.?.start());
+        try expectScanPin(sel.end(), actual.?.end());
+        try testing.expectEqual(sel.rectangle, actual.?.rectangle);
+    }
+}
+
+fn expectScanHighlight(expected: ?ScanHighlight, actual: ?ScanHighlight) !void {
+    try testing.expectEqual(expected != null, actual != null);
+    if (expected) |hl| {
+        try expectScanPin(hl.start, actual.?.start);
+        try expectScanPin(hl.end, actual.?.end);
+    }
+}
+
+test "selection scans match scalar iterators in resident and compressed history" {
+    var prng = std.Random.DefaultPrng.init(0x5343_414e_524f_5753);
+    const random = prng.random();
+    for (0..48) |fixture| {
+        var screen = try ScanFixture.randomScreen(random, fixture);
+        defer screen.deinit();
+        for ([_]bool{ false, true }) |cold| {
+            if (cold) {
+                try testing.expectEqual(.complete, screen.pages.compress(.full));
+                try testing.expect(screen.pages.pages.first.?.summary() != null);
+            }
+            const all = screen.selectAll();
+            try expectScanSelection(referenceSelectAll(&screen), all);
+
+            for (0..ScanFixture.rows) |y| {
+                const row_pin = ScanFixture.pin(&screen, @intCast(y));
+                const cols = row_pin.node.cols();
+                const first_x = random.uintLessThan(u16, cols);
+                for (0..cols) |i| {
+                    // Rotate which cell gets the cold scan, and sample entire
+                    // fixtures cold at every pin as well.
+                    if (cold and (i == 0 or fixture % 12 == 0)) _ = screen.pages.compress(.full);
+                    var pin = row_pin;
+                    pin.x = @intCast((first_x + i) % cols);
+                    const output = screen.selectOutput(pin);
+                    try expectScanSelection(referenceSelectOutput(&screen, pin), output);
+                }
+
+                if (row_pin.rowAndCell().row.semantic_prompt != .none) {
+                    var at = row_pin;
+                    at.x = first_x;
+                    if (cold) _ = screen.pages.compress(.full);
+                    for ([_]scan_page.Cell.SemanticContent{ .prompt, .input, .output }) |kind| {
+                        const actual = screen.pages.highlightSemanticContent(at, kind);
+                        try expectScanHighlight(referenceHighlightSemanticContent(&screen.pages, at, kind), actual);
+                        if (cold) _ = screen.pages.compress(.full);
+                    }
+                }
+            }
+
+            for (0..36) |_| {
+                const y = random.uintLessThan(u32, ScanFixture.rows);
+                var start = ScanFixture.pin(&screen, y);
+                start.x = random.uintLessThan(u16, start.node.cols());
+                start.garbage = random.boolean();
+                for ([_]PageList.Direction{ .left_up, .right_down }) |dir| {
+                    const limit_y = switch (dir) {
+                        .left_up => random.uintAtMost(u32, y),
+                        .right_down => random.intRangeAtMost(u32, y, ScanFixture.rows - 1),
+                    };
+                    var limit = ScanFixture.pin(&screen, limit_y);
+                    limit.x = if (random.boolean())
+                        @min(start.x, limit.node.cols() - 1)
+                    else
+                        random.uintLessThan(u16, limit.node.cols());
+                    for ([_]?Pin{ null, limit }) |last| {
+                        if (cold) _ = screen.pages.compress(.full);
+                        var actual = start.promptIterator(dir, last);
+                        var reference: ReferencePromptIterator = .{ .current = start, .direction = dir, .limit = last };
+                        while (true) {
+                            const next = actual.next();
+                            try expectScanPin(reference.next(), next);
+                            try expectScanPin(reference.current, actual.current);
+                            if (next == null) break;
+                        }
+                    }
+                }
+
+                var drag_pin = ScanFixture.pin(&screen, random.uintLessThan(u32, ScanFixture.rows));
+                drag_pin.x = random.uintLessThan(u16, drag_pin.node.cols());
+                if (cold) _ = screen.pages.compress(.full);
+                const actual = dragSelectionOutput(&screen, start, drag_pin);
+                try expectScanSelection(referenceDragSelectionOutput(&screen, start, drag_pin), actual);
+            }
+
+            for ([_]isize{ -4, -1, 0, 1, 4 }) |delta| {
+                const start = ScanFixture.pin(&screen, random.uintLessThan(u32, ScanFixture.rows));
+                if (cold) _ = screen.pages.compress(.full);
+                screen.pages.scroll(.{ .pin = start });
+                screen.pages.scroll(.{ .delta_prompt = delta });
+                const actual = screen.pages.getTopLeft(.viewport);
+                screen.pages.scroll(.{ .pin = start });
+                referenceScrollPrompt(&screen.pages, delta);
+                try expectScanPin(screen.pages.getTopLeft(.viewport), actual);
+                screen.pages.scroll(.active);
+            }
+        }
+    }
+}
+
+test "selection scans keep ruled-out history compressed" {
+    for ([_]bool{ false, true }) |interior_ink| {
+        var b = try ScanFixture.builder();
+        defer b.deinit();
+        _ = try ScanFixture.page(&b, ScanFixture.active_cols);
+        const prompt_page = try ScanFixture.page(&b, ScanFixture.active_cols);
+        const interior = try ScanFixture.page(&b, ScanFixture.active_cols);
+        const active = try ScanFixture.page(&b, ScanFixture.active_cols);
+
+        const prompt = prompt_page.getRow(0);
+        prompt.semantic_prompt = .prompt;
+        prompt.markWritten();
+        const command = prompt_page.getCells(prompt);
+        command[0] = .{ .semantic_content = .prompt };
+        command[1] = .{ .semantic_content = .input };
+        command[2] = .init('A');
+        if (interior_ink) {
+            interior.getRowAndCell(0, 0).cell.* = .init('X');
+            interior.getRow(0).markWritten();
+        }
+        active.getRowAndCell(8, 0).cell.* = .init('B');
+        active.getRow(0).markWritten();
+        active.getRow(1).semantic_prompt = .prompt;
+
+        var screen = try ScanFixture.finish(&b);
+        defer screen.deinit();
+        try testing.expectEqual(.complete, screen.pages.compress(.full));
+        const blank = ScanFixture.pin(&screen, 0);
+        const middle = ScanFixture.pin(&screen, 2 * ScanFixture.page_rows);
+        const at = ScanFixture.pin(&screen, ScanFixture.page_rows);
+        const last_output = ScanFixture.pin(&screen, 3 * ScanFixture.page_rows).right(8);
+        const next_prompt = ScanFixture.pin(&screen, 3 * ScanFixture.page_rows + 1);
+        try testing.expect(blank.node.summary() != null);
+        try testing.expect(middle.node.summary() != null);
+
+        const expected: Selection = .init(at.right(2), last_output, false);
+        try expectScanSelection(expected, screen.selectAll());
+        var down = blank.promptIterator(.right_down, blank.down(1));
+        try expectScanPin(null, down.next());
+        var up = last_output.left(last_output.x).promptIterator(.left_up, middle.down(1));
+        try expectScanPin(null, up.next());
+        down = blank.promptIterator(.right_down, null);
+        try expectScanPin(at, down.next());
+        try expectScanPin(next_prompt, down.next());
+
+        try expectScanHighlight(.{ .start = at, .end = at.right(1) }, screen.pages.highlightSemanticContent(at, .prompt));
+        try expectScanHighlight(.{ .start = at.right(1), .end = at.right(1) }, screen.pages.highlightSemanticContent(at, .input));
+        try expectScanHighlight(.{ .start = expected.start(), .end = expected.end() }, screen.pages.highlightSemanticContent(at, .output));
+        try expectScanSelection(expected, screen.selectOutput(middle));
+        try expectScanSelection(expected, dragSelectionOutput(&screen, last_output, middle));
+        screen.pages.scroll(.top);
+        screen.pages.scroll(.{ .delta_prompt = 1 });
+        try expectScanPin(at, screen.pages.getTopLeft(.viewport));
+
+        try testing.expect(blank.node.summary() != null);
+        try testing.expect(middle.node.summary() != null);
+    }
 }
 
 fn testPress(t: *Terminal, x: u16, y: u32, time: ?std.Io.Timestamp) Press {

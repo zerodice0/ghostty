@@ -4022,20 +4022,18 @@ fn scrollPrompt(self: *PageList, delta: isize) void {
         const tl = self.getTopLeft(.viewport);
 
         // If we're moving up we can just move the viewport up because
-        // promptIterator handles jumpting to the start of prompts.
+        // promptIterator handles jumping to the start of prompts.
         if (delta <= 0) break :start tl.up(1) orelse return;
 
-        // If we're moving down and we're presently at some kind of
-        // prompt, we need to skip all the continuation lines because
-        // promptIterator can't know if we're cutoff or continuing.
-        var adjusted: Pin = tl.down(1) orelse return;
-        if (tl.rowAndCell().row.semantic_prompt != .none) skip: {
-            while (adjusted.rowAndCell().row.semantic_prompt == .prompt_continuation) {
-                adjusted = adjusted.down(1) orelse break :skip;
-            }
+        // Skip the rest of the current prompt, but retain the final row
+        // if the continuation reaches the end of the screen.
+        const adjusted = tl.down(1) orelse return;
+        if (tl.node.summary()) |summary| {
+            if (!summary.has_prompt) break :start adjusted;
         }
-
-        break :start adjusted;
+        if (tl.node.page().getRow(tl.y).semantic_prompt == .none) break :start adjusted;
+        break :start scanPromptRows(adjusted, .right_down, null, .break_continuation) orelse
+            self.getBottomRight(.screen).?;
     };
 
     // Go through prompts delta times
@@ -7493,10 +7491,6 @@ pub fn highlightSemanticContent(
     at: Pin,
     content: pagepkg.Cell.SemanticContent,
 ) ?highlight.Untracked {
-    // Performance note: we can do this more efficiently in a single
-    // forward-pass. Semantic content operations aren't usually fast path
-    // but if someone wants to optimize them someday that's great.
-
     const end: Pin = end: {
         // Safety assertion, our starting point should be a prompt row.
         // so the first returned prompt should be ourselves.
@@ -7517,111 +7511,161 @@ pub fn highlightSemanticContent(
         break :end self.getBottomRight(.screen).?;
     };
 
-    switch (content) {
-        // For the prompt, we select all the way up to command output.
-        // We include all the input lines, too.
-        .prompt => {
-            var result: highlight.Untracked = .{
-                .start = at.left(at.x),
-                .end = at,
-            };
-
-            var it = at.cellIterator(.right_down, end);
-            while (it.next()) |p| {
-                switch (p.rowAndCell().cell.semantic_content) {
-                    .prompt, .input => result.end = p,
-                    .output => break,
-                }
+    if (content == .output) {
+        // Ignore semantic cells and empty output until we reach real output.
+        // After that, the first prompt/input cell ends the block, even if
+        // that cell has no text. Only text extends the highlight.
+        const start = firstOutputCell(at, end, .output_text) orelse return null;
+        const last = if (firstOutputCell(start, end, .not_output)) |boundary|
+            if (boundary.x != 0) boundary.left(1) else prev: {
+                var p = boundary.up(1).?;
+                p.x = p.node.cols() - 1;
+                break :prev p;
             }
-
-            return result;
-        },
-
-        // For input, we include the start of the input to the end of
-        // the input, which may include all the prompts in the middle, too.
-        .input => {
-            var result: highlight.Untracked = .{
-                .start = undefined,
-                .end = undefined,
-            };
-
-            // Find the start
-            var it = at.cellIterator(.right_down, end);
-            while (it.next()) |p| {
-                switch (p.rowAndCell().cell.semantic_content) {
-                    .prompt => {},
-                    .input => {
-                        result.start = p;
-                        result.end = p;
-                        break;
-                    },
-                    .output => return null,
-                }
-            } else {
-                // No input found
-                return null;
-            }
-
-            // Find the end
-            while (it.next()) |p| {
-                switch (p.rowAndCell().cell.semantic_content) {
-                    // Prompts can be nested in our input for continuation
-                    .prompt => {},
-
-                    // Output means we're done
-                    .output => break,
-
-                    .input => result.end = p,
-                }
-            }
-
-            return result;
-        },
-
-        .output => {
-            var result: highlight.Untracked = .{
-                .start = undefined,
-                .end = undefined,
-            };
-
-            // Find the start
-            var it = at.cellIterator(.right_down, end);
-            while (it.next()) |p| {
-                const cell = p.rowAndCell().cell;
-                switch (cell.semantic_content) {
-                    .prompt, .input => {},
-                    .output => {
-                        // Skip empty cells - they default to .output but aren't real output
-                        if (!cell.hasText()) continue;
-                        result.start = p;
-                        result.end = p;
-                        break;
-                    },
-                }
-            } else {
-                // No output found
-                return null;
-            }
-
-            // Find the end
-            while (it.next()) |p| {
-                const cell = p.rowAndCell().cell;
-                switch (cell.semantic_content) {
-                    .prompt, .input => break,
-                    .output => {
-                        // Only extend to cells with actual text
-                        if (cell.hasText()) result.end = p;
-                    },
-                }
-            }
-
-            return result;
-        },
+        else
+            end;
+        return .{ .start = start, .end = last.lastText(start).? };
     }
+
+    // A prompt includes input; input can include nested prompt cells. Both
+    // end at the first output cell, even if it is empty or a wide spacer.
+    var result: ?highlight.Untracked = if (content == .prompt)
+        .{ .start = at.left(at.x), .end = at }
+    else
+        null;
+    var it = at.pageIterator(.right_down, end);
+    while (it.next()) |chunk| {
+        if (chunk.node.summary()) |summary| {
+            if (summary.output_only) return result;
+        }
+
+        const page = chunk.node.page();
+        const rows = page.rows.ptr(page.memory)[chunk.start..chunk.end];
+        for (rows, chunk.start..) |*row, y| {
+            if (row.blank) return result;
+            var offset: usize = if (chunk.node == at.node and y == at.y) at.x else 0;
+            var cells = page.getCells(row)[offset..];
+
+            if (result == null) {
+                const first = pagepkg.Cell.findFirst(cells, .not_prompt) orelse continue;
+                if (cells[first].semantic_content == .output) return null;
+                offset += first;
+                cells = cells[first..];
+                const start: Pin = .{ .node = chunk.node, .y = @intCast(y), .x = @intCast(offset) };
+                result = .{ .start = start, .end = start };
+            }
+
+            const len = pagepkg.Cell.findFirst(cells, .output) orelse cells.len;
+            const last = if (content == .input)
+                pagepkg.Cell.findLast(cells[0..len], .input)
+            else if (len != 0)
+                len - 1
+            else
+                null;
+            if (last) |x| result.?.end = .{
+                .node = chunk.node,
+                .y = @intCast(y),
+                .x = @intCast(offset + x),
+            };
+            if (len != cells.len) return result;
+        }
+    }
+    return result;
+}
+
+/// Find the first output text cell or the first non-output cell. Like
+/// CellIterator, the limit pin only bounds the row, not the column.
+fn firstOutputCell(at: Pin, end: Pin, comptime match: pagepkg.Cell.Match) ?Pin {
+    var it = at.pageIterator(.right_down, end);
+    while (it.next()) |chunk| {
+        if (match == .not_output) {
+            if (chunk.node.summary()) |summary| {
+                if (summary.output_only) continue;
+            }
+        }
+
+        const page = chunk.node.page();
+        const rows = page.rows.ptr(page.memory)[chunk.start..chunk.end];
+        for (rows, chunk.start..) |*row, y| {
+            if (row.blank) continue;
+            const offset = if (chunk.node == at.node and y == at.y) at.x else 0;
+            const cells = page.getCells(row)[offset..];
+            if (pagepkg.Cell.findFirst(cells, match)) |x| return .{
+                .node = chunk.node,
+                .y = @intCast(y),
+                .x = @intCast(offset + x),
+            };
+        }
+    }
+    return null;
 }
 
 /// Direction that iterators can move.
 pub const Direction = enum { left_up, right_down };
+
+const PromptScan = enum { prompt, break_continuation };
+
+/// Search contiguous row chunks. Prompt limits match the whole pin, so the
+/// column follows Pin.up/down's clamping when we cross into a narrower page.
+/// Only the upward continuation search excludes its limit row.
+fn scanPromptRows(
+    start: Pin,
+    comptime direction: Direction,
+    limit: ?Pin,
+    comptime mode: PromptScan,
+) ?Pin {
+    var x = start.x;
+    var it = start.pageIterator(direction, null);
+    while (it.next()) |chunk| {
+        x = @min(x, chunk.node.cols() - 1);
+        const stop = if (limit) |l|
+            l.node == chunk.node and l.x == x and l.y >= chunk.start and l.y < chunk.end
+        else
+            false;
+        const first = if (stop and direction == .left_up)
+            limit.?.y + @as(size.CellCountInt, if (mode == .break_continuation) 1 else 0)
+        else
+            chunk.start;
+        const end = if (stop and direction == .right_down) limit.?.y + 1 else chunk.end;
+        if (first == end) return null;
+
+        const y = y: {
+            if (chunk.node.summary()) |summary| {
+                if (!summary.has_prompt) {
+                    if (mode == .break_continuation) break :y switch (direction) {
+                        .right_down => first,
+                        .left_up => end - 1,
+                    };
+                    if (stop) return null;
+                    continue;
+                }
+            }
+
+            const page = chunk.node.page();
+            const rows = page.rows.ptr(page.memory)[first..end];
+            var offset: usize = if (direction == .right_down) 0 else rows.len;
+            while (if (direction == .right_down) offset < rows.len else offset > 0) {
+                if (direction == .left_up) offset -= 1;
+                const mark = rows[offset].semantic_prompt;
+                if (switch (mode) {
+                    .prompt => mark != .none,
+                    .break_continuation => mark != .prompt_continuation,
+                }) break :y @as(size.CellCountInt, @intCast(first + offset));
+                if (direction == .right_down) offset += 1;
+            }
+            if (stop) return null;
+            continue;
+        };
+
+        return .{
+            .node = chunk.node,
+            .y = y,
+            .x = x,
+            .garbage = start.garbage and chunk.node == start.node and y == start.y,
+        };
+    }
+    return null;
+}
 
 pub const PromptIterator = struct {
     /// The pin that we are currently at. Also the starting pin when
@@ -7651,124 +7695,68 @@ pub const PromptIterator = struct {
     }
 
     pub fn nextRightDown(self: *PromptIterator) ?Pin {
-        // Start at our current pin. If we have no current it means
-        // we reached the end and we're done.
-        const start: Pin = self.current orelse return null;
+        const start = self.current orelse return null;
+        const p = scanPromptRows(start, .right_down, self.limit, .prompt) orelse {
+            self.current = null;
+            return null;
+        };
 
-        // We need to traverse downwards and look for prompts.
-        var current: ?Pin = start;
-        while (current) |p| : (current = p.down(1)) {
-            // Check our limit.
-            const at_limit = if (self.limit) |limit| limit.eql(p) else false;
-
-            const rac = p.rowAndCell();
-            switch (rac.row.semantic_prompt) {
-                // This row isn't a prompt. Keep looking.
-                .none => if (at_limit) break,
-
-                // This is a prompt line or continuation line. In either
-                // case we consider the first line the prompt, and then
-                // skip over any remaining prompt lines. This handles the
-                // case where scrollback pruned the prompt.
-                .prompt, .prompt_continuation => {
-                    // If we're at our limit just return this prompt.
-                    if (at_limit) {
-                        self.current = null;
-                        return p.left(p.x);
-                    }
-
-                    // Skip over any continuation lines that follow this prompt,
-                    // up to our limit.
-                    var end_pin = p;
-                    while (end_pin.down(1)) |next_pin| : (end_pin = next_pin) {
-                        switch (next_pin.rowAndCell().row.semantic_prompt) {
-                            .prompt_continuation => if (self.limit) |limit| {
-                                if (limit.eql(next_pin)) break;
-                            },
-
-                            .prompt, .none => {
-                                self.current = next_pin;
-                                return p.left(p.x);
-                            },
-                        }
-                    }
-
-                    self.current = null;
-                    return p.left(p.x);
-                },
-            }
-        }
-
-        self.current = null;
-        return null;
+        // A continuation can stand in for a pruned prompt. Skip the
+        // remaining continuations, leaving the first other row for next().
+        self.current = next: {
+            if (self.limit) |limit| if (limit.eql(p)) break :next null;
+            const following = p.down(1) orelse break :next null;
+            break :next scanPromptRows(following, .right_down, self.limit, .break_continuation);
+        };
+        return p.left(p.x);
     }
 
     pub fn nextLeftUp(self: *PromptIterator) ?Pin {
-        // Start at our current pin. If we have no current it means
-        // we reached the end and we're done.
-        const start: Pin = self.current orelse return null;
+        const start = self.current orelse return null;
+        const p = scanPromptRows(start, .left_up, self.limit, .prompt) orelse {
+            self.current = null;
+            return null;
+        };
 
-        // We need to traverse upwards and look for prompts.
-        var current: ?Pin = start;
-        while (current) |p| : (current = p.up(1)) {
-            // Check our limit.
-            const at_limit = if (self.limit) |limit| limit.eql(p) else false;
-
-            const rac = p.rowAndCell();
-            switch (rac.row.semantic_prompt) {
-                // This row isn't a prompt. Keep looking.
-                .none => if (at_limit) break,
-
-                // This is a prompt line.
-                .prompt => {
-                    self.current = if (at_limit) null else p.up(1);
-                    return p.left(p.x);
-                },
-
-                // If this is a prompt continuation, then we continue
-                // looking for the start of the prompt OR a non-prompt
-                // line, whichever is first. The non-prompt line is to handle
-                // poorly behaved programs or scrollback that's been cut-off.
-                .prompt_continuation => {
-                    // If we're at our limit just return this continuation as prompt.
-                    if (at_limit) {
-                        self.current = null;
-                        return p.left(p.x);
-                    }
-
-                    var end_pin = p;
-                    while (end_pin.up(1)) |prior| : (end_pin = prior) {
-                        if (self.limit) |limit| {
-                            if (limit.eql(prior)) break;
-                        }
-
-                        switch (prior.rowAndCell().row.semantic_prompt) {
-                            // No prompt. That means our last pin is good!
-                            .none => {
-                                self.current = prior;
-                                return end_pin.left(end_pin.x);
-                            },
-
-                            // Prompt continuation, keep looking.
-                            .prompt_continuation => {},
-
-                            // Prompt! Found it!
-                            .prompt => {
-                                self.current = prior.up(1);
-                                return prior.left(prior.x);
-                            },
-                        }
-                    }
-
-                    // No prior rows, trimmed scrollback probably.
-                    self.current = null;
-                    return p.left(p.x);
-                },
+        if (self.limit) |limit| {
+            if (limit.eql(p)) {
+                self.current = null;
+                return p.left(p.x);
             }
         }
 
+        const prior = p.up(1);
+        if (p.node.page().getRow(p.y).semantic_prompt == .prompt) {
+            self.current = prior;
+            return p.left(p.x);
+        }
+
+        if (prior) |prev| {
+            if (scanPromptRows(prev, .left_up, self.limit, .break_continuation)) |boundary| {
+                // The scan may have found a prompt-free compressed page.
+                // In that case the boundary row is known to be non-prompt.
+                const mark = if (boundary.node.summary()) |summary| mark: {
+                    assert(!summary.has_prompt);
+                    break :mark pagepkg.Row.SemanticPrompt.none;
+                } else boundary.node.page().getRow(boundary.y).semantic_prompt;
+
+                if (mark == .prompt) {
+                    self.current = boundary.up(1);
+                    return boundary.left(boundary.x);
+                }
+
+                self.current = boundary;
+                if (boundary.eql(prev)) return p.left(p.x);
+                var head = boundary.down(1).?;
+                head.x = 0;
+                return head;
+            }
+        }
+
+        // With no preceding non-continuation before the limit (or
+        // scrollback cutoff), return the original continuation.
         self.current = null;
-        return null;
+        return p.left(p.x);
     }
 };
 
@@ -8614,6 +8602,30 @@ pub const Pin = struct {
             .left => all[0 .. self.x + 1],
             .right => all[self.x..],
         };
+    }
+
+    /// Find the last text cell going backwards, including all columns on
+    /// the limit row as CellIterator would.
+    pub fn lastText(self: Pin, limit: Pin) ?Pin {
+        var it = self.pageIterator(.left_up, limit);
+        while (it.next()) |chunk| {
+            const page = chunk.node.page();
+            const rows = page.rows.ptr(page.memory);
+            var y = chunk.end;
+            while (y > chunk.start) {
+                y -= 1;
+                const row = &rows[y];
+                if (row.blank) continue;
+                const row_cells = page.getCells(row);
+                const len = if (chunk.node == self.node and y == self.y) self.x + 1 else row_cells.len;
+                if (pagepkg.Cell.findLast(row_cells[0..len], .text)) |x| return .{
+                    .node = chunk.node,
+                    .y = y,
+                    .x = @intCast(x),
+                };
+            }
+        }
+        return null;
     }
 
     /// Returns the grapheme codepoints for the given cell. These are only
