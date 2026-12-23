@@ -154,6 +154,12 @@ pub fn deinit(self: *App) void {
     // Clean up our render device. This must happen after all surfaces
     // are gone since their renderers borrow it.
     if (self.device) |dev| dev.deinit(self.alloc);
+
+    // Give recently closed terminals time to reap their children without
+    // making app shutdown depend on every child honoring SIGHUP.
+    if (comptime builtin.target.os.tag != .windows) {
+        _ = @import("termio/ChildReaper.zig").drain(500);
+    }
 }
 
 pub fn destroy(self: *App) void {

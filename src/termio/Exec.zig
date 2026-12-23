@@ -22,6 +22,7 @@ const shell_integration = @import("shell_integration.zig");
 const terminal = @import("../terminal/main.zig");
 const termio = @import("../termio.zig");
 const Command = @import("../Command.zig");
+const ChildReaper = @import("ChildReaper.zig");
 const ptypkg = @import("../pty.zig");
 const Pty = ptypkg.Pty;
 const EnvMap = std.process.Environ.Map;
@@ -197,24 +198,24 @@ pub fn threadExit(self: *Exec, td: *termio.Termio.ThreadData) void {
     assert(td.backend == .exec);
     const exec = &td.backend.exec;
 
+    // The event loop is no longer running, so the process watcher can't
+    // race a reaper. If it already reaped the child, leave the PID alone.
     if (exec.exited) self.subprocess.externalExit();
     self.subprocess.stop();
 
-    // Quit our read thread after exiting the subprocess so that
-    // we don't get stuck waiting for data to stop flowing if it is
-    // a particularly noisy process.
-    switch (posix.errno(posix.system.write(exec.read_thread_pipe, "x", 1))) {
-        .SUCCESS => {},
+    // The child can still be writing on POSIX. The reader checks the quit
+    // pipe even on a full batch, and we join it before closing the pty.
+    while (true) switch (posix.errno(posix.system.write(exec.read_thread_pipe, "x", 1))) {
+        .INTR => continue,
 
-        // EPIPE means that our read thread is closed already, which is
-        // completely fine since that is what we were trying to achieve.
-        .PIPE => {},
+        // EPIPE means that our read thread closed its end already.
+        .SUCCESS, .PIPE => break,
 
-        else => |e| log.warn(
-            "error writing to read thread quit pipe err=E{s}",
-            .{@tagName(e)},
-        ),
-    }
+        else => |e| {
+            log.warn("error writing to read thread quit pipe err=E{s}", .{@tagName(e)});
+            break;
+        },
+    };
 
     if (comptime builtin.target.os.tag == .windows) {
         // Interrupt the blocking read so the thread can see the quit message
@@ -581,6 +582,10 @@ pub const ThreadData = struct {
         self.termios_timer.deinit();
     }
 };
+
+test {
+    _ = ChildReaper;
+}
 
 test "PTY write batch preserves byte order across a full buffer" {
     const testing = std.testing;
@@ -1151,18 +1156,15 @@ const Subprocess = struct {
         self.process = null;
     }
 
-    /// Stop the subprocess. This is safe to call anytime. This will wait
-    /// for the subprocess to register that it has been signalled, but not
-    /// for it to terminate, so it will not block.
-    /// This does not close the pty.
+    /// Stop the subprocess without closing its pty. On POSIX, send SIGHUP
+    /// to the process group and hand off reaping if it is still a child.
+    /// If the reaper thread cannot start, wait synchronously instead.
+    /// On Windows, terminate the process and wait. For Flatpak host
+    /// commands, signal and wait via the Flatpak API.
     pub fn stop(self: *Subprocess) void {
         switch (self.process orelse return) {
-            .fork_exec => |*cmd| {
-                // Note: this will also wait for the command to exit, so
-                // DO NOT call cmd.wait
-                killCommand(cmd) catch |err|
-                    log.err("error sending SIGHUP to command, may hang: {}", .{err});
-            },
+            .fork_exec => |*cmd| killCommand(cmd) catch |err|
+                log.err("error terminating command: {}", .{err}),
 
             .flatpak => |*cmd| if (comptime build_config.flatpak) {
                 killCommandFlatpak(cmd) catch |err|
@@ -1198,9 +1200,6 @@ const Subprocess = struct {
         }
     }
 
-    /// Kill the underlying subprocess. This sends a SIGHUP to the child
-    /// process. This also waits for the command to exit and will return the
-    /// exit code.
     fn killCommand(command: *Command) !void {
         if (command.pid) |pid| {
             switch (builtin.target.os.tag) {
@@ -1212,85 +1211,8 @@ const Subprocess = struct {
                     _ = try command.wait(false);
                 },
 
-                else => try killPid(pid),
+                else => ChildReaper.stop(pid),
             }
-        }
-    }
-
-    fn killPid(pid: c.pid_t) !void {
-        const pgid = getpgid(pid) orelse return;
-
-        // It is possible to send a killpg between the time that
-        // our child process calls setsid but before or simultaneous
-        // to calling execve. In this case, the direct child dies
-        // but grandchildren survive. To work around this, we loop
-        // and repeatedly kill the process group until all
-        // descendents are well and truly dead. We will not rest
-        // until the entire family tree is obliterated.
-        while (true) {
-            switch (posix.errno(c.killpg(pgid, c.SIGHUP))) {
-                .SUCCESS => log.debug("process group killed pgid={}", .{pgid}),
-                else => |err| killpg: {
-                    if ((comptime builtin.target.os.tag.isDarwin()) and
-                        err == .PERM)
-                    {
-                        log.debug("killpg failed with EPERM, expected on Darwin and ignoring", .{});
-                        break :killpg;
-                    }
-
-                    log.warn("error killing process group pgid={} err={}", .{ pgid, err });
-                    return error.KillFailed;
-                },
-            }
-
-            // See Command.zig wait for why we specify WNOHANG.
-            // The gist is that it lets us detect when children
-            // are still alive without blocking so that we can
-            // kill them again.
-            const res_pid = while (true) {
-                const rc = posix.system.waitpid(pid, null, std.c.W.NOHANG);
-                if (posix.errno(rc) == .INTR) continue;
-                break rc;
-            };
-            log.debug("waitpid result={}", .{res_pid});
-            if (res_pid != 0) break;
-            try std.Io.sleep(global.io(), .fromMilliseconds(10), .awake);
-        }
-    }
-
-    fn getpgid(pid: c.pid_t) ?c.pid_t {
-        // Get our process group ID. Before the child pid calls setsid
-        // the pgid will be ours because we forked it. Its possible that
-        // we may be calling this before setsid if we are killing a surface
-        // VERY quickly after starting it.
-        const my_pgid = c.getpgid(0);
-
-        // We loop while pgid == my_pgid. The expectation if we have a valid
-        // pid is that setsid will eventually be called because it is the
-        // FIRST thing the child process does and as far as I can tell,
-        // setsid cannot fail. I'm sure that's not true, but I'd rather
-        // have a bug reported than defensively program against it now.
-        while (true) {
-            const pgid = c.getpgid(pid);
-            if (pgid == my_pgid) {
-                log.warn("pgid is our own, retrying", .{});
-                std.Io.sleep(global.io(), .fromMilliseconds(10), .awake) catch {};
-                continue;
-            }
-
-            // Don't know why it would be zero but its not a valid pid
-            if (pgid == 0) return null;
-
-            // If the pid doesn't exist then... we're done!
-            if (pgid == c.ESRCH) return null;
-
-            // If we have an error we're done.
-            if (pgid < 0) {
-                log.warn("error getting pgid for kill", .{});
-                return null;
-            }
-
-            return pgid;
         }
     }
 
@@ -1749,13 +1671,11 @@ pub const ReadThread = struct {
 
             if (fatal) return;
 
-            // A full buffer means the stream is still hot, so go
-            // claim the next buffer without an intervening poll.
-            if (total == buffer_capacity) continue;
-
-            // Wait for data. The idle fd is sliced off: the parse
-            // stage only writes to it while we're bridging.
-            _ = posix.poll(pollfds[0..2], -1) catch |err| {
+            // A continuous writer may keep filling batches without ever
+            // going idle. Still check the quit pipe at every batch boundary.
+            const full = total == buffer_capacity;
+            const fds: []posix.pollfd = if (full) pollfds[1..2] else pollfds[0..2];
+            _ = posix.poll(fds, if (full) 0 else -1) catch |err| {
                 log.warn("poll failed on read thread, exiting early err={}", .{err});
                 return;
             };
@@ -1765,6 +1685,8 @@ pub const ReadThread = struct {
                 log.info("read thread got quit signal", .{});
                 return;
             }
+
+            if (full) continue;
 
             // If our pty fd is closed, then we're also done with our
             // read thread.
