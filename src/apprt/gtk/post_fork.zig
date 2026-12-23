@@ -1,7 +1,6 @@
 const std = @import("std");
 
 const gio = @import("gio");
-const glib = @import("glib");
 const global = @import("../../global.zig");
 
 const log = std.log.scoped(.gtk_post_fork);
@@ -12,6 +11,9 @@ const Command = @import("../../Command.zig");
 const cgroup = @import("./cgroup.zig");
 
 const Application = @import("class/application.zig").Application;
+
+pub const scope_timeout_ms = 250;
+pub const scope_poll_interval_ms = 1;
 
 pub const PostForkInfo = struct {
     gtk_single_instance: configpkg.Config.GtkSingleInstance,
@@ -29,6 +31,24 @@ pub const PostForkInfo = struct {
             .linux_cgroup_processes_limit = cfg.@"linux-cgroup-processes-limit",
         };
     }
+
+    pub fn preFork(self: PostForkInfo) ?Command.ForkGate {
+        if (!(self.scopeRequested() orelse false)) return null;
+        // If the gate cannot be opened, the child checks its cgroup directly.
+        return Command.ForkGate.init();
+    }
+
+    fn scopeRequested(self: PostForkInfo) ?bool {
+        return switch (self.linux_cgroup) {
+            .always => true,
+            .never => false,
+            .@"single-instance" => switch (self.gtk_single_instance) {
+                .true => true,
+                .false => false,
+                .detect => null,
+            },
+        };
+    }
 };
 
 /// If we are configured to do so, tell `systemd` to move the new child PID into
@@ -37,18 +57,13 @@ pub const PostForkInfo = struct {
 /// If we are configured to hard fail, log an error message and return an error
 /// code if we don't detect the move in time.
 pub fn postFork(cmd: *Command) Command.PostForkError!void {
-    switch (cmd.rt_post_fork_info.linux_cgroup) {
-        .always => {},
-        .never => return,
-        .@"single-instance" => switch (cmd.rt_post_fork_info.gtk_single_instance) {
-            .true => {},
-            .false => return,
-            .detect => {
-                log.err("gtk-single-instance is set to detect which should be impossible!", .{});
-                return error.PostForkError;
-            },
-        },
-    }
+    var outcome: Command.ForkGate.Outcome = .failed;
+    defer if (cmd.fork_gate_fd) |fd| Command.ForkGate.report(fd, outcome);
+
+    if (!(cmd.rt_post_fork_info.scopeRequested() orelse {
+        log.err("gtk-single-instance is set to detect which should be impossible!", .{});
+        return error.PostForkError;
+    })) return;
 
     const pid: u32 = @intCast(cmd.pid orelse {
         log.err("PID of child not known!", .{});
@@ -87,34 +102,26 @@ pub fn postFork(cmd: *Command) Command.PostForkError!void {
     };
 
     const start: std.Io.Timestamp = .now(global.io(), .awake);
-
-    loop: while (true) {
-        if (start.untilNow(global.io(), .awake).toMilliseconds() > 250) {
-            if (cmd.rt_pre_exec_info.linux_cgroup_hard_fail) {
-                log.err("transition to new transient systemd scope {s} took too long", .{expected_cgroup});
-                return error.PostForkError;
-            }
-            log.warn("transition to transient systemd scope {s} took too long", .{expected_cgroup});
-            break :loop;
+    while (start.untilNow(global.io(), .awake).toMilliseconds() < scope_timeout_ms) {
+        if (inScope(pid, expected_cgroup)) {
+            outcome = .moved;
+            log.debug("transition to transient systemd scope {s} complete", .{expected_cgroup});
+            return;
         }
 
-        not_found: {
-            var current_cgroup_buf: [4096]u8 = undefined;
-
-            const current_cgroup_raw = internal_os.cgroup.current(
-                &current_cgroup_buf,
-                @intCast(pid),
-            ) orelse break :not_found;
-
-            const index = std.mem.lastIndexOfScalar(u8, current_cgroup_raw, '/') orelse break :not_found;
-            const current_cgroup = current_cgroup_raw[index + 1 ..];
-
-            if (std.mem.eql(u8, current_cgroup, expected_cgroup)) {
-                log.debug("transition to transient systemd scope {s} complete", .{expected_cgroup});
-                break :loop;
-            }
-        }
-
-        std.Io.sleep(global.io(), .fromMilliseconds(25), .awake) catch unreachable;
+        std.Io.sleep(global.io(), .fromMilliseconds(scope_poll_interval_ms), .awake) catch unreachable;
     }
+
+    if (cmd.rt_post_fork_info.linux_cgroup_hard_fail) {
+        log.err("transition to new transient systemd scope {s} took too long", .{expected_cgroup});
+        return error.PostForkError;
+    }
+    log.warn("transition to transient systemd scope {s} took too long", .{expected_cgroup});
+}
+
+pub fn inScope(pid: u32, expected_cgroup: []const u8) bool {
+    var buf: [4096]u8 = undefined;
+    const path = internal_os.cgroup.current(&buf, pid) orelse return false;
+    const index = std.mem.lastIndexOfScalar(u8, path, '/') orelse return false;
+    return std.mem.eql(u8, path[index + 1 ..], expected_cgroup);
 }

@@ -111,6 +111,10 @@ data: ?*anyopaque = null,
 /// Process ID is set after start is called.
 pid: ?posix.system.pid_t = null,
 
+/// The fork gate's read end in the child, or its write end in the parent.
+/// Only available to runtime hooks during start.
+fork_gate_fd: ?posix.fd_t = null,
+
 /// The various methods a process may exit.
 pub const Exit = if (builtin.target.os.tag == .windows) union(enum) {
     Exited: u32,
@@ -157,6 +161,80 @@ pub const RtPostForkInfo = if (@hasDecl(apprt.runtime, "post_fork")) apprt.runti
     }
 };
 
+/// A one-shot result from the parent to the child before exec on Linux.
+pub const ForkGate = struct {
+    read_fd: posix.fd_t,
+    write_fd: posix.fd_t,
+
+    pub const Outcome = enum(u8) { moved, failed };
+
+    pub fn init() ?ForkGate {
+        var fds: [2]posix.fd_t = undefined;
+        if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return null;
+
+        const gate: ForkGate = .{ .read_fd = fds[0], .write_fd = fds[1] };
+        // Child stdio setup may overwrite these descriptors.
+        if (gate.read_fd <= posix.STDERR_FILENO or gate.write_fd <= posix.STDERR_FILENO) {
+            gate.close();
+            return null;
+        }
+        return gate;
+    }
+
+    fn close(self: ForkGate) void {
+        _ = linux.close(self.read_fd);
+        _ = linux.close(self.write_fd);
+    }
+
+    pub fn report(fd: posix.fd_t, outcome: Outcome) void {
+        const byte = [_]u8{@backingInt(outcome)};
+        // The parent ignores SIGPIPE (see global.init). If the child is
+        // already gone, there is nothing to notify.
+        while (true) {
+            switch (linux.errno(linux.write(fd, &byte, byte.len))) {
+                .INTR => continue,
+                else => return,
+            }
+        }
+    }
+
+    pub fn wait(fd: posix.fd_t, timeout_ms: u32) ?Outcome {
+        var fds = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN }};
+        var remaining: linux.timespec = .{
+            .sec = @intCast(timeout_ms / std.time.ms_per_s),
+            .nsec = @intCast((timeout_ms % std.time.ms_per_s) * std.time.ns_per_ms),
+        };
+
+        while (true) {
+            // The raw Linux ppoll syscall updates the timeout even on EINTR.
+            const ready = linux.ppoll(&fds, fds.len, &remaining, null);
+            switch (linux.errno(ready)) {
+                .INTR => {
+                    if (remaining.sec == 0 and remaining.nsec == 0) return null;
+                    continue;
+                },
+                .SUCCESS => {},
+                else => return null,
+            }
+            if (ready == 0 or fds[0].revents & linux.POLL.IN == 0) return null;
+
+            var byte: [1]u8 = undefined;
+            const n = linux.read(fd, &byte, byte.len);
+            switch (linux.errno(n)) {
+                .INTR => continue,
+                .SUCCESS => {},
+                else => return null,
+            }
+            if (n != byte.len) return null;
+            return switch (byte[0]) {
+                @backingInt(Outcome.moved) => .moved,
+                @backingInt(Outcome.failed) => .failed,
+                else => null,
+            };
+        }
+    }
+};
+
 /// Start the subprocess. This returns immediately once the child is started.
 ///
 /// After this is successful, self.pid is available.
@@ -188,8 +266,30 @@ fn startPosix(self: *Command, arena: Allocator) !void {
     else
         @compileError("missing env vars");
 
-    // Fork.
-    const pid = try fork();
+    const gate: ?ForkGate = if (comptime builtin.target.os.tag == .linux and
+        @hasDecl(RtPostForkInfo, "preFork"))
+        if (self.rt_pre_exec != null and self.rt_post_fork != null)
+            self.rt_post_fork_info.preFork()
+        else
+            null
+    else
+        null;
+
+    const pid = fork() catch |err| {
+        if (gate) |fds| fds.close();
+        return err;
+    };
+
+    if (gate) |fds| {
+        if (pid == 0) {
+            _ = posix.system.close(fds.write_fd);
+            self.fork_gate_fd = fds.read_fd;
+        } else {
+            _ = posix.system.close(fds.read_fd);
+            self.fork_gate_fd = fds.write_fd;
+        }
+    }
+    defer self.closeForkGateFd();
 
     if (pid != 0) {
         // Parent, return immediately.
@@ -222,7 +322,11 @@ fn startPosix(self: *Command, arena: Allocator) !void {
 
     // If there are pre exec callbacks, call them now.
     if (self.os_pre_exec) |f| if (f(self)) |exitcode| posix.system.exit(exitcode);
-    if (self.rt_pre_exec) |f| if (f(self)) |exitcode| posix.system.exit(exitcode);
+    if (self.rt_pre_exec) |f| {
+        const exitcode = f(self);
+        self.closeForkGateFd();
+        if (exitcode) |code| posix.system.exit(code);
+    }
 
     // The child should get only the std streams set up above. Libraries in
     // our process (GTK, the GPU driver, ...) may hold fds without CLOEXEC,
@@ -304,6 +408,12 @@ fn startPosix(self: *Command, arena: Allocator) !void {
     // We return a very specific error that can be detected to determine
     // we're in the child.
     return error.ExecFailedInChild;
+}
+
+fn closeForkGateFd(self: *Command) void {
+    const fd = self.fork_gate_fd orelse return;
+    _ = posix.system.close(fd);
+    self.fork_gate_fd = null;
 }
 
 /// Wrapper for the raw fork syscall. This preserves the error handling from
@@ -814,6 +924,49 @@ test "Command: rt post fork 1" {
     };
 
     try testing.expectError(error.PostForkError, cmd.testingStart());
+}
+
+test "Command: fork gate delivers moved and failed outcomes" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    try testForkGate(.moved, 3000);
+    try testForkGate(.failed, 3000);
+}
+
+test "Command: fork gate times out without a report" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    try testForkGate(null, 50);
+}
+
+fn testForkGate(outcome: ?ForkGate.Outcome, timeout_ms: u32) !void {
+    const gate = ForkGate.init() orelse return error.TestUnexpectedResult;
+    defer gate.close();
+
+    const pid = try fork();
+    if (pid == 0) {
+        _ = linux.close(gate.write_fd);
+        const began: std.Io.Timestamp = .now(testing.io, .awake);
+        const received = ForkGate.wait(gate.read_fd, timeout_ms);
+        const elapsed = began.untilNow(testing.io, .awake).toMilliseconds();
+        if (received != outcome) posix.system.exit(1);
+        if (outcome == null) {
+            if (elapsed < timeout_ms or elapsed >= timeout_ms + 175) posix.system.exit(2);
+        } else if (elapsed >= 1000) {
+            posix.system.exit(3);
+        }
+        posix.system.exit(0);
+    }
+
+    if (outcome) |result| {
+        // Give the child time to enter the wait. Keep the parent's read end
+        // open so a regression that exits early cannot SIGPIPE the runner.
+        std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch unreachable;
+        ForkGate.report(gate.write_fd, result);
+    }
+
+    // Keep the write end open while the child waits, including on timeout.
+    var status: if (builtin.link_libc) c_int else u32 = undefined;
+    _ = try waitPid(pid, &status, 0);
+    try testing.expectEqual(Exit{ .Exited = 0 }, Exit.init(@bitCast(status)));
 }
 
 fn createTestStdout(io: std.Io, dir: std.Io.Dir) !File {

@@ -5,9 +5,9 @@ const log = std.log.scoped(.gtk_pre_exec);
 const configpkg = @import("../../config.zig");
 const global = @import("../../global.zig");
 
-const internal_os = @import("../../os/main.zig");
 const Command = @import("../../Command.zig");
 const cgroup = @import("./cgroup.zig");
+const post_fork = @import("post_fork.zig");
 
 pub const PreExecInfo = struct {
     gtk_single_instance: configpkg.Config.GtkSingleInstance,
@@ -23,12 +23,9 @@ pub const PreExecInfo = struct {
     }
 };
 
-/// If we are expecting to be moved to a transient systemd scope, wait to see if
-/// that happens by checking for the correct name of the current cgroup. Wait at
-/// most 250ms so that we don't overly delay the soft-fail scenario.
-///
-/// If we are configured to hard fail, log an error message and return an error
-/// code if we don't detect the move in time.
+/// Wait for the parent to confirm the move to a transient systemd scope.
+/// If there is no gate, check the current cgroup directly. Bound either wait
+/// so a stalled transition can't indefinitely delay exec.
 pub fn preExec(cmd: *Command) ?u8 {
     switch (cmd.rt_pre_exec_info.linux_cgroup) {
         .always => {},
@@ -43,38 +40,27 @@ pub fn preExec(cmd: *Command) ?u8 {
         },
     }
 
-    const pid: u32 = @intCast(std.os.linux.getpid());
+    const moved = if (cmd.fork_gate_fd) |fd|
+        Command.ForkGate.wait(fd, post_fork.scope_timeout_ms) == .moved
+    else
+        waitForScope();
+    if (!moved and cmd.rt_pre_exec_info.linux_cgroup_hard_fail) {
+        log.err("transition to new transient systemd scope took too long", .{});
+        return 127;
+    }
 
+    return null;
+}
+
+fn waitForScope() bool {
+    const pid: u32 = @intCast(std.os.linux.getpid());
     var expected_cgroup_buf: [256]u8 = undefined;
     const expected_cgroup = cgroup.fmtScope(&expected_cgroup_buf, pid);
 
     const start: std.Io.Timestamp = .now(global.io(), .awake);
-
-    while (true) {
-        if (start.untilNow(global.io(), .awake).toMilliseconds() > 250) {
-            if (cmd.rt_pre_exec_info.linux_cgroup_hard_fail) {
-                log.err("transition to new transient systemd scope took too long", .{});
-                return 127;
-            }
-            break;
-        }
-
-        not_found: {
-            var current_cgroup_buf: [4096]u8 = undefined;
-
-            const current_cgroup_raw = internal_os.cgroup.current(
-                &current_cgroup_buf,
-                @intCast(pid),
-            ) orelse break :not_found;
-
-            const index = std.mem.lastIndexOfScalar(u8, current_cgroup_raw, '/') orelse break :not_found;
-            const current_cgroup = current_cgroup_raw[index + 1 ..];
-
-            if (std.mem.eql(u8, current_cgroup, expected_cgroup)) return null;
-        }
-
-        std.Io.sleep(global.io(), .fromMilliseconds(25), .awake) catch unreachable;
+    while (start.untilNow(global.io(), .awake).toMilliseconds() < post_fork.scope_timeout_ms) {
+        if (post_fork.inScope(pid, expected_cgroup)) return true;
+        std.Io.sleep(global.io(), .fromMilliseconds(post_fork.scope_poll_interval_ms), .awake) catch unreachable;
     }
-
-    return null;
+    return false;
 }
