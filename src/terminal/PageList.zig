@@ -227,6 +227,15 @@ const Node = struct {
         };
     }
 
+    /// Facts about the contents of a compressed page, or null if the page is
+    /// resident and can be read directly. This never restores the page.
+    pub inline fn summary(self: *const Node) ?compression.Page.Summary {
+        return switch (self.data) {
+            .resident => null,
+            .compressed => |*compressed| compressed.summary,
+        };
+    }
+
     /// Return a page which the caller knows is already resident.
     ///
     /// This avoids the representation check in hot paths which already hold

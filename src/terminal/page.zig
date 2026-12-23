@@ -3394,6 +3394,52 @@ pub const Cell = packed struct(u64) {
         for (cells[i..]) |cell| bits |= @as(Backing, @bitCast(cell));
         return bits & non_empty_bits == 0;
     }
+
+    const semantic_bits: Backing = bits: {
+        assert(@backingInt(SemanticContent.output) == 0);
+        break :bits fieldMask(Cell, &.{"semantic_content"});
+    };
+
+    /// Returns true if every cell has the `.output` semantic content.
+    pub fn isOutputAll(cells: []const Cell) bool {
+        var i: usize = 0;
+        while (i + any_group_len <= cells.len) : (i += any_group_len) {
+            const group: AnyGroup = @bitCast(cells[i..][0..any_group_len].*);
+            if (@reduce(.Or, group) & semantic_bits != 0) return false;
+        }
+
+        var bits: Backing = 0;
+        for (cells[i..]) |cell| bits |= @as(Backing, @bitCast(cell));
+        return bits & semantic_bits == 0;
+    }
+
+    /// Returns true if the cell has text other than a space or a tab.
+    pub inline fn hasInk(self: Cell) bool {
+        return self.hasText() and switch (self.content.codepoint.data) {
+            ' ', '\t' => false,
+            else => true,
+        };
+    }
+
+    /// Returns true if `hasInk` is true for any of the cells.
+    pub fn hasInkAny(cells: []const Cell) bool {
+        const cp_offset = @bitOffsetOf(Cell, "content");
+        const mask: AnyGroup = @splat(codepoint_bits | bg_tag_bit);
+        const empty: AnyGroup = @splat(0);
+        const space: AnyGroup = @splat(@as(Backing, ' ') << cp_offset);
+        const tab: AnyGroup = @splat(@as(Backing, '\t') << cp_offset);
+
+        var i: usize = 0;
+        while (i + any_group_len <= cells.len) : (i += any_group_len) {
+            const group = @as(AnyGroup, @bitCast(cells[i..][0..any_group_len].*)) & mask;
+            if (@reduce(.And, (group == empty) | (group == space) | (group == tab))) continue;
+            // Background color tags keep color data in the codepoint bits.
+            for (cells[i..][0..any_group_len]) |cell| if (cell.hasInk()) return true;
+        }
+
+        for (cells[i..]) |cell| if (cell.hasInk()) return true;
+        return false;
+    }
 };
 
 /// Returns a mask with all bits set for the given fields of the packed
@@ -6462,5 +6508,33 @@ test "Page layout sizes hyperlink map and set independently" {
         try testing.expect(no_map.hyperlink_set_layout.total_size > 0);
         const no_set = Page.layout(.{ .cols = 1, .rows = 1, .hyperlink_bytes = 0 });
         try testing.expectEqual(@as(u32, 128), no_set.hyperlink_map_layout.capacity);
+    }
+}
+
+test "Cell isOutputAll and hasInkAny match single cell checks" {
+    var prng = std.Random.DefaultPrng.init(0x1f2e);
+    const random = prng.random();
+    for (0..4096) |_| {
+        var cells: [27]Cell = @splat(.{});
+        const len = random.uintAtMost(usize, cells.len);
+        for (0..random.uintAtMost(usize, 3)) |_| {
+            cells[random.uintLessThan(usize, cells.len)] = switch (random.uintLessThan(u8, 6)) {
+                0 => .init(' '),
+                1 => .init('\t'),
+                2 => .init('x'),
+                3 => .{ .content_tag = .bg_color_palette, .content = .{ .color_palette = .{ .data = 'x' } } },
+                4 => .{ .content_tag = .bg_color_rgb, .content = .{ .color_rgb = .{ .r = 1, .g = 2, .b = 3 } } },
+                else => .{ .semantic_content = if (random.boolean()) .prompt else .input },
+            };
+        }
+
+        var output = true;
+        var ink = false;
+        for (cells[0..len]) |cell| {
+            if (cell.semantic_content != .output) output = false;
+            if (cell.hasInk()) ink = true;
+        }
+        try testing.expectEqual(output, Cell.isOutputAll(cells[0..len]));
+        try testing.expectEqual(ink, Cell.hasInkAny(cells[0..len]));
     }
 }

@@ -36,7 +36,9 @@ const Page = @This();
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const TerminalPage = @import("../page.zig").Page;
+const pagepkg = @import("../page.zig");
+const Cell = pagepkg.Cell;
+const TerminalPage = pagepkg.Page;
 const lz4 = @import("lz4.zig");
 
 /// Complete page metadata together with the retained resident mapping.
@@ -49,12 +51,52 @@ page: TerminalPage,
 /// Exact raw LZ4 block for `page.memory`.
 encoded: []u8,
 
+/// Facts about the page contents, so that callers can skip the page without
+/// decoding it.
+summary: Summary,
+
 /// Allocator which owns `encoded`.
 ///
 /// The allocator's backing state must outlive this compressed page. Storing
 /// the allocator here lets a PageList node restore and discard its compressed
 /// state without needing a reference back to the PageList.
 alloc: Allocator,
+
+/// What the rows and cells of a compressed page contain. The page is
+/// immutable while compressed, so this never goes stale.
+pub const Summary = packed struct(u8) {
+    /// The last row soft wraps into the next page.
+    last_row_wrapped: bool,
+
+    /// Some row has a semantic prompt mark other than `.none`.
+    has_prompt: bool,
+
+    /// Every cell has the `.output` semantic content.
+    output_only: bool,
+
+    /// Some cell has text other than a space or a tab.
+    has_ink: bool,
+
+    _padding: u4 = 0,
+
+    fn init(page: *const TerminalPage) Summary {
+        var result: Summary = .{
+            .last_row_wrapped = page.getRow(page.size.rows - 1).wrap,
+            .has_prompt = false,
+            .output_only = true,
+            .has_ink = false,
+        };
+        for (0..page.size.rows) |y| {
+            const row = page.getRow(y);
+            if (row.semantic_prompt != .none) result.has_prompt = true;
+
+            const cells = page.getCells(row);
+            if (result.output_only) result.output_only = Cell.isOutputAll(cells);
+            if (!result.has_ink and !row.blank) result.has_ink = Cell.hasInkAny(cells);
+        }
+        return result;
+    }
+};
 
 /// Return the largest scratch buffer that can produce a useful compressed
 /// representation for `raw_len` bytes.
@@ -136,6 +178,7 @@ pub fn init(
     return .{
         .page = source.*,
         .encoded = try alloc.dupe(u8, scratch[0..encoded_len]),
+        .summary = .init(source),
         .alloc = alloc,
     };
 }
@@ -245,6 +288,12 @@ test "compressed Page retained mapping round trip" {
     try testing.expect(compressed.encoded.len < resident.memory.len);
     const expected_encoded = try testing.allocator.dupe(u8, compressed.encoded);
     defer testing.allocator.free(expected_encoded);
+    try testing.expectEqual(Summary{
+        .last_row_wrapped = false,
+        .has_prompt = false,
+        .output_only = true,
+        .has_ink = true,
+    }, compressed.summary);
 
     // Virtual-memory operations belong to PageList, so clearing the contents
     // models a successful decommit: none of the resident bytes remain.
@@ -410,4 +459,32 @@ test "compressed Page can retry after malformed encoded data" {
     @memset(resident.memory, 0);
     const restored = try compressed.restore();
     try testing.expectEqualSlices(u8, expected, restored.memory);
+}
+
+test "compressed Page summary" {
+    const testing = std.testing;
+    var page = try TerminalPage.init(.{ .cols = 20, .rows = 40 });
+    defer page.deinit();
+    page.size = .{ .cols = 20, .rows = 40 };
+
+    try testing.expectEqual(Summary{
+        .last_row_wrapped = false,
+        .has_prompt = false,
+        .output_only = true,
+        .has_ink = false,
+    }, Summary.init(&page));
+
+    page.getRowAndCell(3, 5).cell.* = .init(' ');
+    try testing.expect(!Summary.init(&page).has_ink);
+
+    page.getRowAndCell(19, 39).cell.* = .init('x');
+    page.getRowAndCell(18, 7).cell.semantic_content = .input;
+    page.getRow(39).wrap = true;
+    page.getRow(20).semantic_prompt = .prompt_continuation;
+    try testing.expectEqual(Summary{
+        .last_row_wrapped = true,
+        .has_prompt = true,
+        .output_only = false,
+        .has_ink = true,
+    }, Summary.init(&page));
 }
