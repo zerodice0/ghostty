@@ -746,6 +746,7 @@ fn stepRenderSelectionDrag(ptr: *anyopaque) Benchmark.Error!void {
     const work = &self.overlays.?;
     const start = screen.selection.?.start();
     var end = screen.selection.?.end();
+    work.state.reuse_rows = true;
 
     for (0..self.opts.loops) |_| {
         if (end.eql(start)) work.drag_forward = true;

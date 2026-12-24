@@ -1025,8 +1025,11 @@ pub const RenderState = struct {
             // If our screen is dirty at all, we do a full rebuild. This is
             // a full screen dirty tracker.
             {
+                var dirty = t.screens.active.dirty;
+                // Selection bounds are compared row by row below.
+                if (self.reuse_rows) dirty.selection = false;
                 const Int = @typeInfo(Screen.Dirty).@"struct".backing_integer.?;
-                const v: Int = @bitCast(t.screens.active.dirty);
+                const v: Int = @bitCast(dirty);
                 if (v > 0) break :redraw true;
             }
 
@@ -1386,6 +1389,19 @@ pub const RenderState = struct {
                     dirty.* = true;
                     any_dirty = true;
                 }
+            }
+        } else if (self.selection_cache != null) {
+            // The cache must not outlive the bounds it describes, or
+            // selecting the same cells again would look unchanged.
+            self.selection_cache = null;
+            for (
+                row_sels[first..row_data_end],
+                row_dirties[first..row_data_end],
+            ) |*sel_bounds, *dirty| {
+                if (sel_bounds.* == null) continue;
+                sel_bounds.* = null;
+                dirty.* = true;
+                any_dirty = true;
             }
         }
 
@@ -4050,6 +4066,62 @@ test "selection multiple lines" {
         &.{ 0, 2 },
         &sels[2].?,
     );
+}
+
+test "selection changes only dirty the rows whose bounds changed" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var t: Terminal = try .init(testing.io, alloc, .{ .cols = 10, .rows = 5 });
+    defer t.deinit(alloc);
+    const screen: *Screen = t.screens.active;
+
+    var state: RenderState = .empty;
+    defer state.deinit(alloc);
+    state.reuse_rows = true;
+    try state.update(alloc, &t);
+    state.clean();
+
+    const Step = struct {
+        sel: ?[2]point.Coordinate,
+        dirty: [5]bool,
+    };
+    const a: point.Coordinate = .{ .x = 2, .y = 1 };
+    for ([_]Step{
+        .{ .sel = .{ a, .{ .x = 4, .y = 1 } }, .dirty = .{ false, true, false, false, false } },
+        .{ .sel = .{ a, .{ .x = 3, .y = 3 } }, .dirty = .{ false, true, true, true, false } },
+        .{ .sel = .{ a, .{ .x = 5, .y = 3 } }, .dirty = .{ false, false, false, true, false } },
+        .{ .sel = .{ a, .{ .x = 5, .y = 3 } }, .dirty = @splat(false) },
+        // Dragging across the start.
+        .{ .sel = .{ a, .{ .x = 5, .y = 0 } }, .dirty = .{ true, true, true, true, false } },
+        .{ .sel = null, .dirty = .{ true, true, false, false, false } },
+        // The same cells as before the selection was cleared.
+        .{ .sel = .{ a, .{ .x = 5, .y = 0 } }, .dirty = .{ true, true, false, false, false } },
+        .{ .sel = null, .dirty = .{ true, true, false, false, false } },
+        .{ .sel = null, .dirty = @splat(false) },
+    }) |step| {
+        try screen.select(if (step.sel) |sel| .init(
+            screen.pages.pin(.{ .active = sel[0] }).?,
+            screen.pages.pin(.{ .active = sel[1] }).?,
+            false,
+        ) else null);
+        try state.update(alloc, &t);
+
+        try testing.expectEqualSlices(bool, &step.dirty, state.row_data.items(.dirty));
+        const any = std.mem.indexOfScalar(bool, &step.dirty, true) != null;
+        try testing.expectEqual(@as(@TypeOf(state.dirty), if (any) .partial else .false), state.dirty);
+        state.clean();
+    }
+
+    // Without reuse_rows, consumers get a full redraw.
+    state.reuse_rows = false;
+    try screen.select(.init(
+        screen.pages.pin(.{ .active = a }).?,
+        screen.pages.pin(.{ .active = a }).?,
+        false,
+    ));
+    try state.update(alloc, &t);
+    try testing.expectEqual(.full, state.dirty);
 }
 
 test "selection starting on wide char spacer tail" {

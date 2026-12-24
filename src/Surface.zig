@@ -1609,18 +1609,11 @@ fn modsChanged(self: *Surface, mods: input.Mods) void {
         self.mouse.mods = mods.binding();
 
         // We also need to update the renderer so it knows if it should
-        // highlight links. Additionally, mark the screen as dirty so
-        // that the highlight state of all links is properly updated.
+        // highlight links. It redraws the rows whose links changed.
         {
             self.renderer_state.mutex.lockUncancelable(global.io());
             defer self.renderer_state.mutex.unlock(global.io());
             self.renderer_state.mouse.mods = self.mouseModsWithCapture(self.mouse.mods);
-
-            // We use the clear screen dirty flag to force a rebuild of all
-            // rows because changing mouse mods can affect the highlight state
-            // of a link. If there is no link this seems very wasteful but
-            // its really only one frame so it's not so bad.
-            self.renderer_state.terminal.flags.dirty.clear = true;
         }
 
         self.queueRender() catch |err| {
