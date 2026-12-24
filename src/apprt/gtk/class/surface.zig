@@ -4477,7 +4477,10 @@ const Clipboard = struct {
                 clipboard_type,
             ) orelse return;
 
-            const alloc = Application.default().allocator();
+            const app = Application.default();
+            app.paceDisplayRequests();
+
+            const alloc = app.allocator();
             if (alloc.alloc(*gdk.ContentProvider, contents.len)) |providers| {
                 // Note: we don't need to unref the individual providers
                 // because new_union takes ownership of them.

@@ -217,6 +217,10 @@ pub const Application = extern struct {
         /// outside of our own lifecycle and that's okay.
         config_errors_dialog: WeakRef(ConfigErrorsDialog) = .empty,
 
+        /// Display requests made since we last waited for the display
+        /// server. See `paceDisplayRequests`.
+        display_requests: u8 = 0,
+
         /// glib source for our signal handler.
         signal_source: ?c_uint = null,
 
@@ -702,6 +706,15 @@ pub const Application = extern struct {
         comptime action: apprt.Action.Key,
         value: apprt.Action.Value(action),
     ) !bool {
+        switch (action) {
+            .mouse_shape,
+            .resize_window,
+            .ring_bell,
+            .set_title,
+            => self.paceDisplayRequests(),
+            else => {},
+        }
+
         switch (action) {
             .close_tab => return Action.closeTab(target, value),
             .close_window => return Action.closeWindow(target),
@@ -1321,6 +1334,21 @@ pub const Application = extern struct {
             err.f_code,
             err.f_message orelse "«unknown»",
         });
+    }
+
+    /// Call this for every request to the display server that a program
+    /// running in a terminal can repeat without limit.
+    ///
+    /// GDK exits the process when a Wayland compositor doesn't read our
+    /// requests as fast as we make them, and the compositor disconnects us
+    /// when we don't read its replies. So wait for the compositor to catch
+    /// up before too many of either are outstanding.
+    pub fn paceDisplayRequests(self: *Self) void {
+        const priv = self.private();
+        priv.display_requests += 1;
+        if (priv.display_requests < 128) return;
+        priv.display_requests = 0;
+        if (gdk.Display.getDefault()) |display| display.sync();
     }
 
     //---------------------------------------------------------------
