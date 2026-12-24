@@ -1,8 +1,10 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
 const apprt = @import("../apprt.zig");
 const build_config = @import("../build_config.zig");
+const global = @import("../global.zig");
 const App = @import("../App.zig");
 const Surface = @import("../Surface.zig");
 const renderer = @import("../renderer.zig");
@@ -62,6 +64,9 @@ pub const Message = union(enum) {
     /// the termio message so that we can more efficiently send strings
     /// of any length
     set_title: [256]u8,
+
+    /// Set the title of the surface to its `pending_title`.
+    set_pending_title,
 
     /// Report the window title back to the terminal
     report_title: ReportTitleStyle,
@@ -198,6 +203,65 @@ pub const Message = union(enum) {
     };
 };
 
+/// The newest title which the app thread has not applied yet. A program can
+/// set titles much faster than a window can show them, so at most one
+/// message is queued for all of them.
+pub const PendingTitle = struct {
+    mutex: std.Io.Mutex = .init,
+    title: [256]u8 = undefined,
+    state: State = .idle,
+
+    const State = enum {
+        idle,
+
+        /// A `set_pending_title` message is queued.
+        queued,
+
+        /// A title report is queued behind the `set_pending_title` message.
+        /// It must not see titles which were set after it.
+        sealed,
+    };
+
+    /// Store a title. Returns the message to queue for it, if any.
+    fn put(self: *PendingTitle, io: std.Io, title: *const [256]u8) ?Message {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        switch (self.state) {
+            .sealed => return .{ .set_title = title.* },
+            .idle, .queued => {},
+        }
+
+        const len = std.mem.indexOfScalar(u8, title, 0) orelse title.len;
+        @memcpy(self.title[0..len], title[0..len]);
+        if (len < self.title.len) self.title[len] = 0;
+
+        defer self.state = .queued;
+        return if (self.state == .idle) .set_pending_title else null;
+    }
+
+    fn seal(self: *PendingTitle, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.state == .queued) self.state = .sealed;
+    }
+
+    /// The message returned by `put` could not be queued.
+    fn cancel(self: *PendingTitle, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.state = .idle;
+    }
+
+    /// Get the title when handling `set_pending_title`.
+    pub fn take(self: *PendingTitle, io: std.Io) [256]u8 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        assert(self.state != .idle);
+        self.state = .idle;
+        return self.title;
+    }
+};
+
 /// A surface mailbox.
 pub const Mailbox = struct {
     surface: *Surface,
@@ -205,6 +269,25 @@ pub const Mailbox = struct {
 
     /// Send a message to the surface.
     pub fn push(
+        self: Mailbox,
+        msg: Message,
+        timeout: App.Mailbox.Queue.Timeout,
+    ) App.Mailbox.Queue.Size {
+        const pending = &self.surface.pending_title;
+        switch (msg) {
+            .set_title => |*title| {
+                const queue = pending.put(global.io(), title) orelse return 1;
+                const size = self.pushApp(queue, timeout);
+                if (size == 0 and queue == .set_pending_title) pending.cancel(global.io());
+                return size;
+            },
+            .report_title => pending.seal(global.io()),
+            else => {},
+        }
+        return self.pushApp(msg, timeout);
+    }
+
+    fn pushApp(
         self: Mailbox,
         msg: Message,
         timeout: App.Mailbox.Queue.Timeout,
@@ -336,6 +419,42 @@ test "copyUtf8Z preserves UTF-8 that fits" {
     Message.DesktopNotification.copyUtf8Z(dst.len, &dst, "abcЯ");
 
     try std.testing.expectEqualStrings("abcЯ", std.mem.sliceTo(&dst, 0));
+}
+
+test "PendingTitle queues one message for the latest title" {
+    const testing = std.testing;
+    const io = testing.io;
+    const set = struct {
+        fn set(pending: *PendingTitle, title: []const u8) ?Message {
+            var buf: [256]u8 = undefined;
+            @memcpy(buf[0..title.len], title);
+            buf[title.len] = 0;
+            return pending.put(testing.io, &buf);
+        }
+    }.set;
+
+    var pending: PendingTitle = .{};
+    try testing.expectEqual(.set_pending_title, std.meta.activeTag(set(&pending, "first title").?));
+    try testing.expectEqual(null, set(&pending, "b"));
+    try testing.expectEqual(null, set(&pending, "c"));
+    try testing.expectEqualStrings("c", std.mem.sliceTo(&pending.take(io), 0));
+
+    // A message that could not be queued is returned again.
+    try testing.expect(set(&pending, "d").? == .set_pending_title);
+    pending.cancel(io);
+    try testing.expect(set(&pending, "d").? == .set_pending_title);
+
+    // Titles set after a report are queued behind it.
+    pending.seal(io);
+    const e = set(&pending, "e").?;
+    try testing.expectEqualStrings("e", std.mem.sliceTo(&e.set_title, 0));
+    try testing.expectEqualStrings("d", std.mem.sliceTo(&pending.take(io), 0));
+
+    // A report without an earlier pending title has nothing to protect.
+    pending.seal(io);
+    try testing.expect(set(&pending, "f").? == .set_pending_title);
+    try testing.expectEqual(null, set(&pending, ""));
+    try testing.expectEqualStrings("", std.mem.sliceTo(&pending.take(io), 0));
 }
 
 test "Message deinit frees allocated write requests" {

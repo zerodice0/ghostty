@@ -165,6 +165,9 @@ focused: bool = true,
 /// visible so reporting remains conservative.
 visible: bool = true,
 
+/// The latest title set by the running program, until it is applied.
+pending_title: apprt.surface.PendingTitle = .{},
+
 /// Used to determine whether to continuously scroll.
 selection_scroll_active: bool = false,
 
@@ -1018,23 +1021,9 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
     switch (msg) {
         .change_config => |config| try self.applyConfig(config),
 
-        .set_title => |*v| {
-            // We ignore the message in case the title was set via config.
-            if (self.config.title != null) {
-                log.debug("ignoring title change request since static title is set via config", .{});
-                return;
-            }
+        .set_title => |*v| try self.setTerminalTitle(v),
 
-            // The ptrCast just gets sliceTo to return the proper type.
-            // We know that our title should end in 0.
-            const slice = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(v)), 0);
-            log.debug("changing title \"{s}\"", .{slice});
-            _ = try self.rt_app.performAction(
-                .{ .surface = self },
-                .set_title,
-                .{ .title = slice },
-            );
-        },
+        .set_pending_title => try self.setTerminalTitle(&self.pending_title.take(global.io())),
 
         .report_title => |style| report_title: {
             if (!self.config.title_report) {
@@ -1663,6 +1652,25 @@ fn mouseModsChanged(self: *Surface, mods: input.Mods) !void {
         .{ .surface = self },
         .mouse_shape,
         shape,
+    );
+}
+
+/// Apply a title set by the program running in the terminal.
+fn setTerminalTitle(self: *Surface, title: *const [256]u8) !void {
+    // We ignore the message in case the title was set via config.
+    if (self.config.title != null) {
+        log.debug("ignoring title change request since static title is set via config", .{});
+        return;
+    }
+
+    // The ptrCast just gets sliceTo to return the proper type.
+    // We know that our title should end in 0.
+    const slice = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(title)), 0);
+    log.debug("changing title \"{s}\"", .{slice});
+    _ = try self.rt_app.performAction(
+        .{ .surface = self },
+        .set_title,
+        .{ .title = slice },
     );
 }
 
