@@ -4558,7 +4558,11 @@ fn linkAtPin(
     mouse_pin: terminal.Pin,
     mouse_mods: ?input.Mods,
 ) !?Link {
-    if (self.config.links.len == 0) return null;
+    // The line can be as long as the scrollback, so don't read it unless
+    // a link needs it.
+    for (self.config.links) |link| {
+        if (linkActive(link.highlight, mouse_mods)) break;
+    } else return null;
 
     const screen: *terminal.Screen = self.renderer_state.terminal.screens.active;
     const line = screen.selectLine(.{
@@ -4576,11 +4580,7 @@ fn linkAtPin(
     defer strmap.deinit(self.alloc);
 
     for (self.config.links) |link| {
-        // Skip highlight/mods check when mouse_mods is null (double-click mode)
-        if (mouse_mods) |mods| switch (link.highlight) {
-            .always, .hover => {},
-            .always_mods, .hover_mods => |v| if (!v.equal(mods)) continue,
-        };
+        if (!linkActive(link.highlight, mouse_mods)) continue;
 
         var it = strmap.searchIterator(link.regex);
         while (true) {
@@ -4596,6 +4596,15 @@ fn linkAtPin(
     }
 
     return null;
+}
+
+fn linkActive(highlight: input.Link.Highlight, mouse_mods: ?input.Mods) bool {
+    // Without mods (double-click mode) every configured link is active.
+    const mods = mouse_mods orelse return true;
+    return switch (highlight) {
+        .always, .hover => true,
+        .always_mods, .hover_mods => |v| v.equal(mods),
+    };
 }
 
 /// This returns the mouse mods to consider for link highlighting or

@@ -56,6 +56,8 @@ pub const Options = struct {
     @"max-scrollback": usize = 50_000_000,
     @"mouse-x": u16 = 0,
     @"mouse-y": u16 = 0,
+    /// Hold the modifiers that activate links in `link-at-pin`.
+    @"mouse-mods": bool = true,
     loops: u32 = 1,
 
     pub fn deinit(self: *Options) void {
@@ -258,7 +260,11 @@ fn stepOsc8(ptr: *anyopaque) Benchmark.Error!void {
 // Mirror Surface.linkAtPin's lookup without pulling in a Surface.
 fn linkAtPin(self: *const LinkHighlight, screen: *terminalpkg.Screen, pin: terminalpkg.Pin) !?terminalpkg.Selection {
     const links = self.links.?.links;
-    if (links.len == 0) return null;
+    const mods: input.Mods = if (self.opts.@"mouse-mods") mouse_mods else .{};
+    for (links) |link| switch (link.highlight) {
+        .always, .hover => break,
+        .always_mods, .hover_mods => |v| if (v.equal(mods)) break,
+    } else return null;
 
     const line = screen.selectLine(.{
         .pin = pin,
@@ -271,7 +277,7 @@ fn linkAtPin(self: *const LinkHighlight, screen: *terminalpkg.Screen, pin: termi
     for (links) |link| {
         switch (link.highlight) {
             .always, .hover => {},
-            .always_mods, .hover_mods => |mods| if (!mods.equal(mouse_mods)) continue,
+            .always_mods, .hover_mods => |v| if (!v.equal(mods)) continue,
         }
         var it = strmap.searchIterator(link.regex);
         while (try it.next()) |value| {
