@@ -10,12 +10,15 @@ const Target = @import("Target.zig");
 const Texture = @import("Texture.zig");
 const Pipeline = @import("Pipeline.zig");
 const Buffer = @import("buffer.zig").Buffer;
+const Band = @import("../Dmabuf.zig").Band;
 
 /// Options for beginning a render pass.
 pub const Options = struct {
     /// Color attachments for this render pass.
     attachments: []const Attachment,
     draw_framebuffer: gl.Framebuffer,
+    failed: *bool,
+    scissor: ?struct { band: Band, width: usize } = null,
 
     /// Describes a color attachment.
     pub const Attachment = struct {
@@ -46,6 +49,8 @@ pub const Step = struct {
 
 attachments: []const Options.Attachment,
 draw_framebuffer: gl.Framebuffer,
+failed: *bool,
+scissored: bool,
 
 step_number: usize = 0,
 
@@ -53,32 +58,41 @@ step_number: usize = 0,
 pub fn begin(
     opts: Options,
 ) Self {
+    if (opts.scissor) |scissor| {
+        gl.glad.context.Scissor.?(0, @intCast(scissor.band.start), @intCast(scissor.width), @intCast(scissor.band.height()));
+        gl.enable(gl.c.GL_SCISSOR_TEST) catch {
+            opts.failed.* = true;
+        };
+    }
     return .{
         .attachments = opts.attachments,
         .draw_framebuffer = opts.draw_framebuffer,
+        .failed = opts.failed,
+        .scissored = opts.scissor != null,
     };
 }
 
 /// Add a step to this render pass.
-///
-/// TODO: Errors are silently ignored in this function, maybe they shouldn't be?
 pub fn step(self: *Self, s: Step) void {
-    if (s.draw.instance_count == 0) return;
+    if (s.draw.instance_count == 0 or self.failed.*) return;
+    self.draw(s) catch {
+        self.failed.* = true;
+    };
+}
 
-    const pbind = s.pipeline.program.use() catch return;
+fn draw(self: *Self, s: Step) !void {
+    const pbind = try s.pipeline.program.use();
     defer pbind.unbind();
 
-    const vaobind = s.pipeline.vao.bind() catch return;
+    const vaobind = try s.pipeline.vao.bind();
     defer vaobind.unbind();
 
     const fbobind = switch (self.attachments[0].target) {
-        .target => self.draw_framebuffer.bind(.framebuffer) catch return,
+        .target => try self.draw_framebuffer.bind(.framebuffer),
         .texture => |t| bind: {
-            const fbobind = s.pipeline.fbo.bind(.framebuffer) catch return;
-            fbobind.texture2D(.color0, t.target, t.texture, 0) catch {
-                fbobind.unbind();
-                return;
-            };
+            const fbobind = try s.pipeline.fbo.bind(.framebuffer);
+            errdefer fbobind.unbind();
+            try fbobind.texture2D(.color0, t.target, t.texture, 0);
             break :bind fbobind;
         },
     };
@@ -95,53 +109,56 @@ pub fn step(self: *Self, s: Step) void {
 
     // Bind the uniform buffer we bind at index 1 to align with Metal.
     if (s.uniforms) |ubo| {
-        _ = ubo.bindBase(.uniform, 1) catch return;
+        _ = try ubo.bindBase(.uniform, 1);
     }
 
     // Bind relevant texture units.
     for (s.textures, 0..) |t, i| if (t) |tex| {
-        gl.Texture.active(@intCast(i)) catch return;
-        _ = tex.texture.bind(tex.target) catch return;
+        try gl.Texture.active(@intCast(i));
+        _ = try tex.texture.bind(tex.target);
     };
 
     // Bind relevant samplers.
     for (s.samplers, 0..) |s_, i| if (s_) |sampler| {
-        _ = sampler.sampler.bind(@intCast(i)) catch return;
+        _ = try sampler.sampler.bind(@intCast(i));
     };
 
     // Bind 0th buffer as the vertex buffer,
     // and bind the rest as storage buffers.
     if (s.buffers.len > 0) {
-        if (s.buffers[0]) |vbo| vaobind.bindVertexBuffer(
+        if (s.buffers[0]) |vbo| try vaobind.bindVertexBuffer(
             0,
             vbo.id,
             0,
             @intCast(s.pipeline.stride),
-        ) catch return;
+        );
 
         for (s.buffers[1..], 1..) |b, i| if (b) |buf| {
-            _ = buf.bindBase(.storage, @intCast(i)) catch return;
+            _ = try buf.bindBase(.storage, @intCast(i));
         };
     }
 
     if (s.pipeline.blending_enabled) {
-        gl.enable(gl.c.GL_BLEND) catch return;
-        gl.blendFunc(gl.c.GL_ONE, gl.c.GL_ONE_MINUS_SRC_ALPHA) catch return;
+        try gl.enable(gl.c.GL_BLEND);
+        try gl.blendFunc(gl.c.GL_ONE, gl.c.GL_ONE_MINUS_SRC_ALPHA);
     } else {
-        gl.disable(gl.c.GL_BLEND) catch return;
+        try gl.disable(gl.c.GL_BLEND);
     }
 
-    gl.drawArraysInstanced(
+    try gl.drawArraysInstanced(
         s.draw.type,
         0,
         @intCast(s.draw.vertex_count),
         @intCast(s.draw.instance_count),
-    ) catch return;
+    );
 }
 
 /// Complete this render pass.
 /// This struct can no longer be used after calling this.
 pub fn complete(self: *const Self) void {
-    _ = self;
+    // Blits must not inherit the scissor from the draw pass.
+    if (self.scissored) gl.disable(gl.c.GL_SCISSOR_TEST) catch {
+        self.failed.* = true;
+    };
     gl.flush();
 }

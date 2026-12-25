@@ -26,6 +26,11 @@ export_buffer: ColorBuffer,
 width: usize,
 height: usize,
 
+/// Damage since this particular buffer was last filled, which may precede
+/// the latest draw by several frames.
+pending_damage: Dmabuf.Damage = .full,
+lease: ?*Dmabuf.Lease = null,
+
 pub fn init(opts: Options) !Self {
     return .{
         .export_buffer = try .init(opts, .rgba),
@@ -36,12 +41,30 @@ pub fn init(opts: Options) !Self {
 
 pub fn deinit(self: *Self) void {
     self.export_buffer.deinit();
+    if (self.lease) |lease| lease.release();
+}
+
+fn shared(self: *const Self) bool {
+    return if (self.lease) |lease| lease.shared() else false;
+}
+
+/// The compositor may still hold a buffer after the swap chain wraps.
+/// Detach its storage instead of overwriting a supposedly immutable texture.
+fn ensureWritable(self: *Self) !void {
+    if (!self.shared()) return;
+    const buffer = try ColorBuffer.init(.{ .width = self.width, .height = self.height }, .rgba);
+    self.export_buffer.deinit();
+    self.export_buffer = buffer;
+    self.lease.?.release();
+    self.lease = null;
+    self.pending_damage = .full;
 }
 
 pub const DrawTarget = struct {
     buffer: ColorBuffer,
     width: usize,
     height: usize,
+    contents_valid: bool = false,
 
     pub fn init(opts: Options) !DrawTarget {
         return .{
@@ -112,12 +135,14 @@ const ColorBuffer = struct {
 };
 
 pub fn exportDmabuf(
-    self: *const Self,
+    self: *Self,
+    alloc: Allocator,
     display: *egl.Display,
     context: *egl.Context,
     draw_framebuffer: gl.Framebuffer,
 ) !Dmabuf {
-    try self.blitToExport(draw_framebuffer);
+    try self.ensureWritable();
+    try self.blitToExport(draw_framebuffer, self.pending_damage);
 
     const image: *egl.Image = try .create(
         display,
@@ -142,6 +167,16 @@ pub fn exportDmabuf(
         &planes.offsets,
     );
     try planes.validate();
+    errdefer planes.deinit();
+
+    if (self.lease == null) {
+        const lease = try alloc.create(Dmabuf.Lease);
+        lease.* = .{ .alloc = alloc };
+        self.lease = lease;
+    }
+    self.lease.?.retain();
+    planes.lease = self.lease;
+    self.pending_damage = .none;
 
     return .{
         .width = @intCast(self.width),
@@ -160,7 +195,15 @@ pub fn exportDmabuf(
 /// OpenGL stores the bottom row first, but consumers of the frame expect
 /// the top row first. Swapping the destination Y bounds of the blit flips
 /// the image as part of the copy.
-fn blitToExport(self: *const Self, draw_framebuffer: gl.Framebuffer) !void {
+fn blitToExport(self: *const Self, draw_framebuffer: gl.Framebuffer, damage: Dmabuf.Damage) !void {
+    const height: u32 = @intCast(self.height);
+    const band: Dmabuf.Band = switch (damage) {
+        .none => return,
+        .full => .{ .start = 0, .end = height },
+        .band => |band| band,
+    };
+    const src = band.flipped(height);
+
     // Disable conversion so the blit copies the stored sRGB values verbatim.
     try gl.disable(gl.c.GL_FRAMEBUFFER_SRGB);
     defer gl.enable(gl.c.GL_FRAMEBUFFER_SRGB) catch |err| {
@@ -175,13 +218,13 @@ fn blitToExport(self: *const Self, draw_framebuffer: gl.Framebuffer) !void {
 
     try gl.blitFramebuffer(
         0,
-        0,
+        @intCast(src.start),
         @intCast(self.width),
-        @intCast(self.height),
+        @intCast(src.end),
         0,
-        @intCast(self.height),
+        @intCast(band.end),
         @intCast(self.width),
-        0,
+        @intCast(band.start),
         .{ .color_buffer_bit = true },
         .nearest,
     );
@@ -195,11 +238,12 @@ fn blitToExport(self: *const Self, draw_framebuffer: gl.Framebuffer) !void {
 /// `GL_FRAMEBUFFER_SRGB` has no effect on `ReadPixels`, so the stored
 /// values are returned verbatim.
 pub fn readPixelsAlloc(
-    self: *const Self,
-    alloc: std.mem.Allocator,
+    self: *Self,
+    alloc: Allocator,
     draw_framebuffer: gl.Framebuffer,
 ) ![]u8 {
-    const flip_succeeded = if (self.blitToExport(draw_framebuffer)) |_| true else |err| blk: {
+    self.pending_damage = .full;
+    const flip_succeeded = !self.shared() and if (self.blitToExport(draw_framebuffer, .full)) |_| true else |err| blk: {
         log.warn("export blit failed, flipping on the CPU err={}", .{err});
         break :blk false;
     };

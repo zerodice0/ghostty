@@ -1,5 +1,6 @@
 const std = @import("std");
 
+const cairo = @import("cairo");
 const glib = @import("glib");
 const gobject = @import("gobject");
 const gdk = @import("gdk");
@@ -62,6 +63,9 @@ pub const RenderSurface = extern struct {
 
         /// The GDK Texture currently being displayed.
         texture: ?*gdk.Texture = null,
+
+        /// Renderer serial of that texture, or zero if there is no DMABUF base.
+        texture_serial: u64 = 0,
 
         /// `notify::scale` handler id on `scale_surface`.
         scale_notify_id: c_ulong = 0,
@@ -136,6 +140,7 @@ pub const RenderSurface = extern struct {
         if (priv.texture) |tex| {
             tex.as(gobject.Object).unref();
             priv.texture = null;
+            priv.texture_serial = 0;
         }
 
         gtk.Widget.virtual_methods.unrealize.call(
@@ -180,9 +185,9 @@ pub const RenderSurface = extern struct {
         }
 
         // Take the latest present from the renderer's queue, if any, and
-        // build a texture from it. `take` closes any present that was
-        // still unconsumed in the queue, but not the texture we're
-        // currently displaying.
+        // build a texture from it. The queue combines the damage from any
+        // frames it replaced, but an import failure can still leave our
+        // current texture older than the update's base.
         if (priv.core_surface) |core| {
             if (core.renderer.takeFrame()) |frame| {
                 self.rebuildTexture(frame) catch |err| switch (err) {
@@ -361,7 +366,9 @@ pub const RenderSurface = extern struct {
     /// Set the core surface to pull presents from. Nothing will
     /// render when this is unset.
     pub fn setCoreSurface(self: *Self, core: ?*CoreSurface) void {
-        self.private().core_surface = core;
+        const priv = self.private();
+        if (priv.core_surface != core) priv.texture_serial = 0;
+        priv.core_surface = core;
     }
 
     /// Build a `GdkTexture` from the present and set it as our current
@@ -394,6 +401,32 @@ pub const RenderSurface = extern struct {
         builder.setModifier(frame.modifier);
         builder.setPremultiplied(@intFromBool(frame.premultiplied));
         builder.setNPlanes(@intCast(frame.planes.count));
+
+        if (priv.texture) |previous| {
+            if (previous.getWidth() == @as(c_int, @intCast(frame.width)) and
+                previous.getHeight() == @as(c_int, @intCast(frame.height)))
+            {
+                const damage = frame.update.since(priv.texture_serial);
+                const region: ?*cairo.Region = switch (damage) {
+                    .full => null,
+                    .none => cairo.Region.create(),
+                    .band => |band| cairo.Region.createRectangle(&.{
+                        .x = 0,
+                        .y = @intCast(band.start),
+                        .width = @intCast(frame.width),
+                        .height = @intCast(band.height()),
+                    }),
+                };
+                if (region) |r| {
+                    defer r.destroy();
+                    // An allocation failure can leave an empty Cairo region.
+                    if (damage == .none or r.numRectangles() == 1) {
+                        builder.setUpdateTexture(previous);
+                        builder.setUpdateRegion(r);
+                    }
+                }
+            }
+        }
 
         for (0..frame.planes.count) |i| {
             builder.setFd(@intCast(i), frame.planes.fds[i]);
@@ -431,6 +464,7 @@ pub const RenderSurface = extern struct {
         // Swap out the old texture.
         if (priv.texture) |old| old.as(gobject.Object).unref();
         priv.texture = texture;
+        priv.texture_serial = frame.update.serial;
     }
 
     /// Destroy callback for `GdkDmabufTexture`. GDK calls this when the
@@ -498,6 +532,7 @@ pub const RenderSurface = extern struct {
         // Swap out the old texture.
         if (priv.texture) |old| old.as(gobject.Object).unref();
         priv.texture = texture.as(gdk.Texture);
+        priv.texture_serial = 0;
     }
 
     /// Destroy callback for the `GBytes` backing a `GdkMemoryTexture`.

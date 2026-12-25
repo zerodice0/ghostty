@@ -15,6 +15,7 @@ const Surface = @import("../Surface.zig");
 const link = @import("link.zig");
 const FramePacer = @import("FramePacer.zig");
 const cellpkg = @import("cell.zig");
+const Damage = @import("Dmabuf.zig").Damage;
 const noMinContrast = cellpkg.noMinContrast;
 const constraintWidth = cellpkg.constraintWidth;
 const isCovering = cellpkg.isCovering;
@@ -261,6 +262,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         const Sampler = GraphicsAPI.Sampler;
         const Texture = GraphicsAPI.Texture;
         const RenderPass = GraphicsAPI.RenderPass;
+        const row_damage_enabled = @hasDecl(GraphicsAPI, "setViewport");
 
         const shaderpkg = GraphicsAPI.shaders;
         const Shaders = shaderpkg.Shaders;
@@ -485,6 +487,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             /// frame state struct so we can start working on a new frame.
             frame_sema: std.Io.Semaphore = .{ .permits = buf_count },
 
+            /// Uniforms of the preceding simple draw, independent of the slot.
+            damage_uniforms: if (row_damage_enabled) ?shaderpkg.Uniforms else void =
+                if (row_damage_enabled) null else {},
+
             pub fn init(api: GraphicsAPI, custom_shaders: bool) !SwapChain {
                 var result: SwapChain = .{ .frames = undefined };
                 var initialized: usize = 0;
@@ -638,6 +644,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.color.deinit();
                 self.bg_image_buffer.deinit();
                 if (self.custom_shader_state) |*state| state.deinit();
+            }
+
+            fn accumulateDamage(self: *FrameState, damage: Damage) void {
+                self.target.pending_damage = self.target.pending_damage.merged(damage);
             }
 
             fn syncCells(self: *FrameState, contents: *const cellpkg.Contents) !void {
@@ -1221,8 +1231,17 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                 self.mutex.lockUncancelable(io);
                 defer self.mutex.unlock(io);
-                if (self.latest) |*old| old.deinit();
-                self.latest = value;
+                var next = value;
+                if (self.latest) |*old| {
+                    if (comptime row_damage_enabled) {
+                        if (next == .dmabuf) switch (old.*) {
+                            .dmabuf => |*previous| next.dmabuf.update.foldDropped(previous.update),
+                            .memory => next.dmabuf.update.damage = .full,
+                        };
+                    }
+                    old.deinit();
+                }
+                self.latest = next;
             }
 
             pub fn take(self: *LatestFrame, io: std.Io) ?ExportedFrame {
@@ -2097,12 +2116,17 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             errdefer {
                 frame.cells_revision = 0;
                 self.frame_dirty = true;
+                if (comptime row_damage_enabled) {
+                    self.cells.drawn_revision = 0;
+                    swap_chain.damage_uniforms = null;
+                }
                 if (!frame_started) swap_chain.releaseFrame();
             }
             // log.debug("drawing frame index={}", .{swap_chain.frame_index});
 
             // If we need to reinitialize our shaders, do so.
-            if (self.reinitialize_shaders) {
+            const shaders_changed = self.reinitialize_shaders;
+            if (shaders_changed) {
                 self.shaders.deinit(self.alloc);
                 try self.initShaders();
                 self.reinitialize_shaders = false;
@@ -2141,10 +2165,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // If this frame's target isn't the correct size, or the target
             // config has changed (such as when the blending mode changes),
             // remove it and replace it with a new one with the right values.
-            if (frame.target.width != self.size.screen.width or
+            const target_changed = frame.target.width != self.size.screen.width or
                 frame.target.height != self.size.screen.height or
-                frame.target_config_modified != self.target_config_modified)
-            {
+                frame.target_config_modified != self.target_config_modified;
+            if (target_changed) {
                 try frame.resize(
                     self.api,
                     self.size.screen.width,
@@ -2173,15 +2197,36 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 frame.bg_image_buffer_modified = self.bg_image_buffer_modified;
             }
 
-            try self.syncAtlasTexture(&self.font_grid.atlas_grayscale, &frame.grayscale, &frame.grayscale_modified);
-            try self.syncAtlasTexture(&self.font_grid.atlas_color, &frame.color, &frame.color_modified);
+            const grayscale_replaced = try self.syncAtlasTexture(&self.font_grid.atlas_grayscale, &frame.grayscale, &frame.grayscale_modified);
+            const color_replaced = try self.syncAtlasTexture(&self.font_grid.atlas_color, &frame.color, &frame.color_modified);
 
             // Get a frame context from the graphics API.
             var frame_ctx = try self.api.beginFrame(self, &frame.target);
             frame_started = true;
             defer frame_ctx.complete(sync);
+            errdefer if (comptime row_damage_enabled) {
+                frame_ctx.failed = true;
+            };
 
-            {
+            if (comptime row_damage_enabled) {
+                const simple = self.drawn_presentation_health == .healthy and
+                    !self.has_custom_shaders and self.bg_image == null and
+                    self.images.kitty_placements.items.len == 0 and self.overlay == null;
+                const force_full = !simple or sync or size_changed or target_changed or shaders_changed or
+                    grayscale_replaced or color_replaced or !frame_ctx.draw_target.contents_valid or
+                    self.health.load(.monotonic) != .healthy;
+                frame_ctx.damage = if (!force_full and swap_chain.damage_uniforms != null)
+                    self.rowDamage(swap_chain.damage_uniforms.?)
+                else
+                    .full;
+
+                self.cells.drawn_revision = if (simple) self.cells.revision else 0;
+                swap_chain.damage_uniforms = if (simple) self.uniforms else null;
+                for (&swap_chain.frames) |*slot| slot.accumulateDamage(frame_ctx.damage);
+            }
+
+            const draw_main_pass = if (comptime row_damage_enabled) frame_ctx.damage != .none else true;
+            if (draw_main_pass) {
                 var pass = frame_ctx.renderPass(&.{.{
                     .target = if (frame.custom_shader_state) |state|
                         .{ .texture = state.back_texture }
@@ -2322,6 +2367,34 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
 
             return false;
+        }
+
+        fn rowDamage(self: *const Self, previous: shaderpkg.Uniforms) Damage {
+            const current = &self.uniforms;
+            var old = previous;
+            const cursor_changed = !std.meta.eql(old.cursor_pos, current.cursor_pos) or
+                !std.meta.eql(old.cursor_color, current.cursor_color) or
+                old.bools.cursor_wide != current.bools.cursor_wide;
+
+            // These uniforms affect text only in the old and new cursor rows.
+            old.cursor_pos = current.cursor_pos;
+            old.cursor_color = current.cursor_color;
+            old.bools.cursor_wide = current.bools.cursor_wide;
+            if (!std.meta.eql(old, current.*)) return .full;
+
+            const rows = self.cells.size.rows;
+            return self.cells.damageSince(.{
+                .height = self.size.screen.height,
+                .rows = rows,
+                .cell_height = self.grid_metrics.cell_height,
+                .padding_top = self.size.padding.top,
+                .padding_bottom = self.size.padding.bottom,
+                .extend_top = current.padding_extend.up,
+                .extend_bottom = current.padding_extend.down,
+            }, if (cursor_changed) .{
+                if (previous.cursor_pos[1] < rows) previous.cursor_pos[1] else null,
+                if (current.cursor_pos[1] < rows) current.cursor_pos[1] else null,
+            } else .{ null, null });
         }
 
         // Callback from the graphics API when a frame is completed.
@@ -3983,14 +4056,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Sync the atlas data to the given texture. This copies the bytes
         /// associated with the atlas to the given texture. If the atlas no
         /// longer fits into the texture, the texture will be resized.
+        /// Report a replacement or full upload, so retained draws can be reset.
         fn syncAtlasTexture(
             self: *const Self,
             atlas: *const font.Atlas,
             texture: *Texture,
             synced: *?usize,
-        ) !void {
+        ) !bool {
             if (synced.*) |generation| {
-                if (atlas.modified.load(.monotonic) == generation) return;
+                if (atlas.modified.load(.monotonic) == generation) return false;
             }
 
             self.font_grid.lock.lockSharedUncancelable(global.io());
@@ -4013,6 +4087,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 }
             }
             synced.* = generation;
+            return grow or if (region) |r|
+                r.width == atlas.size and r.height == atlas.size
+            else
+                false;
         }
     };
 }

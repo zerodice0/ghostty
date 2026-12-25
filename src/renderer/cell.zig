@@ -7,8 +7,92 @@ const terminal = @import("../terminal/main.zig");
 const renderer = @import("../renderer.zig");
 const shaderpkg = renderer.Renderer.API.shaders;
 const symbols = @import("../unicode/symbols_table.zig").table;
+const Damage = @import("Dmabuf.zig").Damage;
+const damage_enabled = @hasDecl(renderer.Renderer.API, "setViewport");
 
 const CellTextRow = std.ArrayList(shaderpkg.CellText);
+
+/// The text shader places glyphs relative to the bottom of their grid row.
+const Ink = union(enum) {
+    none,
+    unbounded,
+    bounds: struct { y: u16, top: i32, bottom: i32 },
+
+    fn fromRow(items: []const shaderpkg.CellText) Ink {
+        var ink: Ink = .none;
+        for (items) |*glyph| {
+            const height = glyph.glyph_size[1];
+            if (height == 0 or glyph.glyph_size[0] == 0) continue;
+            if (height > DamageLayout.max_coordinate) return .unbounded;
+            const y = glyph.grid_pos[1];
+            const top = -@as(i32, glyph.bearings[1]);
+            const bottom = top + @as(i32, @intCast(height));
+            switch (ink) {
+                .none => ink = .{ .bounds = .{ .y = y, .top = top, .bottom = bottom } },
+                .unbounded => unreachable,
+                .bounds => |*bounds| {
+                    if (y != bounds.y) return .unbounded;
+                    bounds.top = @min(bounds.top, top);
+                    bounds.bottom = @max(bounds.bottom, bottom);
+                },
+            }
+        }
+        return ink;
+    }
+};
+
+/// Pixel geometry for the stock OpenGL text and background shaders.
+pub const DamageLayout = struct {
+    height: u32,
+    rows: u16,
+    cell_height: u32,
+    padding_top: u32,
+    padding_bottom: u32,
+    extend_top: bool = false,
+    extend_bottom: bool = false,
+
+    // Bound the float projection and rasterization error well below a pixel.
+    // The actual bounds are rounded outward by a pixel on either side.
+    const max_coordinate = std.math.maxInt(u16);
+
+    fn supported(self: DamageLayout) bool {
+        return self.height <= max_coordinate and self.rows > 0 and self.cell_height > 0 and
+            @as(u64, self.padding_top) + self.padding_bottom <= self.height and
+            @as(u64, self.rows) * self.cell_height + self.padding_top <= max_coordinate;
+    }
+
+    fn cellBottom(self: DamageLayout, y: u16) i32 {
+        return @intCast((@as(u32, y) + 1) * self.cell_height + self.padding_top);
+    }
+
+    fn band(self: DamageLayout, top: i32, bottom: i32) Damage {
+        const height: i32 = @intCast(self.height);
+        const lo: u32 = @intCast(std.math.clamp(top - 1, 0, height));
+        const hi: u32 = @intCast(std.math.clamp(bottom + 1, 0, height));
+        if (lo >= hi) return .none;
+        if (lo == 0 and hi == self.height) return .full;
+        return .{ .band = .{ .start = lo, .end = hi } };
+    }
+
+    fn row(self: DamageLayout, y: u16) Damage {
+        const bottom = self.cellBottom(y);
+        return self.band(
+            if (y == 0 and self.extend_top) 0 else bottom - @as(i32, @intCast(self.cell_height)),
+            if (y == self.rows - 1 and self.extend_bottom) @intCast(self.height) else bottom,
+        );
+    }
+
+    fn ink(self: DamageLayout, value: Ink) Damage {
+        return switch (value) {
+            .none => .none,
+            .unbounded => .full,
+            .bounds => |bounds| if (bounds.y >= self.rows) .full else b: {
+                const bottom = self.cellBottom(bounds.y);
+                break :b self.band(bottom + bounds.top, bottom + bounds.bottom);
+            },
+        };
+    }
+};
 
 /// The possible cell content keys that exist.
 pub const Key = enum {
@@ -77,10 +161,18 @@ pub const Contents = struct {
     revision: u64 = 1,
     full_revision: u64 = 1,
     row_revisions: []RowRevision = &.{},
+    drawn_revision: if (damage_enabled) u64 else void = if (damage_enabled) 0 else {},
+
+    const PreviousInk = struct {
+        revision: u64 = 0,
+        ink: Ink = .none,
+    };
 
     const RowRevision = struct {
         content: u64 = 0,
         length: u64 = 0,
+        previous: if (damage_enabled) PreviousInk else void =
+            if (damage_enabled) .{} else {},
     };
 
     const Range = struct {
@@ -132,6 +224,58 @@ pub const Contents = struct {
         }
 
         return result;
+    }
+
+    /// Record the ink before the first mutation since the retained draw.
+    /// Subsequent rebuilds before the next draw cannot replace this bound.
+    fn preserveInk(self: *Contents, i: usize) void {
+        if (comptime !damage_enabled) return;
+        if (self.drawn_revision < self.full_revision) return;
+        const previous = &self.row_revisions[i].previous;
+        if (previous.revision == self.drawn_revision) return;
+        previous.* = .{
+            .revision = self.drawn_revision,
+            .ink = .fromRow(self.fg_rows[i].items),
+        };
+    }
+
+    /// Compute the damage independently of any GPU slot's upload revision.
+    /// The cursor shader can recolor a row even without a cursor glyph.
+    pub fn damageSince(
+        self: *const Contents,
+        layout: DamageLayout,
+        cursor_rows: [2]?u16,
+    ) Damage {
+        if (!layout.supported() or layout.rows != self.size.rows or
+            self.drawn_revision < self.full_revision) return .full;
+        if (self.drawn_revision == self.revision and
+            cursor_rows[0] == null and cursor_rows[1] == null) return .none;
+
+        var damage: Damage = .none;
+        const last = self.fg_rows.len - 1;
+        for (self.row_revisions, self.fg_rows, 0..) |rev, *row, i| {
+            const dirty = rev.content > self.drawn_revision;
+            const y: ?u16 = if (i == 0 or i == last) null else @intCast(i - 1);
+            const recolored = y != null and (y == cursor_rows[0] or y == cursor_rows[1]);
+            if (!dirty and !recolored) {
+                if (y != null or row.items.len == 0) continue;
+                // A cursor list holds one glyph. Its shader still reads the
+                // background at its grid position, even past the row edge.
+                const cursor_y = row.items[0].grid_pos[1];
+                if (cursor_y >= self.size.rows) return .full;
+                if (self.row_revisions[@as(usize, cursor_y) + 1].content <= self.drawn_revision) continue;
+            }
+            if (y) |row_y| damage = damage.merged(layout.row(row_y));
+            if (dirty) {
+                if (rev.previous.revision != self.drawn_revision) return .full;
+                damage = damage.merged(layout.ink(rev.previous.ink));
+            }
+            damage = damage.merged(layout.ink(.fromRow(row.items)));
+            if (damage == .full) break;
+        }
+        // Two clipped or extended bands can cover the entire surface.
+        if (damage == .band and damage.band.height() == layout.height) return .full;
+        return damage;
     }
 
     /// Record the final length of a rebuilt row, including any preedit cells.
@@ -268,10 +412,12 @@ pub const Contents = struct {
         const had_cursor = row.items.len != 0;
         if (value) |cell| {
             if (had_cursor and std.meta.eql(row.items[0], cell)) return;
+            self.preserveInk(i);
             row.clearRetainingCapacity();
             row.appendAssumeCapacity(cell);
         } else {
             if (!had_cursor) return;
+            self.preserveInk(i);
             row.clearRetainingCapacity();
         }
 
@@ -336,9 +482,152 @@ pub const Contents = struct {
         // We have a special list containing the cursor cell at the start
         // of our fg row collection, so we need to add 1 to the y to get
         // the correct index.
-        self.fg_rows[y + 1].clearRetainingCapacity();
+        const i = @as(usize, y) + 1;
+        self.preserveInk(i);
+        self.fg_rows[i].clearRetainingCapacity();
     }
 };
+
+test "OpenGL row damage clips edge padding and covers neighboring glyph pixels" {
+    const layout: DamageLayout = .{
+        .height = 100,
+        .rows = 4,
+        .cell_height = 20,
+        .padding_top = 4,
+        .padding_bottom = 6,
+        .extend_top = true,
+        .extend_bottom = true,
+    };
+    const expectEqual = std.testing.expectEqual;
+    try expectEqual(Damage{ .band = .{ .start = 0, .end = 25 } }, layout.row(0));
+    try expectEqual(Damage{ .band = .{ .start = 23, .end = 45 } }, layout.row(1));
+    try expectEqual(Damage{ .band = .{ .start = 63, .end = 100 } }, layout.row(3));
+    try expectEqual(Damage{ .band = .{ .start = 11, .end = 64 } }, layout.ink(.{ .bounds = .{
+        .y = 1,
+        .top = -32,
+        .bottom = 19,
+    } }));
+}
+
+test "OpenGL row damage retains the largest old glyph across repeated rebuilds" {
+    if (comptime !damage_enabled) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const expectEqual = std.testing.expectEqual;
+    var c: Contents = .{};
+    defer c.deinit(alloc);
+    try c.resize(alloc, .{ .rows = 5, .columns = 4 });
+
+    const layout: DamageLayout = .{ .height = 100, .rows = 5, .cell_height = 20, .padding_top = 0, .padding_bottom = 0 };
+    try expectEqual(Damage.full, c.damageSince(layout, .{ null, null }));
+
+    var glyph: shaderpkg.CellText = .{ .atlas = .grayscale, .grid_pos = .{ 1, 2 }, .color = @splat(255) };
+    glyph.glyph_size = .{ 4, 49 };
+    glyph.bearings[1] = 37;
+    try c.add(alloc, .text, glyph);
+    c.rowRebuilt(2, 0);
+    c.drawn_revision = c.revision;
+
+    c.clear(2);
+    glyph.glyph_size[1] = 12;
+    glyph.bearings[1] = 15;
+    try c.add(alloc, .text, glyph);
+    c.rowRebuilt(2, 1);
+    c.clear(2);
+    c.rowRebuilt(2, 1);
+    try expectEqual(Damage{ .band = .{ .start = 22, .end = 73 } }, c.damageSince(layout, .{ null, null }));
+
+    glyph.glyph_size[1] = DamageLayout.max_coordinate + @as(u32, 1);
+    try c.add(alloc, .text, glyph);
+    c.rowRebuilt(2, 0);
+    try expectEqual(Damage.full, c.damageSince(layout, .{ null, null }));
+}
+
+test "OpenGL row damage separates background-only changes from scrolling" {
+    if (comptime !damage_enabled) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const expectEqual = std.testing.expectEqual;
+    var c: Contents = .{};
+    defer c.deinit(alloc);
+    try c.resize(alloc, .{ .rows = 5, .columns = 4 });
+
+    const layout: DamageLayout = .{ .height = 100, .rows = 5, .cell_height = 20, .padding_top = 0, .padding_bottom = 0 };
+    c.drawn_revision = c.revision;
+    c.clear(2);
+    c.bgCell(2, 0).* = .{ 25, 25, 25, 255 };
+    c.rowRebuilt(2, 0);
+    try expectEqual(Damage{ .band = .{ .start = 39, .end = 61 } }, c.damageSince(layout, .{ null, null }));
+
+    c.drawn_revision = c.revision;
+    c.shiftRows(-1);
+    try expectEqual(Damage.full, c.damageSince(layout, .{ null, null }));
+}
+
+test "OpenGL cursor damage includes erased glyphs and recolored rows" {
+    if (comptime !damage_enabled) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const expectEqual = std.testing.expectEqual;
+    var c: Contents = .{};
+    defer c.deinit(alloc);
+    try c.resize(alloc, .{ .rows = 5, .columns = 4 });
+
+    const layout: DamageLayout = .{ .height = 100, .rows = 5, .cell_height = 20, .padding_top = 0, .padding_bottom = 0 };
+    var glyph: shaderpkg.CellText = .{
+        .atlas = .grayscale,
+        .grid_pos = .{ 1, 1 },
+        .color = @splat(255),
+        .glyph_size = .{ 4, 20 },
+        .bearings = .{ 0, 29 },
+    };
+    c.setCursor(glyph, .block);
+    c.drawn_revision = c.revision;
+
+    glyph.grid_pos[1] = 3;
+    glyph.bearings[1] = 16;
+    c.setCursor(glyph, .bar);
+    try expectEqual(Damage{ .band = .{ .start = 10, .end = 85 } }, c.damageSince(layout, .{ 1, null }));
+
+    c.drawn_revision = c.revision;
+    c.setCursor(null, null);
+    try expectEqual(Damage{ .band = .{ .start = 63, .end = 85 } }, c.damageSince(layout, .{ null, null }));
+
+    c.drawn_revision = c.revision;
+    try expectEqual(Damage{ .band = .{ .start = 19, .end = 81 } }, c.damageSince(layout, .{ 1, 3 }));
+}
+
+test "OpenGL cursor damage includes unchanged overhanging cursor on a changed background" {
+    if (comptime !damage_enabled) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const expectEqual = std.testing.expectEqual;
+    const layout: DamageLayout = .{ .height = 100, .rows = 5, .cell_height = 20, .padding_top = 0, .padding_bottom = 0 };
+    const glyph: shaderpkg.CellText = .{
+        .atlas = .grayscale,
+        .grid_pos = .{ 1, 2 },
+        .color = @splat(255),
+        .glyph_size = .{ 4, 36 },
+        .bearings = .{ 0, 27 },
+        .bools = .{ .is_cursor_glyph = true },
+    };
+
+    for ([_]renderer.CursorStyle{ .block, .bar }) |style| {
+        var c: Contents = .{};
+        defer c.deinit(alloc);
+        try c.resize(alloc, .{ .rows = 5, .columns = 4 });
+        c.setCursor(glyph, style);
+        c.drawn_revision = c.revision;
+
+        c.clear(1);
+        c.bgCell(1, 1).* = .{ 25, 25, 25, 255 };
+        c.rowRebuilt(1, 0);
+        try expectEqual(Damage{ .band = .{ .start = 19, .end = 41 } }, c.damageSince(layout, .{ null, null }));
+        c.drawn_revision = c.revision;
+
+        c.clear(2);
+        c.bgCell(2, 1).* = .{ 25, 25, 25, 255 };
+        c.rowRebuilt(2, 0);
+        c.setCursor(glyph, style);
+        try expectEqual(Damage{ .band = .{ .start = 32, .end = 70 } }, c.damageSince(layout, .{ null, null }));
+    }
+}
 
 test "shifted GPU rows match a full rewrite in either direction" {
     const testing = std.testing;

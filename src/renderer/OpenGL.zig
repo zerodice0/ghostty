@@ -55,6 +55,7 @@ egl_context: *gl.egl.Context,
 /// The private draw target. Frame.complete finishes the export blit
 /// before the next frame can reuse it.
 draw_target: ?Target.DrawTarget = null,
+export_serial: u64 = 0,
 
 pub fn init(
     alloc: Allocator,
@@ -283,15 +284,20 @@ pub fn initTarget(self: *const OpenGL, width: usize, height: usize) !Target {
 /// This runs on the render thread.
 pub fn present(
     self: *OpenGL,
-    target: Target,
+    target: *Target,
     draw_framebuffer: gl.Framebuffer,
     presentation_health: rendererpkg.Health,
+    damage: Dmabuf.Damage,
 ) !ExportedFrame {
     // We only export DMABUFs when the apprt can present them.
     // Otherwise, use CPU buffers.
     if (presentation_health == .healthy) {
-        if (target.exportDmabuf(self.device.display, self.egl_context, draw_framebuffer)) |dmabuf| {
-            return .{ .dmabuf = dmabuf };
+        if (target.exportDmabuf(self.alloc, self.device.display, self.egl_context, draw_framebuffer)) |dmabuf| {
+            const base = self.export_serial;
+            self.export_serial +%= 1;
+            var frame = dmabuf;
+            frame.update = .{ .base = base, .serial = self.export_serial, .damage = damage };
+            return .{ .dmabuf = frame };
         } else |err| {
             log.warn(
                 "failed to export DMABUF, falling back to CPU presentation for this surface err={}",
@@ -455,7 +461,7 @@ fn ensureDrawTarget(self: *OpenGL, width: usize, height: usize) !void {
         if (draw.width == width and draw.height == height) return;
     }
 
-    // The contents are never reused across frames, even on resize failure.
+    // A new target always starts with undefined contents.
     self.releaseDrawTarget();
     self.draw_target = try .init(.{ .width = width, .height = height });
 }
@@ -497,6 +503,6 @@ pub inline fn beginFrame(
 ) !Frame {
     try self.ensureDrawTarget(target.width, target.height);
     return try Frame.begin(.{
-        .draw_framebuffer = self.draw_target.?.framebuffer(),
+        .draw_target = &self.draw_target.?,
     }, renderer, target);
 }
