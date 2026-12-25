@@ -3906,6 +3906,27 @@ pub fn compressionActivity(self: *const Terminal) u64 {
     return @as(u64, state.activity_serial);
 }
 
+pub const ScrollbackCompressionActivity = struct {
+    pages: u48,
+    viewport: u16,
+};
+
+/// Renderer scheduling state. Activity on the alternate screen is irrelevant
+/// because only the primary screen retains compressible history.
+pub fn scrollbackCompressionActivity(self: *const Terminal) ?ScrollbackCompressionActivity {
+    const pages = &self.screens.get(.primary).?.pages;
+    if (pages.total_rows -| pages.rows < pages.pages.first.?.rows()) return null;
+    const state = &pages.page_compression;
+    return .{ .pages = state.activity_serial, .viewport = state.viewport_serial };
+}
+
+/// Advance compression while output is still being produced. The renderer
+/// owns pacing and will run any verification pass after output goes idle.
+pub fn compressLiveScrollback(self: *Terminal) bool {
+    const pages = &self.screens.get(.primary).?.pages;
+    return pages.compress(.live) == .pending;
+}
+
 /// The amount of compression work performed by `compress` before returning.
 ///
 /// The declaration order is part of the libghostty-vt C ABI. Removed values

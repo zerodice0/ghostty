@@ -3803,12 +3803,15 @@ pub fn scroll(self: *PageList, behavior: Scroll) void {
         return;
     }
 
-    // Moving the viewport changes which historical pages are visible. Restart
-    // traversal so pages which leave the viewport are reconsidered after the
-    // renderer's idle delay. False positives from clamped scrolling are cheap.
+    // When the viewport moves, a new pass must reconsider the pages that
+    // left it. A clamped scroll, such as following output at the bottom,
+    // must not discard progress through live history.
     defer {
-        self.page_compression.reset();
-        self.page_compression.markActivity();
+        const moved = self.compressionAnchorChanged();
+        const state = &self.page_compression;
+        if (moved or !state.flags.live) state.reset();
+        if (moved) state.viewport_serial +%= 1;
+        state.markActivity();
         self.refreshCompressionViewport();
     }
 
@@ -5846,10 +5849,9 @@ const CompressionScratch = union(enum) {
 /// generation clears it before its address can be reused. Mutations repair
 /// its row offset and whether its prefix is still safe to skip.
 ///
-/// A completed pass is followed by another pass from the oldest cold page.
-/// Compression becomes idle only when that verification pass compresses no
-/// pages. This converges after pages are restored between incremental steps
-/// without requiring consumers to maintain a separate attempt cursor.
+/// Idle compression verifies completed traversals from the oldest cold page to
+/// revisit pages restored between steps. Live compression retains its marker
+/// and leaves this verification for idle time.
 const IncrementalCompressionState = struct {
     flags: packed struct {
         /// Set after any page is compressed during the current traversal.
@@ -5862,6 +5864,10 @@ const IncrementalCompressionState = struct {
         /// verification traversal reaches the boundary, `did_compress`
         /// determines whether to restart once more or finish the pass.
         verifying: bool = false,
+
+        /// Preserve a live marker across scroll requests that do not actually
+        /// move the viewport, including attempts to follow active output.
+        live: bool = false,
     } = .{},
 
     /// Changes whenever PageList activity may affect compression work.
@@ -5877,6 +5883,10 @@ const IncrementalCompressionState = struct {
     /// This is 48-bits so that 16-bits can be reserved for Terminal to
     /// add extra state.
     activity_serial: u48 = 0,
+
+    /// Changes only for actual viewport moves, so the renderer can defer live
+    /// recompression of freshly viewed pages without delaying ordinary output.
+    viewport_serial: u16 = 0,
 
     marker: ?struct {
         node: *List.Node,
@@ -5903,8 +5913,10 @@ const IncrementalCompressionState = struct {
 
     /// Discard traversal progress without changing the activity token.
     fn reset(self: *IncrementalCompressionState) void {
-        const activity_serial: u48 = self.activity_serial;
-        self.* = .{ .activity_serial = activity_serial };
+        self.* = .{
+            .activity_serial = self.activity_serial,
+            .viewport_serial = self.viewport_serial,
+        };
     }
 };
 
@@ -5917,7 +5929,8 @@ pub const IncrementalCompressionResult = enum {
     /// candidate-bounded work.
     pending,
 
-    /// A complete verification pass compressed zero pages.
+    /// An idle verification pass compressed zero pages, or a live traversal
+    /// reached its current cold boundary.
     complete,
 };
 
@@ -6078,9 +6091,9 @@ const compressPage_tw = tripwire.module(
 /// Compression is SLOW (relatively), so incremental compression during idle
 /// periods is recommended. Incremental mode performs one bounded step and its
 /// result specifies whether to continue immediately. Drain mode performs
-/// incremental steps until the pass and its verification pass finish. Full
-/// mode visits every currently eligible node once without using incremental
-/// state.
+/// incremental steps until the pass and its verification pass finish. Live
+/// mode advances the same cursor without starting verification. Full mode
+/// visits every currently eligible node once without using incremental state.
 ///
 /// PageList tracks mutations which require a later incremental pass in its
 /// compression state. On supported targets, full compression returns
@@ -6088,11 +6101,12 @@ const compressPage_tw = tripwire.module(
 /// that every page was compressed.
 pub fn compress(
     self: *PageList,
-    mode: enum { incremental, drain, full },
+    mode: enum { incremental, live, drain, full },
 ) IncrementalCompressionResult {
     return switch (mode) {
-        .incremental => self.compressIncremental(),
-        .drain => while (true) switch (self.compressIncremental()) {
+        .incremental => self.compressIncremental(.idle),
+        .live => self.compressIncremental(.live),
+        .drain => while (true) switch (self.compressIncremental(.idle)) {
             .pending => continue,
             .complete => break .complete,
             .unsupported => break .unsupported,
@@ -6117,7 +6131,10 @@ pub fn compress(
 }
 
 /// Perform one candidate-bounded incremental cold-history compression step.
-fn compressIncremental(self: *PageList) IncrementalCompressionResult {
+fn compressIncremental(
+    self: *PageList,
+    mode: enum { idle, live },
+) IncrementalCompressionResult {
     const state = &self.page_compression;
 
     // If we can't reclaim virtual memory, compression is unsupported.
@@ -6137,16 +6154,25 @@ fn compressIncremental(self: *PageList) IncrementalCompressionResult {
         }
     }
     state.next_serial = self.page_serial;
+    state.flags.live = mode == .live;
 
     // We cap the number of pages we look at to do our best to
     // time-bound the incremental compression.
-    var last: *List.Node = undefined;
+    var last: @FieldType(IncrementalCompressionState, "marker") = null;
     for (0..incremental_compression_max_inspected) |_| {
         const node = it.next() orelse break;
-        last = node;
+        // A subsequent next() can consume viewport rows without yielding a
+        // candidate, so save this node's offset before advancing again.
+        last = .{ .node = node, .end_row = history - it.remaining };
 
         // If this page is already compressed, ignore it.
         if (node.isCompressed()) continue;
+
+        // Live output may evict the oldest page within a page's worth of
+        // growth. Leave it available for reuse rather than decommitting it.
+        if (mode == .live and node == self.pages.first.? and
+            (self.limits.max(.bytes) -| self.page_size < PagePool.item_size or
+                self.limits.max(.lines) -| history < node.rows())) continue;
 
         // Compression is substantially more expensive even if it fails.
         // So we just try it.
@@ -6154,21 +6180,26 @@ fn compressIncremental(self: *PageList) IncrementalCompressionResult {
         break;
     }
 
-    // If we didn't reach our active node, then we still have work to do.
-    if (!it.done()) {
-        state.marker = .{ .node = last, .end_row = history - it.remaining };
-        return .pending;
+    const done = it.done();
+    if (!done or mode == .live) {
+        if (last) |marker| state.marker = marker;
+    }
+    if (!done) return .pending;
+
+    // Retain the frontier so live steps after completion inspect only newly
+    // cold pages. In particular, do not revisit past pages restored by readers.
+    // The first idle traversal to reach the boundary starts verification.
+    if (mode == .live) {
+        state.flags.verifying = false;
+        return .complete;
     }
 
     // We reached our active node. So we're done, except that we always
     // do one pass after the first success so we can recompress nodes that
     // were possibly decompressed (e.g. by search, inspector, whatever).
     if (!state.flags.verifying or state.flags.did_compress) {
-        const activity_serial: u48 = state.activity_serial;
-        state.* = .{
-            .flags = .{ .verifying = true },
-            .activity_serial = activity_serial,
-        };
+        state.reset();
+        state.flags.verifying = true;
         return .pending;
     }
 
@@ -9849,6 +9880,7 @@ test "PageList owns incremental compression state" {
             .verifying = true,
         },
         .activity_serial = 42,
+        .viewport_serial = 7,
         .marker = .{ .node = s.pages.first.?, .end_row = s.total_rows },
         .next_serial = 43,
     };
@@ -9856,37 +9888,37 @@ test "PageList owns incremental compression state" {
     s.page_compression = state;
     s.scroll(.top);
     try testing.expectEqual(
-        IncrementalCompressionState{ .activity_serial = 43 },
+        IncrementalCompressionState{ .activity_serial = 43, .viewport_serial = 8 },
         s.page_compression,
     );
 
-    // Every scroll restarts traversal, even if clamping leaves the viewport in
-    // the same place. Missing an eligible page is worse than a no-op pass.
+    // Idle traversal may restart even after a clamped scroll, but the
+    // renderer must not count that as movement.
     s.page_compression = state;
     s.scroll(.top);
     try testing.expectEqual(
-        IncrementalCompressionState{ .activity_serial = 43 },
+        IncrementalCompressionState{ .activity_serial = 43, .viewport_serial = 7 },
         s.page_compression,
     );
 
     s.page_compression = state;
     s.scroll(.active);
     try testing.expectEqual(
-        IncrementalCompressionState{ .activity_serial = 43 },
+        IncrementalCompressionState{ .activity_serial = 43, .viewport_serial = 8 },
         s.page_compression,
     );
 
     s.page_compression = state;
     try s.resize(.{ .cols = 80, .rows = 24 });
     try testing.expectEqual(
-        IncrementalCompressionState{ .activity_serial = 43 },
+        IncrementalCompressionState{ .activity_serial = 43, .viewport_serial = 7 },
         s.page_compression,
     );
 
     s.page_compression = state;
     s.reset();
     try testing.expectEqual(
-        IncrementalCompressionState{ .activity_serial = 42 },
+        IncrementalCompressionState{ .activity_serial = 42, .viewport_serial = 7 },
         s.page_compression,
     );
 
@@ -9896,7 +9928,7 @@ test "PageList owns incremental compression state" {
         s.compress(.full),
     );
     try testing.expectEqual(
-        IncrementalCompressionState{ .activity_serial = 42 },
+        IncrementalCompressionState{ .activity_serial = 42, .viewport_serial = 7 },
         s.page_compression,
     );
 
@@ -9985,6 +10017,66 @@ fn randomizePageForTest(page: *Page, random: std.Random) void {
         const row: *u64 = @ptrCast(page.getRow(y));
         row.* = (row.* & keep) | (random.int(u64) & ~keep);
     }
+}
+
+test "PageList live compression follows new history without recompressing restored pages" {
+    const testing = std.testing;
+    var s = try init(testing.allocator, .{ .cols = 80, .rows = 24 });
+    defer s.deinit();
+    try s.growColdPagesForTest(2);
+
+    const first = s.pages.first.?;
+    const second = first.next.?;
+    try testing.expectEqual(IncrementalCompressionResult.pending, s.compress(.live));
+    s.scroll(.active);
+    try testing.expectEqual(IncrementalCompressionResult.complete, s.compress(.live));
+    try testing.expect(first.isCompressed());
+    try testing.expect(second.isCompressed());
+
+    _ = first.page();
+    try s.growColdPagesForTest(3);
+    s.scroll(.active);
+    try testing.expectEqual(IncrementalCompressionResult.complete, s.compress(.live));
+    try testing.expect(second.next.?.isCompressed());
+    try testing.expect(!first.isCompressed());
+
+    try testing.expectEqual(IncrementalCompressionResult.complete, s.compress(.drain));
+    try testing.expect(first.isCompressed());
+}
+
+test "PageList live compression resumes past a viewport at the old history boundary" {
+    const testing = std.testing;
+    var s = try init(testing.allocator, .{ .cols = 80, .rows = 24 });
+    defer s.deinit();
+    try s.growColdPagesForTest(2);
+    try testing.expectEqual(IncrementalCompressionResult.complete, s.compress(.full));
+
+    const first = s.pages.first.?;
+    const visible = first.next.?;
+    s.scroll(.{ .row = first.rows() });
+    _ = visible.page();
+    try testing.expectEqual(IncrementalCompressionResult.complete, s.compress(.live));
+
+    try s.growColdPagesForTest(3);
+    try testing.expectEqual(IncrementalCompressionResult.complete, s.compress(.live));
+    try testing.expect(!visible.isCompressed());
+    try testing.expect(visible.next.?.isCompressed());
+}
+
+test "PageList live compression leaves the oldest page near the byte limit resident" {
+    const testing = std.testing;
+    var s = try init(testing.allocator, .{ .cols = 80, .rows = 24 });
+    defer s.deinit();
+    try s.growColdPagesForTest(2);
+    s.setMaxBytes(s.page_size);
+
+    const first = s.pages.first.?;
+    try testing.expectEqual(IncrementalCompressionResult.complete, s.compress(.live));
+    try testing.expect(!first.isCompressed());
+    try testing.expect(first.next.?.isCompressed());
+
+    try testing.expectEqual(IncrementalCompressionResult.complete, s.compress(.drain));
+    try testing.expect(first.isCompressed());
 }
 
 test "PageList incremental compression advances after failure" {

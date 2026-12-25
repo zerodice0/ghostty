@@ -396,6 +396,8 @@ fn changeConfig(self: *Thread, config: *const DerivedConfig) !void {
             config.scrollback_compression)
         {
             self.compression.activity = null;
+            self.compression.timing = .{};
+            self.compression.pending = false;
         }
     }
 
@@ -815,20 +817,63 @@ test "cursor timer runs only when blink can change the frame" {
     try testing.expect(!shouldBlink(true, true, &state.cursor, false));
 }
 
-/// Schedules incremental terminal compression after renderer activity stops.
-///
-/// This owns all renderer-specific compression state. The terminal decides
-/// when compression-relevant activity changes and performs the actual work;
-/// the renderer only provides idle scheduling and avoids waiting for the
-/// terminal lock.
+/// Schedules incremental terminal compression without waiting for the lock.
 const Compression = struct {
+    const Activity = terminalpkg.Terminal.ScrollbackCompressionActivity;
     const idle_interval = 250;
     const step_interval = 1;
+    const lock_retry_interval = 50;
 
     timer: xev.Timer,
     completion: xev.Completion = .{},
-    reset_completion: xev.Completion = .{},
-    activity: ?u64 = null,
+    activity: ?Activity = null,
+    timing: Timing = .{},
+    pending: bool = false,
+
+    const Timing = struct {
+        const ms = std.time.ns_per_ms;
+        const live_max_wait = 1000 * ms;
+        const live_min_spacing = 25 * ms;
+        const live_tail_spacing = 250 * ms;
+        const viewport_spacing = 1000 * ms;
+        const live_rest_ratio = 49;
+
+        first: ?i96 = null,
+        last: i96 = 0,
+        live_after: i96 = 0,
+        viewport_after: i96 = 0,
+        live_done: bool = false,
+
+        const Decision = union(enum) { wait: u64, idle, live };
+
+        fn noteActivity(self: *Timing, now: i96, viewport_moved: bool) void {
+            if (self.first == null) self.first = now;
+            self.last = now;
+            self.live_done = false;
+            if (viewport_moved) self.viewport_after = now + viewport_spacing;
+        }
+
+        fn decision(self: *const Timing, now: i96) Decision {
+            const first = self.first orelse return .idle;
+            const idle_at = self.last + idle_interval * ms;
+            if (now >= idle_at) return .idle;
+
+            // A burst cannot extend its initial live deadline. Viewport
+            // movement and the time spent in live steps can delay later work.
+            const live_at = @max(first + live_max_wait, self.live_after, self.viewport_after);
+            if (!self.live_done and now >= live_at) return .live;
+            const deadline = if (self.live_done) idle_at else @min(idle_at, live_at);
+            return .{ .wait = @intCast(@divTrunc(deadline - now + ms - 1, ms)) };
+        }
+
+        fn finishLive(self: *Timing, start: i96, end: i96, more: bool) void {
+            // Rest for at least 49 times the cost of the step to limit the
+            // live duty cycle to 2%. Near the tail, poll less often.
+            const spacing: i96 = if (more) live_min_spacing else live_tail_spacing;
+            self.live_after = end + @max(spacing, (end - start) * live_rest_ratio);
+            self.live_done = !more;
+        }
+    };
 
     fn init() !Compression {
         return .{ .timer = try xev.Timer.init() };
@@ -838,41 +883,52 @@ const Compression = struct {
         self.timer.deinit();
     }
 
-    /// Start or postpone compression after a renderer wake.
+    fn nowNs() i96 {
+        return std.Io.Timestamp.now(global.io(), .awake).nanoseconds;
+    }
+
+    fn observe(self: *Compression, activity: ?Activity, now: ?i96) void {
+        const current = activity orelse {
+            if (self.activity != null) self.timing = .{};
+            self.activity = null;
+            self.pending = false;
+            return;
+        };
+        const moved = if (self.activity) |previous| moved: {
+            if (current.pages == previous.pages and current.viewport == previous.viewport) return;
+            break :moved current.viewport != previous.viewport;
+        } else false;
+        self.activity = current;
+        self.pending = true;
+        self.timing.noteActivity(now orelse nowNs(), moved);
+    }
+
     fn wake(self: *Compression, thread: *Thread) void {
-        // If we have no compression then don't do anything.
         if (comptime !terminalpkg.compression_enabled) return;
         if (!thread.config.scrollback_compression) return;
 
-        // PageList activity, rather than a generic renderer wake, restarts the
-        // idle interval. In particular, the inspector wakes the renderer every
-        // frame without changing terminal contents and must not starve this
-        // timer indefinitely.
+        // Only terminal activity can change the idle deadline. Frequent
+        // inspector wakes and lock contention must not postpone an armed timer.
+        const armed = self.completion.state() == .active;
         if (thread.state.mutex.tryLock()) {
-            defer thread.state.mutex.unlock(global.io());
-            const activity = thread.state.terminal.compressionActivity();
-            if (self.activity == activity) return;
-            self.activity = activity;
-        } else if (self.completion.state() == .active) {
-            // Contention doesn't prove that compression-relevant activity
-            // changed. Keep an existing deadline so frequent inspector frames
-            // cannot postpone compression forever. The timer rechecks both the
-            // activity token and lock availability before doing any work.
-            return;
+            const activity = thread.state.terminal.scrollbackCompressionActivity();
+            thread.state.mutex.unlock(global.io());
+            self.observe(activity, null);
+            if (!self.pending or armed) return;
+        } else {
+            if (armed) return;
+            // Parsing may be active. Probe once and use this as the start of
+            // the burst if the timer subsequently sees changed activity.
+            if (self.timing.first == null) self.timing.first = nowNs();
         }
 
-        // Contention may mean parsing is active. Scheduling is a harmless
-        // false positive when no compression work is actually pending, but is
-        // necessary when no timer is already active.
         self.schedule(thread, idle_interval);
     }
 
-    /// Start the one-shot timer, or move its deadline if it is already active.
     fn schedule(self: *Compression, thread: *Thread, delay_ms: u64) void {
-        self.timer.reset(
+        self.timer.run(
             &thread.loop,
             &self.completion,
-            &self.reset_completion,
             delay_ms,
             Thread,
             thread,
@@ -907,20 +963,77 @@ const Compression = struct {
         if (!thread.config.scrollback_compression) return null;
 
         const state = thread.state;
-        if (!state.mutex.tryLock()) return idle_interval;
-        defer state.mutex.unlock(global.io());
+        const start = nowNs();
+        const work: struct { live: bool, more: bool } = work: {
+            if (!state.mutex.tryLock()) return lock_retry_interval;
+            defer state.mutex.unlock(global.io());
 
-        const activity = state.terminal.compressionActivity();
-        if (self.activity != activity) {
-            self.activity = activity;
-            return idle_interval;
+            self.observe(state.terminal.scrollbackCompressionActivity(), start);
+            if (!self.pending) {
+                self.timing.first = null;
+                return null;
+            }
+
+            break :work switch (self.timing.decision(start)) {
+                .wait => |delay| return delay,
+                .idle => .{
+                    .live = false,
+                    .more = state.terminal.compress(.incremental) == .pending,
+                },
+                .live => .{
+                    .live = true,
+                    .more = state.terminal.compressLiveScrollback(),
+                },
+            };
+        };
+
+        if (!work.live) {
+            self.timing.first = null;
+            self.pending = work.more;
+            return if (work.more) step_interval else null;
         }
 
-        return switch (state.terminal.compress(.incremental)) {
-            .pending => step_interval,
-            .unsupported,
-            .complete,
-            => null,
+        const end = nowNs();
+        self.timing.finishLive(start, end, work.more);
+        return switch (self.timing.decision(end)) {
+            .wait => |delay| delay,
+            .idle => step_interval,
+            .live => unreachable,
         };
     }
 };
+
+test "renderer compression timing bounds continuous output and resumes idle steps" {
+    const testing = std.testing;
+    const Timing = Compression.Timing;
+    const ms = Timing.ms;
+    var timing: Timing = .{};
+
+    timing.noteActivity(0, false);
+    for (1..20) |tick| timing.noteActivity(@as(i96, @intCast(tick)) * 50 * ms, false);
+    try testing.expectEqual(Timing.Decision{ .wait = 50 }, timing.decision(950 * ms));
+    try testing.expectEqual(@as(Timing.Decision, .live), timing.decision(1000 * ms));
+
+    timing.finishLive(1000 * ms, 1002 * ms, true);
+    timing.noteActivity(1050 * ms, false);
+    try testing.expectEqual(Timing.Decision{ .wait = 50 }, timing.decision(1050 * ms));
+    try testing.expectEqual(@as(Timing.Decision, .live), timing.decision(1100 * ms));
+
+    timing.finishLive(1100 * ms, 1101 * ms, false);
+    try testing.expectEqual(Timing.Decision{ .wait = 199 }, timing.decision(1101 * ms));
+    try testing.expectEqual(@as(Timing.Decision, .idle), timing.decision(1300 * ms));
+}
+
+test "renderer compression timing delays live work after viewport movement only" {
+    const testing = std.testing;
+    const Timing = Compression.Timing;
+    const ms = Timing.ms;
+    var timing: Timing = .{};
+    timing.noteActivity(0, false);
+    timing.noteActivity(950 * ms, true);
+
+    try testing.expectEqual(Timing.Decision{ .wait = 200 }, timing.decision(1000 * ms));
+    try testing.expectEqual(@as(Timing.Decision, .idle), timing.decision(1200 * ms));
+    for (12..20) |tick| timing.noteActivity(@as(i96, @intCast(tick)) * 100 * ms, false);
+    try testing.expectEqual(@as(Timing.Decision, .live), timing.decision(1950 * ms));
+}
