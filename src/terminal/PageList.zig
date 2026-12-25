@@ -6195,7 +6195,8 @@ fn compressFull(self: *PageList) void {
 ///
 /// Compression is opportunistic: every failure leaves the page resident and
 /// usable. Candidate selection and retry policy belong to `compress`; this
-/// primitive only performs one state transition.
+/// primitive only performs one state transition. The caller must have
+/// exclusive access to the page because compression shuffles cells in place.
 fn compressPage(self: *PageList, node: *List.Node) bool {
     // Recompression requires first restoring the raw page and is a policy
     // decision, so this primitive only accepts resident nodes.
@@ -6214,12 +6215,11 @@ fn compressPage(self: *PageList, node: *List.Node) bool {
         };
     if (required == 0) return false;
 
-    // Build the compressed candidate without changing the node. This scope is
-    // intentional: its defer releases the borrowed or temporary scratch before
-    // we attempt to discard the source mapping below. Only the candidate's
-    // exact-sized encoded allocation survives the scope.
+    // Build the candidate without publishing it. On success the backing
+    // memory stays shuffled until we discard it or abandon the candidate.
+    // Release the temporary output buffer before attempting reclamation.
     const candidate = candidate: {
-        var scratch = CompressionScratch.init(
+        var output = CompressionScratch.init(
             &self.pool,
             required,
             page.memory.len,
@@ -6227,17 +6227,14 @@ fn compressPage(self: *PageList, node: *List.Node) bool {
             error.OutOfMemory => return false,
         };
 
-        // The encoder writes at most `required` bytes and reports exactly
-        // how many on success. Track that so returning the scratch only
-        // clears the prefix it dirtied instead of the whole item.
+        // The encoder only dirties a prefix and reports its size on success.
         var dirty_len: usize = required;
-        defer scratch.deinit(&self.pool, dirty_len);
-
+        defer output.deinit(&self.pool, dirty_len);
         var table: compression.lz4.HashTable = undefined;
         const result = compression.Page.init(
             self.pool.alloc,
             page,
-            scratch.bytes()[0..required],
+            output.bytes()[0..required],
             &table,
         ) catch |err| switch (err) {
             error.OutOfMemory,
@@ -6249,13 +6246,13 @@ fn compressPage(self: *PageList, node: *List.Node) bool {
         break :candidate result;
     };
 
-    // Null means compression crossed the break-even point. The node and its
-    // resident mapping are still untouched in this case.
+    // Null means compression crossed the break-even point and restored cell
+    // order, leaving the resident node unchanged.
     var compressed = candidate orelse return false;
 
     // Strict decommit is the final fallible step. It either discards the whole
-    // raw mapping or leaves it untouched, so failure can safely free the
-    // candidate and preserve the resident node exactly as it was.
+    // shuffled mapping or leaves its bytes intact for `abandon` to undo the
+    // permutation.
     const decommit_allowed: bool = allowed: {
         compressPage_tw.check(.decommit) catch |err| switch (err) {
             error.DecommitFailed => break :allowed false,
@@ -6267,7 +6264,7 @@ fn compressPage(self: *PageList, node: *List.Node) bool {
         compressed.page.memory,
         compressed.page.memory.len,
     )) {
-        compressed.deinit();
+        compressed.abandon();
         return false;
     }
 
@@ -9977,6 +9974,19 @@ test "PageList incremental compression bounds inspected pages" {
     );
 }
 
+/// Fill a page with incompressible data which still has readable rows. Only
+/// the cell offset and semantic prompt of each row restrict its value.
+fn randomizePageForTest(page: *Page, random: std.Random) void {
+    const rows = page.size.rows;
+    random.bytes(page.memory[@as(usize, rows) * @sizeOf(pagepkg.Row) ..]);
+    const keep = @as(u64, std.math.maxInt(size.OffsetInt)) |
+        @as(u64, 0b11) << @bitOffsetOf(pagepkg.Row, "semantic_prompt");
+    for (0..rows) |y| {
+        const row: *u64 = @ptrCast(page.getRow(y));
+        row.* = (row.* & keep) | (random.int(u64) & ~keep);
+    }
+}
+
 test "PageList incremental compression advances after failure" {
     const testing = std.testing;
 
@@ -9987,7 +9997,7 @@ test "PageList incremental compression advances after failure" {
     const first = s.pages.first.?;
     const second = first.next.?;
     var prng = std.Random.DefaultPrng.init(0x494E_4352_5041_5353);
-    prng.random().bytes(first.page().memory);
+    randomizePageForTest(first.page(), prng.random());
 
     const failed = s.compress(.incremental);
     try testing.expectEqual(IncrementalCompressionResult.pending, failed);
@@ -11059,7 +11069,7 @@ test "PageList cold compression continues after an incompressible page" {
     const first = s.pages.first.?;
     const second = first.next.?;
     var prng = std.Random.DefaultPrng.init(0x434F_4C44_5041_4745);
-    prng.random().bytes(first.page().memory);
+    randomizePageForTest(first.page(), prng.random());
 
     const page_size = s.page_size;
     _ = s.compress(.full);
@@ -11180,13 +11190,45 @@ test "PageList compression leaves incompressible pages resident" {
     defer alloc.free(original);
     defer @memcpy(node.page().memory, original);
 
+    const page = node.page();
     var prng = std.Random.DefaultPrng.init(0x5041_4745_4C49_5354);
-    prng.random().bytes(node.page().memory);
+    // Keep the live row headers valid for the pre-compression summary.
+    prng.random().bytes(page.memory[@as(usize, page.size.rows) * @sizeOf(pagepkg.Row) ..]);
+    const expected = try alloc.dupe(u8, page.memory);
+    defer alloc.free(expected);
+    if (std.valgrind.runningOnValgrind() > 0)
+        std.valgrind.memcheck.makeMemDefined(expected);
     const page_size = s.page_size;
 
     try testing.expect(!s.compressPage(node));
     try testing.expect(!node.isCompressed());
     try testing.expectEqual(page_size, s.page_size);
+    try testing.expectEqualSlices(u8, expected, node.page().memory);
+}
+
+test "PageList compression restores resident bytes after strict decommit failure" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const tw = compressPage_tw;
+    defer tw.end(.reset) catch unreachable;
+
+    var s = try init(alloc, .{ .cols = 80, .rows = 24 });
+    defer s.deinit();
+    const node = s.pages.first.?;
+    const page = node.page();
+    page.getRowAndCell(7, 3).cell.* = .init('X');
+    const expected = try alloc.dupe(u8, page.memory);
+    defer alloc.free(expected);
+    if (std.valgrind.runningOnValgrind() > 0)
+        std.valgrind.memcheck.makeMemDefined(expected);
+
+    tw.errorAlways(.decommit, error.DecommitFailed);
+    try testing.expect(!s.compressPage(node));
+    try testing.expect(!node.isCompressed());
+    try testing.expectEqualSlices(u8, expected, node.page().memory);
+
+    try tw.end(.reset);
+    try testing.expect(s.compressPage(node));
 }
 
 test "PageList reset discards malformed compressed data" {

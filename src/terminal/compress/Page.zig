@@ -16,16 +16,17 @@
 //!
 //! The intended state transition is:
 //!
-//! 1. Create this value while the source page is resident.
+//! 1. Create this value while the source page is exclusively accessible and
+//!    resident. This leaves the source mapping in plane order.
 //! 2. Ask the OS to decommit the source page's memory.
 //! 3. Replace the PageList node's resident state with this value.
 //! 4. To restore, recommit the retained range and call `restore`.
 //! 5. After committing the resident state, call `deinit` to free the encoded
 //!    bytes and optional search filter.
 //!
-//! If decommit is unavailable or fails, the caller should deinitialize the
-//! compressed candidate and leave the source page resident. This type does not
-//! perform any virtual-memory operations itself.
+//! If decommit is unavailable or fails, the caller must abandon the compressed
+//! candidate, restoring cell order before making the resident page accessible
+//! again. This type does not perform any virtual-memory operations itself.
 //!
 //! The planned native implementation uses `MADV_DONTNEED` on Linux and pairs
 //! `MADV_FREE_REUSABLE` with `MADV_FREE_REUSE` on Darwin. Targets without a
@@ -40,6 +41,11 @@ const pagepkg = @import("../page.zig");
 const Cell = pagepkg.Cell;
 const TerminalPage = pagepkg.Page;
 const lz4 = @import("lz4.zig");
+const planes = @import("planes.zig");
+
+comptime {
+    assert(@sizeOf(Cell) == planes.cell_bytes);
+}
 
 /// Complete page metadata together with the retained resident mapping.
 ///
@@ -48,7 +54,7 @@ const lz4 = @import("lz4.zig");
 /// successfully decoded the page.
 page: TerminalPage,
 
-/// Exact raw LZ4 block for `page.memory`.
+/// Exact raw LZ4 block for `page.memory` with the cell bytes shuffled.
 encoded: []u8,
 
 /// Optional bitmap built on demand from a reverse search's formatted text.
@@ -87,7 +93,7 @@ pub const Summary = packed struct(u8) {
 
     fn init(page: *const TerminalPage) Summary {
         var result: Summary = .{
-            .last_row_wrapped = page.getRow(page.size.rows - 1).wrap,
+            .last_row_wrapped = page.size.rows > 0 and page.getRow(page.size.rows - 1).wrap,
             .has_prompt = false,
             .output_only = true,
             .has_ink = false,
@@ -320,13 +326,26 @@ pub fn requiredScratch(raw_len: usize) lz4.CompressError!usize {
     return maxPayloadBytes(raw_len);
 }
 
-/// Create a compressed representation of `source`.
+pub const CellRegion = planes.Region;
+
+fn cellRegion(page: *const TerminalPage) CellRegion {
+    return .{
+        .start = page.cells.offset,
+        // Capacity, not live dimensions: even unused cells are part of the
+        // snapshot. Row headers may be reordered without moving any cells.
+        .len = @as(usize, page.capacity.cols) * @as(usize, page.capacity.rows) * @sizeOf(Cell),
+    };
+}
+
+/// Create a compressed candidate while holding exclusive access to `source`.
 ///
-/// `source` is not modified and continues to own its backing allocation. The
-/// scratch buffer must be at least `requiredScratch(source.memory.len)` bytes.
-/// It must not overlap the source memory. On success, the returned value aliases
-/// the source's resident mapping and owns only its exact-sized encoded block.
-/// The allocator must remain valid until `deinit` is called.
+/// The output scratch must be at least `requiredScratch(source.memory.len)`
+/// bytes and must not overlap the backing memory. `source` keeps ownership
+/// of that mapping. On success its cells remain in plane order: the caller
+/// must publish the compressed state (normally after decommitting the mapping)
+/// or call `abandon` before the page can be accessed again. On null or error
+/// the original contents are restored before returning. The allocator that
+/// owns the encoded block must outlive the candidate.
 ///
 /// Returns null if retaining the compressed representation would not use less
 /// memory than the resident representation. An `OutputTooSmall` result from
@@ -336,7 +355,7 @@ pub fn requiredScratch(raw_len: usize) lz4.CompressError!usize {
 /// retained virtual address range.
 pub fn init(
     alloc: Allocator,
-    source: *const TerminalPage,
+    source: *TerminalPage,
     scratch: []u8,
     table: *lz4.HashTable,
 ) (Allocator.Error || lz4.CompressError)!?Page {
@@ -353,30 +372,56 @@ pub fn init(
     if (std.valgrind.runningOnValgrind() > 0)
         std.valgrind.memcheck.makeMemDefined(source.memory);
 
-    const encoded_len = lz4.compress(
-        source.memory,
-        scratch[0..required],
-        table,
-    ) catch |err| switch (err) {
-        // The scratch limit is the largest representation worth retaining.
-        // Running out of room therefore means compression cannot save memory,
-        // rather than that the caller failed to provide the documented size.
-        error.OutputTooSmall => return null,
-        error.InputTooLarge => return err,
-    };
+    const summary: Summary = .init(source);
+    const cells = cellRegion(source);
+    cells.shuffle(source.memory);
+    var keep_shuffled = false;
+    defer if (!keep_shuffled) cells.unshuffle(source.memory);
 
-    // requiredScratch already accounts for the representation structs. The
-    // retained virtual range contributes no resident bytes after PageList
-    // decommits it.
-    assert(@sizeOf(Page) + encoded_len <
+    const encoded = try encodeMemory(source.memory, scratch[0..required], table) orelse return null;
+    assert(@sizeOf(Page) + encoded.len <
         @sizeOf(TerminalPage) + source.memory.len);
+    const owned = try alloc.dupe(u8, encoded);
+    keep_shuffled = true;
 
     return .{
         .page = source.*,
-        .encoded = try alloc.dupe(u8, scratch[0..encoded_len]),
-        .summary = .init(source),
+        .encoded = owned,
+        .summary = summary,
         .alloc = alloc,
     };
+}
+
+/// Encode memory whose cells are already in plane order. The caller must
+/// size the scratch to the profitability limit returned by `requiredScratch`.
+/// A useful result borrows that scratch.
+pub fn encodeMemory(
+    memory: []const u8,
+    scratch: []u8,
+    table: *lz4.HashTable,
+) lz4.CompressError!?[]const u8 {
+    const encoded_len = lz4.compress(memory, scratch, table) catch |err| switch (err) {
+        // The buffer meets the caller contract; a larger encoding would not
+        // save memory compared with retaining the resident representation.
+        error.OutputTooSmall => return null,
+        error.InputTooLarge => return err,
+    };
+    return scratch[0..encoded_len];
+}
+
+/// Decode to an exact-size buffer, then restore cell order. The caller
+/// supplies the cell region in that buffer from the retained page layout;
+/// encoded bytes never control the shuffle bounds.
+pub fn decodeMemory(encoded: []const u8, memory: []u8, cells: CellRegion) lz4.DecompressError!void {
+    _ = try lz4.decompress(encoded, memory);
+    cells.unshuffle(memory);
+}
+
+/// Reject a candidate from `init` while its mapping still contains the
+/// shuffled bytes. Restore cell order without decoding or allocating.
+pub fn abandon(self: *Page) void {
+    cellRegion(&self.page).unshuffle(self.page.memory);
+    self.deinit();
 }
 
 /// Free the encoded block and its optional search filter.
@@ -391,24 +436,24 @@ pub fn deinit(self: *Page) void {
 
 /// Restore the embedded terminal page into its retained resident mapping.
 ///
-/// The caller must recommit `page.memory` before calling this on platforms
-/// which require an explicit recommit operation. The compressed value remains
-/// valid whether decoding succeeds or fails, allowing the caller to retry or
-/// discard it. On success the returned page aliases the same resident mapping;
-/// it does not own a new allocation.
+/// The caller needs exclusive access to `page.memory` and must recommit it
+/// first on platforms that require explicit recommit. The compressed value
+/// remains valid whether decoding succeeds or fails, allowing the caller to
+/// retry or discard it. On success the returned page aliases the same
+/// resident mapping; it does not own a new allocation.
 pub fn restore(self: *const Page) lz4.DecompressError!TerminalPage {
     const result = self.page;
-    _ = try lz4.decompress(self.encoded, result.memory);
+    try decodeMemory(self.encoded, result.memory, cellRegion(&result));
     return result;
 }
 
 /// Clone this page into caller-owned memory without restoring its mapping.
 ///
 /// `memory` must be at least as large as the retained page mapping. Decoding
-/// writes only to that buffer, so both the discarded contents of `page.memory`
-/// and this value's encoded representation remain unchanged. The returned Page
-/// borrows `memory`; the caller must keep it alive for the Page's lifetime and
-/// release it directly rather than calling `TerminalPage.deinit`.
+/// writes only to that buffer. Callers with separate buffers can clone
+/// concurrently as long as the encoded data remains alive and immutable.
+/// The returned Page borrows `memory`; the caller must keep it alive for the
+/// Page's lifetime and release it directly rather than calling `TerminalPage.deinit`.
 pub fn cloneBuf(
     self: *const Page,
     memory: []align(std.heap.page_size_min) u8,
@@ -419,7 +464,7 @@ pub fn cloneBuf(
     // be copied verbatim when paired with an equally laid-out mapping.
     var result = self.page;
     result.memory = memory[0..self.page.memory.len];
-    _ = try lz4.decompress(self.encoded, result.memory);
+    try decodeMemory(self.encoded, result.memory, cellRegion(&result));
     return result;
 }
 
@@ -466,11 +511,8 @@ test "compressed Page retained mapping round trip" {
     const memory_ptr = resident.memory.ptr;
     const memory_len = resident.memory.len;
 
-    const scratch = try testing.allocator.alloc(
-        u8,
-        try requiredScratch(resident.memory.len),
-    );
-    defer testing.allocator.free(scratch);
+    const scratch = try std.testing.allocator.alloc(u8, try requiredScratch(resident.memory.len));
+    defer std.testing.allocator.free(scratch);
     var table: lz4.HashTable = undefined;
     var compressed = (try Page.init(
         testing.allocator,
@@ -559,14 +601,14 @@ test "compressed Page requires the maximum useful scratch" {
     );
     try testing.expect(required < try lz4.compressBound(resident.memory.len));
 
-    const scratch = try testing.allocator.alloc(u8, required - 1);
-    defer testing.allocator.free(scratch);
+    const scratch = try std.testing.allocator.alloc(u8, try requiredScratch(resident.memory.len));
+    defer std.testing.allocator.free(scratch);
     var table: lz4.HashTable = undefined;
 
     try testing.expectError(error.OutputTooSmall, Page.init(
         testing.allocator,
         &resident,
-        scratch,
+        scratch[0 .. required - 1],
         &table,
     ));
     try testing.expectEqualSlices(u8, expected, resident.memory);
@@ -586,14 +628,17 @@ test "compressed Page rejects a representation without savings" {
     });
     defer resident.deinit();
 
+    // Summary reads the live row headers before compression, including the
+    // cell offsets. The rest of this fixture is opaque incompressible data.
     var prng = std.Random.DefaultPrng.init(0x4C5A_3402);
-    prng.random().bytes(resident.memory);
+    prng.random().bytes(resident.memory[@as(usize, resident.size.rows) * @sizeOf(pagepkg.Row) ..]);
+    const expected = try testing.allocator.dupe(u8, resident.memory);
+    defer testing.allocator.free(expected);
+    if (std.valgrind.runningOnValgrind() > 0)
+        std.valgrind.memcheck.makeMemDefined(expected);
 
-    const scratch = try testing.allocator.alloc(
-        u8,
-        try requiredScratch(resident.memory.len),
-    );
-    defer testing.allocator.free(scratch);
+    const scratch = try std.testing.allocator.alloc(u8, try requiredScratch(resident.memory.len));
+    defer std.testing.allocator.free(scratch);
     var table: lz4.HashTable = undefined;
     var failing = testing.FailingAllocator.init(testing.allocator, .{
         .fail_index = 0,
@@ -606,6 +651,29 @@ test "compressed Page rejects a representation without savings" {
         &table,
     )) == null);
     try testing.expect(!failing.has_induced_failure);
+    try testing.expectEqualSlices(u8, expected, resident.memory);
+}
+
+test "compressed Page rolls back cells when its encoded allocation fails" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var resident: TerminalPage = try .init(.{ .cols = 23, .rows = 47 });
+    defer resident.deinit();
+
+    // Put distinct bytes in both a full plane block and the partial tail.
+    resident.getRowAndCell(0, 0).cell.* = .init('A');
+    resident.getRowAndCell(22, 46).cell.* = .init(0xC9);
+    const expected = try alloc.dupe(u8, resident.memory);
+    defer alloc.free(expected);
+    if (std.valgrind.runningOnValgrind() > 0)
+        std.valgrind.memcheck.makeMemDefined(expected);
+    const scratch = try alloc.alloc(u8, try requiredScratch(resident.memory.len));
+    defer alloc.free(scratch);
+    var table: lz4.HashTable = undefined;
+    var failing: testing.FailingAllocator = .init(alloc, .{ .fail_index = 0 });
+
+    try testing.expectError(error.OutOfMemory, Page.init(failing.allocator(), &resident, scratch, &table));
+    try testing.expectEqualSlices(u8, expected, resident.memory);
 }
 
 test "compressed Page can retry after malformed encoded data" {
@@ -616,11 +684,8 @@ test "compressed Page can retry after malformed encoded data" {
     const expected = try testing.allocator.dupe(u8, resident.memory);
     defer testing.allocator.free(expected);
 
-    const scratch = try testing.allocator.alloc(
-        u8,
-        try requiredScratch(resident.memory.len),
-    );
-    defer testing.allocator.free(scratch);
+    const scratch = try std.testing.allocator.alloc(u8, try requiredScratch(resident.memory.len));
+    defer std.testing.allocator.free(scratch);
     var table: lz4.HashTable = undefined;
     var compressed = (try Page.init(
         testing.allocator,
@@ -656,6 +721,85 @@ test "compressed Page can retry after malformed encoded data" {
     @memset(resident.memory, 0);
     const restored = try compressed.restore();
     try testing.expectEqualSlices(u8, expected, restored.memory);
+}
+
+test "compressed Page empty size and single-cell capacity round trip" {
+    const testing = std.testing;
+    var resident: TerminalPage = try .init(.{ .cols = 1, .rows = 1 });
+    defer resident.deinit();
+    resident.getRow(0).wrap = true;
+    resident.size.rows = 0;
+
+    const scratch = try std.testing.allocator.alloc(u8, try requiredScratch(resident.memory.len));
+    defer std.testing.allocator.free(scratch);
+    var table: lz4.HashTable = undefined;
+    var compressed = (try Page.init(testing.allocator, &resident, scratch, &table)).?;
+    defer compressed.deinit();
+
+    const expected = try testing.allocator.dupe(u8, resident.memory);
+    defer testing.allocator.free(expected);
+    @memset(resident.memory, 0);
+    const restored = try compressed.restore();
+    try testing.expectEqual(@as(usize, 0), restored.size.rows);
+    try testing.expectEqual(Summary{
+        .last_row_wrapped = false,
+        .has_prompt = false,
+        .output_only = true,
+        .has_ink = false,
+    }, compressed.summary);
+    try testing.expectEqualSlices(u8, expected, restored.memory);
+}
+
+test "compressed Page planes reject wrong sizes and bound corrupted decodes" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(0xCE11_4C5A);
+    const random = prng.random();
+
+    // Multiple plane blocks and a partial last one, with opaque bytes on
+    // either side. The output has independent guard bytes for all decodes.
+    const cells: CellRegion = .{ .start = 41, .len = 2151 * planes.cell_bytes };
+    const raw_len = cells.start + cells.len + 37;
+    const raw = try alloc.alloc(u8, raw_len);
+    defer alloc.free(raw);
+    @memset(raw, 0);
+    random.bytes(raw[0..cells.start]);
+    random.bytes(raw[cells.start + cells.len ..]);
+    for (0..cells.len / planes.cell_bytes) |i| {
+        const offset = cells.start + i * planes.cell_bytes;
+        raw[offset] = random.int(u8);
+        raw[offset + 1] = random.int(u2);
+    }
+    const encoded_buffer = try alloc.alloc(u8, try requiredScratch(raw_len));
+    defer alloc.free(encoded_buffer);
+    const transform = try alloc.alloc(u8, raw_len);
+    defer alloc.free(transform);
+    @memcpy(transform, raw);
+    cells.shuffle(transform);
+    const guarded = try alloc.alloc(u8, raw_len + 4);
+    defer alloc.free(guarded);
+    @memset(guarded, 0xA5);
+    const output = guarded[2..][0..raw_len];
+
+    var table: lz4.HashTable = undefined;
+    const encoded = (try encodeMemory(transform, encoded_buffer, &table)).?;
+    try decodeMemory(encoded, output, cells);
+    try testing.expectEqualSlices(u8, raw, output);
+    try testing.expectError(error.OutputTooSmall, decodeMemory(encoded, output[0 .. raw_len - 1], cells));
+    try testing.expectError(error.OutputSizeMismatch, decodeMemory(encoded, guarded[2..][0 .. raw_len + 1], cells));
+    @memset(guarded[raw_len + 2 ..], 0xA5);
+
+    const mutated = try alloc.dupe(u8, encoded);
+    defer alloc.free(mutated);
+    for (0..48) |_| {
+        const at = random.uintLessThan(usize, encoded.len);
+        mutated[at] ^= @as(u8, 1) << random.int(u3);
+        const len = if (random.boolean()) mutated.len else random.uintAtMost(usize, mutated.len);
+        decodeMemory(mutated[0..len], output, cells) catch {};
+        mutated[at] = encoded[at];
+        try testing.expectEqualSlices(u8, &.{ 0xA5, 0xA5 }, guarded[0..2]);
+        try testing.expectEqualSlices(u8, &.{ 0xA5, 0xA5 }, guarded[raw_len + 2 ..]);
+    }
 }
 
 test "compressed Page summary" {
@@ -714,13 +858,13 @@ test "compressed page retains only its encoding until searched" {
     const alloc = testing.allocator;
     var resident: TerminalPage = try .init(.{ .cols = 20, .rows = 10 });
     defer resident.deinit();
-    const scratch = try alloc.alloc(u8, try requiredScratch(resident.memory.len));
-    defer alloc.free(scratch);
+    const scratch = try std.testing.allocator.alloc(u8, try requiredScratch(resident.memory.len));
+    defer std.testing.allocator.free(scratch);
     var table: lz4.HashTable = undefined;
     var failing: testing.FailingAllocator = .init(alloc, .{ .fail_index = 1 });
 
     var compressed = (try Page.init(failing.allocator(), &resident, scratch, &table)).?;
-    defer compressed.deinit();
+    defer compressed.abandon();
     try testing.expectEqual(compressed.encoded.len, failing.allocated_bytes);
     try testing.expectEqual(@as(usize, 0), compressed.searchFilter().len);
     try testing.expect(!failing.has_induced_failure);

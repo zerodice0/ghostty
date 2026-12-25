@@ -1,11 +1,5 @@
-//! Benchmarks raw LZ4 compression and decompression on page-sized byte
-//! buffers.
-//!
-//! This benchmark is intentionally independent of terminal page ownership and
-//! lifecycle. It treats its input as opaque bytes and calls only the standalone
-//! LZ4 block codec. In particular, it does not compress pages owned by a live
-//! terminal or measure the scheduling and state transitions used by automatic
-//! scrollback compression.
+//! Benchmarks the page byte transform and LZ4 codec independently of terminal
+//! page ownership, scheduling, and virtual memory operations.
 //!
 //! ## Input
 //!
@@ -18,27 +12,32 @@
 //! it includes cells, rows, styles, graphemes, hyperlinks, allocator metadata,
 //! and unused capacity exactly as the codec would see them. Keep such corpora
 //! outside the repository and reuse the same file when comparing branches.
-//! Arbitrary files are accepted too, but their compression ratios should not be
-//! interpreted as terminal scrollback ratios.
+//! Use `--cols` for the cell layout of a standard scrollback page at that
+//! width. For another capacity, supply both `--cols` and `--rows` (allocated
+//! dimensions, not visible dimensions) and its exact `--page-size`. Chunk
+//! boundaries must be exact, and all pages in a dump must share that layout.
+//! Without `--cols`, the benchmark uses raw LZ4 so arbitrary files and
+//! comparisons against the unshuffled baseline remain possible.
 //!
 //! ## Modes
 //!
 //! * `noop` walks the input chunks without invoking the codec. This measures the
 //!   benchmark loop's minimum overhead.
-//! * `compress` compresses every input chunk into a reusable output buffer.
-//! * `store` additionally copies each useful result into an exact-sized
-//!   allocation. It retains the most recent `--retained-pages` blocks so that
-//!   allocation, eviction, and allocator reuse resemble bounded scrollback.
-//! * `decompress` prepares compressed blocks during setup, then decompresses
-//!   every block into a reusable output buffer.
-//! * `report` compresses each chunk once and prints raw and encoded sizes. It is
-//!   for inspecting ratios, not timing comparisons.
+//! * `compress` compresses every chunk into a compression-bound buffer.
+//! * `store` retains useful blocks at their exact encoded sizes in a ring.
+//! * `decompress` prepares useful blocks during setup, then decodes and
+//!   restores cell order into a reusable output buffer.
+//! * `report` prints retained payload sizes (raw for pages that do not meet
+//!   the storage break-even limit). It is for ratios, not timing comparisons.
 //!
 //! Dataset loading, output allocation, and preparation of blocks for
 //! decompression happen in `setup` and are outside `Benchmark`'s timed region.
 //! The `compress` and `decompress` steps perform no allocation. `store`
 //! deliberately performs encoded-block allocations and frees inside the timed
 //! step; only its reusable workspace and ring metadata are prepared in setup.
+//! With `--cols`, the encoding passes include copying the dump chunk into a
+//! reusable buffer to preserve the corpus between passes. Use
+//! `+scrollback-compression` to time in-place compression of live pages.
 //! `hyperfine` still measures full process lifetime, so use `--loops` to
 //! amortize setup and teardown when comparing small corpora.
 //!
@@ -50,13 +49,13 @@
 //!
 //! Inspect the compression ratio of a page corpus:
 //!
-//!     ghostty-bench +page-compression --mode=report --data=/tmp/pages.raw
+//!     ghostty-bench +page-compression --mode=report --cols=80 --data=pages.raw
 //!
 //! Measure the cost of exact encoded storage relative to the codec alone:
 //!
 //!     hyperfine --warmup 3 \
-//!       'ghostty-bench +page-compression --mode=compress --loops=100 --data=/tmp/pages.raw' \
-//!       'ghostty-bench +page-compression --mode=store --loops=100 --data=/tmp/pages.raw'
+//!       'ghostty-bench +page-compression --mode=compress --cols=80 --loops=100 --data=pages.raw' \
+//!       'ghostty-bench +page-compression --mode=store --cols=80 --loops=100 --data=pages.raw'
 const PageCompression = @This();
 
 const std = @import("std");
@@ -67,6 +66,7 @@ const options = @import("options.zig");
 const compress = @import("../terminal/compress.zig");
 const CompressedPage = compress.Page;
 const lz4 = compress.lz4;
+const pagepkg = @import("../terminal/page.zig");
 const compat_file = @import("../lib/compat/file.zig");
 const global = @import("../global.zig");
 
@@ -91,9 +91,14 @@ encoded: std.ArrayList(Encoded) = .empty,
 stored: []?[]u8 = &.{},
 stored_next: usize = 0,
 
-/// Reused by compression and report modes. Its length is the compression
-/// bound of the largest input chunk.
+/// Reused by all encoding passes.
 compression_output: []u8 = &.{},
+
+/// Private working copy of a dump chunk when shuffling is needed.
+compression_input: []u8 = &.{},
+
+/// The cell region shared by all chunks of a page dump.
+cells: CompressedPage.CellRegion = .{},
 
 /// Reused by decompression mode. Its length is at least one input chunk.
 decompression_output: []u8 = &.{},
@@ -115,6 +120,12 @@ pub const Options = struct {
     /// Number of bytes treated as one independent LZ4 block. Real page dumps
     /// should use the exact backing-memory size of the pages being measured.
     @"page-size": usize = 400 * 1024,
+
+    /// Column capacity of the pages in the dump. Omit for raw LZ4.
+    cols: ?u16 = null,
+
+    /// Row capacity, when different from a standard scrollback page.
+    rows: ?u16 = null,
 
     /// Number of exact encoded allocations retained by `store` mode before
     /// the oldest allocation is freed and replaced. The default approximates
@@ -215,25 +226,58 @@ fn setupData(self: *PageCompression) !void {
     defer data_file.close(global.io());
 
     self.data = try compat_file.readToEndAlloc(data_file, self.alloc, max_data_size);
-    errdefer {
-        self.alloc.free(self.data);
-        self.data = &.{};
-    }
-    if (self.data.len == 0) return;
-    if (self.opts.mode == .noop) return;
+    errdefer self.clearPreparedData();
+    if (self.data.len == 0 or self.opts.mode == .noop) return;
 
+    self.cells = try self.cellRegion();
     const largest_page = @min(self.opts.@"page-size", self.data.len);
-    self.compression_output = try self.alloc.alloc(
-        u8,
-        try lz4.compressBound(largest_page),
-    );
-    errdefer {
-        self.alloc.free(self.compression_output);
-        self.compression_output = &.{};
-    }
+    self.compression_output = try self.alloc.alloc(u8, switch (self.opts.mode) {
+        .noop => unreachable,
+        .compress => try lz4.compressBound(largest_page),
+        .store, .decompress, .report => try CompressedPage.requiredScratch(largest_page),
+    });
+    if (self.cells.needsShuffle())
+        self.compression_input = try self.alloc.alloc(u8, largest_page);
 
     if (self.opts.mode == .store) try self.prepareStored();
     if (self.opts.mode == .decompress) try self.prepareEncoded();
+}
+
+fn cellRegion(self: *const PageCompression) !CompressedPage.CellRegion {
+    const cols = self.opts.cols orelse {
+        if (self.opts.rows != null) return error.InvalidCellCapacity;
+        return .{};
+    };
+    if (cols == 0) return error.InvalidCellCapacity;
+    const page_size = self.opts.@"page-size";
+    if (self.data.len % page_size != 0) return error.IncompletePage;
+
+    const cap: pagepkg.Capacity = if (self.opts.rows) |rows| .{
+        .cols = cols,
+        .rows = rows,
+    } else try pagepkg.std_capacity.adjust(.{ .cols = cols });
+
+    if (cap.rows == 0 or @as(u64, cols) * cap.rows * @sizeOf(pagepkg.Cell) > page_size)
+        return error.InvalidCellCapacity;
+    const layout = pagepkg.Page.layout(cap);
+    if (layout.cells_start + layout.cells_size > page_size)
+        return error.InvalidCellCapacity;
+    return .{ .start = layout.cells_start, .len = layout.cells_size };
+}
+
+fn prepareInput(self: *PageCompression, page: []const u8) []const u8 {
+    if (!self.cells.needsShuffle()) return page;
+    const input = self.compression_input[0..page.len];
+    @memcpy(input, page);
+    self.cells.shuffle(input);
+    return input;
+}
+
+fn encodeStored(self: *PageCompression, page: []const u8) lz4.CompressError!?[]const u8 {
+    const required = try CompressedPage.requiredScratch(page.len);
+    if (required == 0) return null;
+    const input = self.prepareInput(page);
+    return CompressedPage.encodeMemory(input, self.compression_output[0..required], &self.table);
 }
 
 /// Allocate only the ring metadata for `store` mode. The encoded blocks which
@@ -244,44 +288,25 @@ fn prepareStored(self: *PageCompression) !void {
     self.stored_next = 0;
 }
 
-/// Precompress every input page and verify one decode before benchmarking.
-/// This catches corpus or codec problems before the timer starts.
+/// Precompress useful pages and verify a restore of each one before timing.
 fn prepareEncoded(self: *PageCompression) !void {
     self.decompression_output = try self.alloc.alloc(
         u8,
         @min(self.opts.@"page-size", self.data.len),
     );
-    errdefer {
-        self.alloc.free(self.decompression_output);
-        self.decompression_output = &.{};
-    }
 
     var it = self.pages();
     while (it.next()) |page| {
-        const encoded_len = try lz4.compress(
-            page,
-            self.compression_output,
-            &self.table,
-        );
-        const encoded = try self.alloc.dupe(
-            u8,
-            self.compression_output[0..encoded_len],
-        );
-        self.encoded.append(self.alloc, .{
-            .bytes = encoded,
-            .raw_len = page.len,
-        }) catch |err| {
-            self.alloc.free(encoded);
-            return err;
-        };
-    }
-
-    var page_it = self.pages();
-    for (self.encoded.items) |block| {
-        const page = page_it.next().?;
-        const output = self.decompression_output[0..block.raw_len];
-        _ = try lz4.decompress(block.bytes, output);
+        const block = try self.encodeStored(page) orelse continue;
+        const output = self.decompression_output[0..page.len];
+        try CompressedPage.decodeMemory(block, output, self.cells);
         if (!std.mem.eql(u8, page, output)) return error.RoundTripMismatch;
+
+        try self.encoded.ensureUnusedCapacity(self.alloc, 1);
+        self.encoded.appendAssumeCapacity(.{
+            .bytes = try self.alloc.dupe(u8, block),
+            .raw_len = page.len,
+        });
     }
 }
 
@@ -297,9 +322,11 @@ fn clearPreparedData(self: *PageCompression) void {
     self.stored = &.{};
     self.stored_next = 0;
 
-    if (self.compression_output.len > 0)
-        self.alloc.free(self.compression_output);
+    self.alloc.free(self.compression_output);
+    self.alloc.free(self.compression_input);
     self.compression_output = &.{};
+    self.compression_input = &.{};
+    self.cells = .{};
 
     if (self.decompression_output.len > 0)
         self.alloc.free(self.decompression_output);
@@ -332,11 +359,7 @@ fn stepCompress(ptr: *anyopaque) Benchmark.Error!void {
     for (0..self.opts.loops) |_| {
         var it = self.pages();
         while (it.next()) |page| {
-            const encoded_len = lz4.compress(
-                page,
-                self.compression_output,
-                &self.table,
-            ) catch |err| {
+            const encoded_len = self.encodeUnbounded(page) catch |err| {
                 log.warn("page compression failed err={}", .{err});
                 return error.BenchmarkFailed;
             };
@@ -345,10 +368,13 @@ fn stepCompress(ptr: *anyopaque) Benchmark.Error!void {
     }
 }
 
-/// Compress pages and retain their exact encoded allocations in a bounded
-/// ring. This models the part of `compress.Page.init` which differs from the
-/// allocation-free codec benchmark: copying the result, allocating its
-/// persistent storage, and freeing an old block when scrollback is full.
+fn encodeUnbounded(self: *PageCompression, page: []const u8) lz4.CompressError!usize {
+    const input = self.prepareInput(page);
+    return lz4.compress(input, self.compression_output, &self.table);
+}
+
+/// Compress and retain exact encoded allocations in a bounded ring, evicting
+/// the oldest allocation when full. Pages that cannot save memory stay raw.
 fn stepStore(ptr: *anyopaque) Benchmark.Error!void {
     const self: *PageCompression = @ptrCast(@alignCast(ptr));
     if (self.data.len == 0) return;
@@ -357,31 +383,12 @@ fn stepStore(ptr: *anyopaque) Benchmark.Error!void {
     for (0..self.opts.loops) |_| {
         var it = self.pages();
         while (it.next()) |page| {
-            const output_len = CompressedPage.requiredScratch(page.len) catch |err| {
-                log.warn("failed to size stored page output err={}", .{err});
+            const block = self.encodeStored(page) catch |err| {
+                log.warn("stored page compression failed err={}", .{err});
                 return error.BenchmarkFailed;
-            };
-            if (output_len == 0) continue;
+            } orelse continue;
 
-            const encoded_len = lz4.compress(
-                page,
-                self.compression_output[0..output_len],
-                &self.table,
-            ) catch |err| switch (err) {
-                // This is the same profitability outcome as
-                // compress.Page.init: a block which exceeds the useful output
-                // limit remains resident and consumes no encoded allocation.
-                error.OutputTooSmall => continue,
-                error.InputTooLarge => {
-                    log.warn("stored page compression failed err={}", .{err});
-                    return error.BenchmarkFailed;
-                },
-            };
-
-            const encoded = self.alloc.dupe(
-                u8,
-                self.compression_output[0..encoded_len],
-            ) catch |err| {
+            const encoded = self.alloc.dupe(u8, block) catch |err| {
                 log.warn("stored page allocation failed err={}", .{err});
                 return error.BenchmarkFailed;
             };
@@ -396,13 +403,13 @@ fn stepStore(ptr: *anyopaque) Benchmark.Error!void {
 }
 
 /// Decompress blocks prepared by setup. The output allocation is reused so
-/// this measures only decoding and the required memory writes.
+/// this measures decoding and restoration of cell order without allocation.
 fn stepDecompress(ptr: *anyopaque) Benchmark.Error!void {
     const self: *PageCompression = @ptrCast(@alignCast(ptr));
     for (0..self.opts.loops) |_| {
         for (self.encoded.items) |block| {
             const output = self.decompression_output[0..block.raw_len];
-            _ = lz4.decompress(block.bytes, output) catch |err| {
+            CompressedPage.decodeMemory(block.bytes, output, self.cells) catch |err| {
                 log.warn("page decompression failed err={}", .{err});
                 return error.BenchmarkFailed;
             };
@@ -411,43 +418,42 @@ fn stepDecompress(ptr: *anyopaque) Benchmark.Error!void {
     }
 }
 
-/// Print size information for evaluating compression ratio. This shares the
-/// input and codec paths with compression mode but deliberately makes no
-/// timing claims.
+/// Print payload sizes using the same retention decision as store mode.
 fn stepReport(ptr: *anyopaque) Benchmark.Error!void {
     const self: *PageCompression = @ptrCast(@alignCast(ptr));
     if (self.data.len == 0) return;
 
     var page_index: usize = 0;
     var raw_total: usize = 0;
-    var encoded_total: usize = 0;
+    var retained_total: usize = 0;
+    var stored_pages: usize = 0;
     var it = self.pages();
     while (it.next()) |page| : (page_index += 1) {
-        const encoded_len = lz4.compress(
-            page,
-            self.compression_output,
-            &self.table,
-        ) catch |err| {
+        const block = self.encodeStored(page) catch |err| {
             log.warn("page compression report failed err={}", .{err});
             return error.BenchmarkFailed;
         };
+        const retained = if (block) |encoded| encoded.len else page.len;
         raw_total += page.len;
-        encoded_total += encoded_len;
+        retained_total += retained;
+        if (block != null) stored_pages += 1;
         std.debug.print(
-            "page-compression page={d} raw={d} encoded={d} ratio={d:.2}%\n",
-            .{ page_index, page.len, encoded_len, percentage(encoded_len, page.len) },
+            "page-compression page={d} raw={d} retained={d} ratio={d:.2}% stored={}\n",
+            .{ page_index, page.len, retained, percentage(retained, page.len), block != null },
         );
     }
 
     std.debug.print(
-        "page-compression total pages={d} raw={d} encoded={d} ratio={d:.2}% " ++
-            "workspace={d} output_bound={d}\n",
+        "page-compression total pages={d} raw={d} retained={d} ratio={d:.2}% " ++
+            "stored={d} layout={s} workspace={d} output_bound={d}\n",
         .{
             page_index,
             raw_total,
-            encoded_total,
-            percentage(encoded_total, raw_total),
-            @sizeOf(lz4.HashTable),
+            retained_total,
+            percentage(retained_total, raw_total),
+            stored_pages,
+            if (self.cells.needsShuffle()) "planes" else "raw",
+            @sizeOf(lz4.HashTable) + self.compression_input.len,
             self.compression_output.len,
         },
     );
@@ -504,7 +510,7 @@ test "PageCompression store retains exact encoded allocations" {
     @memset(impl.data, 0);
     impl.compression_output = try testing.allocator.alloc(
         u8,
-        try lz4.compressBound(page_size),
+        try CompressedPage.requiredScratch(page_size),
     );
     try impl.prepareStored();
 
@@ -518,4 +524,42 @@ test "PageCompression store retains exact encoded allocations" {
         _ = try lz4.decompress(encoded, &decoded);
         try testing.expect(std.mem.allEqual(u8, &decoded, 0));
     }
+}
+
+test "PageCompression stores only profitable shuffled pages for restore" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const page_size = 4096;
+    const impl = try PageCompression.create(alloc, .{
+        .mode = .decompress,
+        .@"page-size" = page_size,
+        .cols = 23,
+        .rows = 17,
+    });
+    defer impl.destroy(alloc);
+
+    impl.data = try alloc.alloc(u8, 2 * page_size);
+    impl.cells = try impl.cellRegion();
+    impl.compression_output = try alloc.alloc(u8, try CompressedPage.requiredScratch(page_size));
+    impl.compression_input = try alloc.alloc(u8, page_size);
+
+    const raw = impl.data[0..page_size];
+    @memset(raw, 0);
+    const bytes = @sizeOf(pagepkg.Cell);
+    for (0..impl.cells.len / bytes) |i| {
+        raw[impl.cells.start + i * bytes] = @truncate(i);
+        raw[impl.cells.start + i * bytes + 1] = 0xDE;
+    }
+    var prng: std.Random.DefaultPrng = .init(0x4C5A_CE11);
+    prng.random().bytes(impl.data[page_size..]);
+
+    try impl.prepareEncoded();
+    try testing.expectEqual(@as(usize, 1), impl.encoded.items.len);
+    try stepDecompress(impl);
+    try testing.expectEqualSlices(u8, raw, impl.decompression_output);
+
+    // A raw block decode recovers the plane representation, not cell order.
+    _ = try lz4.decompress(impl.encoded.items[0].bytes, impl.decompression_output);
+    try testing.expectEqual(@as(u8, 1), impl.decompression_output[impl.cells.start + 1]);
+    try testing.expectEqual(@as(u8, 0xDE), impl.decompression_output[impl.cells.start + impl.cells.len / bytes]);
 }

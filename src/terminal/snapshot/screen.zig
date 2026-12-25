@@ -2072,6 +2072,8 @@ test "SCREEN encoding preserves a compressed suffix page" {
         scratch,
         &table,
     )).?;
+    // Publish immediately: readers must decode rather than borrow the
+    // still-mapped cells, which are now in plane order.
     node.data = .{ .compressed = compressed };
     try testing.expectEqual(.compressed, node.storage());
 
