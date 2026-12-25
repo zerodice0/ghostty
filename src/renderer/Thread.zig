@@ -18,6 +18,13 @@ const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.renderer_thread);
 
 const CURSOR_BLINK_INTERVAL = 600;
+const GPU_IDLE_INTERVAL_MS = 2_000;
+const supports_idle_release = rendererpkg.Renderer.supports_idle_release;
+
+const GpuIdleTimer = if (supports_idle_release) struct {
+    handle: xev.Timer,
+    completion: xev.Completion = .{},
+} else void;
 
 /// Whether calls to `drawFrame` must be done from the app thread.
 ///
@@ -52,6 +59,9 @@ render_c_cancel: xev.Completion = .{},
 /// The timer which delays rendering of continuous output, see `FramePacer`.
 pace_h: xev.Timer,
 pace_c: xev.Completion = .{},
+
+/// One pending deadline, first for GPU release and then for driver cleanup.
+gpu_idle_timer: GpuIdleTimer,
 
 /// The kind of work the currently scheduled animation wake needs,
 /// stored when the timer is armed.
@@ -145,6 +155,11 @@ pub fn init(
     var pace_h = try xev.Timer.init();
     errdefer pace_h.deinit();
 
+    var gpu_idle_timer: GpuIdleTimer = if (supports_idle_release)
+        .{ .handle = try xev.Timer.init() }
+    else {};
+    errdefer if (supports_idle_release) gpu_idle_timer.handle.deinit();
+
     // Draw now async, see comments.
     var draw_now = try xev.Async.init();
     errdefer draw_now.deinit();
@@ -165,6 +180,7 @@ pub fn init(
         .stop = stop_h,
         .render_h = render_h,
         .pace_h = pace_h,
+        .gpu_idle_timer = gpu_idle_timer,
         .draw_now = draw_now,
         .cursor_h = cursor_timer,
         .surface = surface,
@@ -189,6 +205,7 @@ pub fn deinit(self: *Thread) void {
     self.wakeup.deinit();
     self.render_h.deinit();
     self.pace_h.deinit();
+    if (supports_idle_release) self.gpu_idle_timer.handle.deinit();
     self.draw_now.deinit();
     self.cursor_h.deinit();
     if (comptime terminalpkg.compression_enabled)
@@ -314,7 +331,11 @@ fn drainMailbox(self: *Thread) !void {
                 // Visibility affects our QoS class
                 self.setQosClass();
 
+                if (!v) self.stopCursorTimer();
                 self.renderer.setVisible(v);
+                if (comptime supports_idle_release) {
+                    if (!v) self.maybeArmGpuIdleTimer();
+                }
             },
 
             .focus => |v| focus: {
@@ -418,6 +439,84 @@ fn drawFrame(self: *Thread, now: bool) void {
 
     self.renderer.drawFrame(false) catch |err|
         log.warn("error drawing err={}", .{err});
+
+    if (comptime supports_idle_release) self.maybeArmGpuIdleTimer();
+}
+
+fn maybeArmGpuIdleTimer(self: *Thread) void {
+    if (self.renderer.gpu_idle != .none and self.gpu_idle_timer.completion.state() == .dead) {
+        self.armGpuIdleTimer(GPU_IDLE_INTERVAL_MS);
+    }
+}
+
+fn armGpuIdleTimer(self: *Thread, delay_ms: u64) void {
+    // libxev can schedule relative to the time cached before drawing.
+    // Start the deadline at the end so it doesn't wake early on idle.
+    switch (xev.backend) {
+        inline else => |tag| @field(self.loop.backend, @tagName(tag)).update_now(),
+    }
+    self.gpu_idle_timer.handle.run(
+        &self.loop,
+        &self.gpu_idle_timer.completion,
+        delay_ms,
+        Thread,
+        self,
+        gpuIdleTimerCallback,
+    );
+}
+
+const GpuIdleAction = union(enum) {
+    none,
+    wait: u64,
+    release,
+    cleanup,
+};
+
+fn gpuIdleAction(state: rendererpkg.Renderer.GpuIdle, now: u64) GpuIdleAction {
+    const since = switch (state) {
+        .none => return .none,
+        .release, .cleanup => |since| since,
+    };
+    const remaining = (GPU_IDLE_INTERVAL_MS * std.time.ns_per_ms) -| (now -| since);
+    if (remaining != 0) return .{ .wait = (remaining + std.time.ns_per_ms - 1) / std.time.ns_per_ms };
+    return if (state == .release) .release else .cleanup;
+}
+
+fn gpuIdleTimerCallback(
+    self_: ?*Thread,
+    _: *xev.Loop,
+    _: *xev.Completion,
+    r: xev.Timer.RunError!void,
+) xev.CallbackAction {
+    _ = r catch |err| {
+        log.warn("error in GPU idle timer err={}", .{err});
+        return .disarm;
+    };
+    const self = self_.?;
+    const impl = self.renderer;
+    const state = impl.gpu_idle;
+    if (state == .none or !impl.display_realized.load(.monotonic)) return .disarm;
+
+    // A draw replaces a pending cleanup with a fresh release deadline.
+    // Neither a draw nor a hide needs to reset an already active timer.
+    const action = gpuIdleAction(state, rendererpkg.Renderer.monotonicNow());
+    switch (action) {
+        .none => unreachable,
+        .wait => |delay_ms| self.armGpuIdleTimer(delay_ms),
+        .release, .cleanup => {
+            impl.draw_mutex.lockUncancelable(global.io());
+            defer impl.draw_mutex.unlock(global.io());
+
+            if (!impl.display_realized.load(.monotonic)) return .disarm;
+            if (action == .release) {
+                impl.releaseGpuResources();
+                self.maybeArmGpuIdleTimer();
+            } else {
+                impl.cleanupIdleGpuResources();
+            }
+        },
+    }
+    return .disarm;
 }
 
 fn wakeupCallback(
@@ -439,7 +538,7 @@ fn wakeupCallback(
             log.err("error draining mailbox err={}", .{err});
 
         // Resources of an unrealized display must be released right away.
-        if (t.renderer.display_realized) return .rearm;
+        if (t.renderer.display_realized.load(.monotonic)) return .rearm;
     }
 
     t.render();
@@ -448,7 +547,7 @@ fn wakeupCallback(
 
 /// Start the timer for the next render if it should not happen yet.
 fn delayRender(self: *Thread) bool {
-    if (!self.renderer.display_realized) return false;
+    if (!self.renderer.display_realized.load(.monotonic)) return false;
     const delay = self.renderer.pacer.delay(rendererpkg.Renderer.monotonicNow());
     const delay_ms = delay / std.time.ns_per_ms;
     if (delay_ms == 0) return false;
@@ -533,13 +632,15 @@ fn renderCallback(
     // If the display is now unrealized, release GPU resources now
     // we're on the render thread, and do not try to update and draw
     // this frame.
-    if (!t.renderer.display_realized) {
-        t.stopCursorTimer();
+    if (!t.renderer.display_realized.load(.monotonic)) {
         t.renderer.draw_mutex.lockUncancelable(global.io());
         defer t.renderer.draw_mutex.unlock(global.io());
 
-        t.renderer.releaseGpuResources();
-        return .disarm;
+        if (!t.renderer.display_realized.load(.monotonic)) {
+            t.stopCursorTimer();
+            t.renderer.releaseGpuResources();
+            return .disarm;
+        }
     }
 
     // If we're not visible there's no point spending CPU rebuilding cells —
@@ -591,6 +692,7 @@ fn renderCallback(
 /// recomputes the wake, so the deadline only ever moves toward the
 /// actual next wake.
 fn armAnimationTimer(self: *Thread) void {
+    if (!self.flags.visible) return;
     const wake = self.renderer.animationWake() orelse return;
     self.animation_wake = wake.kind;
     self.render_h.reset(
@@ -791,6 +893,29 @@ fn cursorBlinkInterval() u64 {
     }
 
     return CURSOR_BLINK_INTERVAL;
+}
+
+test "GPU idle timer releases, cleans up once, and defers cleanup after a redraw" {
+    const ms = std.time.ns_per_ms;
+    const interval = GPU_IDLE_INTERVAL_MS * ms;
+    const initial_draw = 100 * ms;
+    const initial_expiry = initial_draw + interval;
+    const cursor_draw = initial_draw + CURSOR_BLINK_INTERVAL * ms;
+    const release_at = cursor_draw + interval;
+    const drawn: rendererpkg.Renderer.GpuIdle = .{ .release = cursor_draw };
+    try std.testing.expectEqual(GpuIdleAction{ .wait = CURSOR_BLINK_INTERVAL }, gpuIdleAction(drawn, initial_expiry));
+    try std.testing.expectEqual(GpuIdleAction{ .wait = 1 }, gpuIdleAction(drawn, release_at - 1));
+    try std.testing.expectEqual(@as(GpuIdleAction, .release), gpuIdleAction(drawn, release_at));
+
+    const released: rendererpkg.Renderer.GpuIdle = .{ .cleanup = release_at };
+    const cleanup_at = release_at + interval;
+    try std.testing.expectEqual(GpuIdleAction{ .wait = GPU_IDLE_INTERVAL_MS }, gpuIdleAction(released, release_at));
+    try std.testing.expectEqual(@as(GpuIdleAction, .cleanup), gpuIdleAction(released, cleanup_at));
+    try std.testing.expectEqual(@as(GpuIdleAction, .none), gpuIdleAction(.none, cleanup_at + interval));
+
+    const redrawn: rendererpkg.Renderer.GpuIdle = .{ .release = cleanup_at - 1 };
+    try std.testing.expectEqual(GpuIdleAction{ .wait = GPU_IDLE_INTERVAL_MS }, gpuIdleAction(redrawn, cleanup_at));
+    try std.testing.expectEqual(@as(GpuIdleAction, .release), gpuIdleAction(redrawn, cleanup_at - 1 + interval));
 }
 
 test "cursor timer runs only when blink can change the frame" {

@@ -142,6 +142,62 @@ test "link invalidation compares cells independently of traversal order" {
     try testing.expectEqual([_]bool{ false, true, false, true }, dirty);
 }
 
+test "occlusion blocks hidden draws and requests a fresh present of unchanged cells on show" {
+    // Drawing notifies the app, which has no event loop without a runtime.
+    if (comptime apprt.runtime == apprt.none) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const Impl = renderer.Renderer;
+
+    // The surface can be hidden after its GPU resources have already been
+    // released by the idle timer. Neither hidden draw may need a context.
+    var impl: Impl = undefined;
+    impl.draw_mutex = .init;
+    impl.visible = true;
+    impl.display_realized = .init(true);
+    impl.display_link = if (DisplayLink == void) {} else null;
+    impl.config.vsync = false;
+    impl.latest_frame = .{};
+    impl.swap_chain = null;
+    impl.shaders = .uninit;
+    impl.images = .empty;
+    impl.frame_dirty = true;
+    impl.scrollbar_dirty = .init(false);
+    if (comptime @hasDecl(Impl.API, "releaseDrawTarget")) impl.api.draw_target = null;
+
+    impl.setVisible(false);
+    try impl.drawFrame(false);
+    try impl.drawFrame(true);
+    try testing.expect(impl.swap_chain == null);
+
+    // No update to the cells is needed, including if the terminal has
+    // paused updates during synchronized output.
+    impl.frame_dirty = false;
+    impl.reinitialize_shaders = false;
+    impl.has_custom_shaders = false;
+    impl.health = .init(.healthy);
+    impl.presentation_health = .init(.healthy);
+    impl.drawn_presentation_health = .healthy;
+    impl.synchronized_output = true;
+    impl.setVisible(true);
+    try testing.expect(impl.needsDraw());
+}
+
+test "an idle renderer does not redraw unchanged pixels to recreate its swap chain" {
+    var impl: renderer.Renderer = undefined;
+    impl.swap_chain = null;
+    impl.frame_dirty = false;
+    impl.reinitialize_shaders = false;
+    impl.has_custom_shaders = false;
+    impl.health = .init(.healthy);
+    impl.presentation_health = .init(.healthy);
+    impl.drawn_presentation_health = .healthy;
+
+    try std.testing.expect(!impl.needsDraw());
+    impl.frame_dirty = true;
+    try std.testing.expect(impl.needsDraw());
+}
+
 /// Create a renderer type with the provided graphics API wrapper.
 ///
 /// The graphics API wrapper must provide the interface outlined below.
@@ -186,6 +242,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         const Self = @This();
 
         pub const API = GraphicsAPI;
+        pub const supports_idle_release = @hasDecl(GraphicsAPI, "supports_idle_release");
+
+        pub const GpuIdle = union(enum) {
+            none,
+            release: u64,
+            cleanup: u64,
+        };
 
         pub const ExportedFrame = if (@hasDecl(GraphicsAPI, "ExportedFrame")) GraphicsAPI.ExportedFrame else void;
 
@@ -348,15 +411,18 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         presentation_health: std.atomic.Value(Health) = .{ .raw = .healthy },
         drawn_presentation_health: Health = .healthy,
 
-        /// True when we have a graphics context that can create GPU
-        /// resources. Creating any GPU resource while this is false is invalid.
-        display_realized: bool = true,
+        /// True when the display allows GPU resource creation. The render
+        /// thread owns the context even when the display becomes unrealized.
+        /// Writes are protected by draw_mutex; the render loop may sample it.
+        display_realized: std.atomic.Value(bool) = .init(true),
 
-        /// Our swap chain (multiple buffering). Null when it has
-        /// been released, either because the surface is hidden
-        /// (`releaseGpuResources`) or because the display is
-        /// unrealized. Rebuilt on the next `drawFrame`.
+        /// Null until the first draw or after hiding, idling, or unrealizing.
+        /// Rebuilt the next time new pixels need to be drawn.
         swap_chain: ?SwapChain,
+
+        /// Renderer-thread state for the single GPU idle timer.
+        gpu_idle: if (supports_idle_release) GpuIdle else void =
+            if (supports_idle_release) .none else {},
 
         /// This value is used to force-update swap chain targets in the
         /// event of a config change that requires it (such as blending mode).
@@ -1047,7 +1113,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // while unrealized and not every apprt unrealizes before
                 // destroying a surface (macOS never does), so mark it
                 // unrealized. This also stops any later draw.
-                self.display_realized = false;
+                self.display_realized.store(false, .monotonic);
                 self.releaseGpuResources();
 
                 // We don't release images in `releaseGpuResources`
@@ -1117,7 +1183,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // rebuild the swap chain and shaders on the next `drawFrame`,
             // which is the right place for GL resource creation (it
             // guarantees a current context on the render thread).
-            self.display_realized = true;
+            self.display_realized.store(true, .monotonic);
             self.reinitialize_shaders = true;
             self.target_config_modified = 1;
         }
@@ -1137,7 +1203,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Clearing `display_realized` ensures drawFrame doesn't attempt
             // to rebuild the swap chain or make any graphics API calls.
             // The actual GPU resource release is done by the render thread.
-            self.display_realized = false;
+            self.display_realized.store(false, .monotonic);
         }
 
         /// A thread-safe, single-slot "latest wins" queue. The render thread
@@ -1185,7 +1251,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Has no effect for renderers that do not export frames
         /// (i.e. `ExportedFrame == void`).
         pub fn pushFrame(self: *Self, frame: ExportedFrame) void {
-            self.pacer.end(monotonicNow());
+            const now = monotonicNow();
+            self.pacer.end(now);
+            if (comptime supports_idle_release) self.gpu_idle = .{ .release = now };
             return self.latest_frame.push(global.io(), frame);
         }
 
@@ -1361,42 +1429,66 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         ///
         /// Must be called on the render thread.
         pub fn setVisible(self: *Self, visible: bool) void {
-            self.visible = visible;
-            self.syncDisplayLink(null, null);
-
-            // When we're hidden, release our GPU resources.
-            if (!visible) {
+            {
                 self.draw_mutex.lockUncancelable(global.io());
                 defer self.draw_mutex.unlock(global.io());
-                self.releaseGpuResources();
+
+                self.visible = visible;
+                if (visible) {
+                    // The presenter may have dropped its frame while hidden.
+                    // Present our retained cells even if none have changed.
+                    self.frame_dirty = true;
+                } else {
+                    // Drop only an unconsumed export. The presenter owns any
+                    // frame it has already taken.
+                    self.latest_frame.deinit(global.io());
+                    self.releaseGpuResources();
+                }
             }
+
+            self.syncDisplayLink(null, null);
         }
 
-        /// Release the GPU resources we hold while the surface is not
-        /// visible. Today this is the swap chain (render targets, font
-        /// atlas texture copies, cell buffers, custom shader textures),
-        /// which makes up nearly all of a surface's GPU memory usage.
-        /// The swap chain is rebuilt on the next `drawFrame`.
+        /// Release the render targets, atlas copies, and per-frame buffers.
+        /// Keep image textures to avoid reuploading them on the next draw.
         ///
-        /// Image textures survive occlusion or unrealization; placement
-        /// buffers are recreated on demand with the swap chain.
-        ///
-        /// Caller must lock the draw mutex before calling this function.
-        /// Resources that are already released are skipped.
+        /// Caller holds draw_mutex on the render thread with a current
+        /// graphics context, including when the display is unrealized.
         pub fn releaseGpuResources(self: *Self) void {
+            const had_swap_chain = self.swap_chain != null;
             if (self.swap_chain) |*sc| {
-                // Waits for any in-flight frames to complete, then
-                // frees all GPU resources.
+                // Wait for all in-flight frames before freeing their buffers.
                 sc.deinit();
                 self.swap_chain = null;
             }
+            // The private draw target and Kitty placement buffers can only
+            // have been allocated while a swap chain exists.
             if (@hasDecl(GraphicsAPI, "releaseDrawTarget")) self.api.releaseDrawTarget();
             self.images.releaseKittyBuffers();
 
-            // Release the shaders as well if we're unrealized.
-            if (!self.display_realized) {
-                self.shaders.deinit(self.alloc);
+            const realized = self.display_realized.load(.monotonic);
+            const release_shaders = !realized and !self.shaders.defunct;
+            if (release_shaders) self.shaders.deinit(self.alloc);
+
+            if (comptime @hasDecl(GraphicsAPI, "resourcesReleased")) {
+                if (had_swap_chain or release_shaders) self.api.resourcesReleased();
             }
+
+            if (comptime supports_idle_release) {
+                if (!realized) {
+                    self.gpu_idle = .none;
+                } else if (had_swap_chain) {
+                    self.gpu_idle = .{ .cleanup = monotonicNow() };
+                }
+            }
+        }
+
+        /// Let the driver reclaim expired buffer cache entries once.
+        /// Caller holds draw_mutex on the render thread.
+        pub fn cleanupIdleGpuResources(self: *Self) void {
+            assert(self.gpu_idle == .cleanup);
+            self.gpu_idle = .none;
+            self.api.resourcesReleased();
         }
 
         /// Create the display link if needed, then ask it to match the
@@ -1509,6 +1601,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             };
         }
 
+        fn resetTerminalState(self: *Self) void {
+            self.terminal_state.deinit(self.alloc);
+            self.terminal_state = .empty;
+            self.link_cache.invalidate();
+        }
+
         /// Update the frame data.
         pub fn updateFrame(
             self: *Self,
@@ -1527,11 +1625,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Frame count is ~12 minutes at 120Hz.
             const max_terminal_state_frame_count = 100_000;
             if (self.terminal_state_frame_count >= max_terminal_state_frame_count) {
-                self.terminal_state.deinit(self.alloc);
-                self.terminal_state = .empty;
+                self.resetTerminalState();
                 self.terminal_state_frame_count = 0;
-                self.link_cache.invalidate();
             }
+
             // Data we extract out of the critical area.
             const Critical = struct {
                 links: ?terminal.RenderState.CellSet,
@@ -1615,9 +1712,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 state.terminal.screens.active.dirty.hyperlink_hover = false;
                 self.terminal_state.reuse_rows = true;
                 self.terminal_state.beginUpdate(self.alloc, state.terminal) catch |err| {
-                    self.terminal_state.deinit(self.alloc);
-                    self.terminal_state = .empty;
-                    self.link_cache.invalidate();
+                    self.resetTerminalState();
                     return err;
                 };
                 self.link_cache.observe(&self.terminal_state);
@@ -1901,8 +1996,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         /// Caller holds draw_mutex.
         fn needsDraw(self: *Self) bool {
-            return self.frame_dirty or self.swap_chain == null or
-                self.reinitialize_shaders or self.customShaderAnimating() or
+            return self.frame_dirty or self.reinitialize_shaders or self.customShaderAnimating() or
                 self.health.load(.monotonic) != .healthy or
                 self.presentationHealth() != self.drawn_presentation_health;
         }
@@ -1939,6 +2033,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self: *Self,
             sync: bool,
         ) !bool {
+            if (!self.visible or !self.display_realized.load(.monotonic)) return false;
+
             // After the graphics API is complete (so we defer) we want to
             // update our scrollbar state.
             defer if (self.scrollbar_dirty.load(.monotonic)) {
@@ -1947,8 +2043,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .scrollbar = self.scrollbar,
                 }, .instant) > 0) self.scrollbar_dirty.store(false, .monotonic);
             };
-
-            if (!self.display_realized) return false;
 
             // OpenGL's viewport is changed only by setScreenSize. Metal's
             // surface size may change independently of the renderer mailbox.
@@ -1989,6 +2083,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.swap_chain = try SwapChain.init(self.api, self.has_custom_shaders);
             }
             const swap_chain = &self.swap_chain.?;
+
+            // Successful exports record their time in pushFrame. Record an
+            // idle deadline even if the draw couldn't produce an export.
+            if (comptime supports_idle_release) self.gpu_idle = .none;
+            defer if (comptime supports_idle_release) {
+                if (self.gpu_idle == .none) self.gpu_idle = .{ .release = monotonicNow() };
+            };
 
             // Wait for a frame to be available.
             const frame = swap_chain.nextFrame();

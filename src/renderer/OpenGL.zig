@@ -33,6 +33,9 @@ pub const custom_shader_y_is_down = false;
 /// having to wait on the apprt consuming previous frames.
 pub const swap_chain_count = 3;
 
+/// The presenter owns the exported frame independently of the swap chain.
+pub const supports_idle_release = true;
+
 const log = std.log.scoped(.opengl);
 
 /// We require at least OpenGL 4.3
@@ -463,6 +466,24 @@ pub fn releaseDrawTarget(self: *OpenGL) void {
         draw.deinit();
         self.draw_target = null;
     }
+}
+
+/// Finish pending deletes before the context goes idle.
+pub fn resourcesReleased(self: *OpenGL) void {
+    std.debug.assert(egl.c.eglGetCurrentContext() == @as(egl.c.EGLContext, @ptrCast(self.egl_context)));
+    defer gl.finish();
+
+    // Mesa can retain the last framebuffer attachment even after deletion.
+    // Submit a clear to a throwaway framebuffer without touching the viewport.
+    // Use a non-slab allocation so freeing it also visits the buffer cache.
+    var target = Target.DrawTarget.init(.{ .width = 512, .height = 512 }) catch return;
+    defer target.deinit();
+
+    const binding = target.framebuffer().bind(.framebuffer) catch return;
+    defer binding.unbind();
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.c.GL_COLOR_BUFFER_BIT);
+    gl.flush();
 }
 
 /// Begin a frame.
