@@ -191,9 +191,8 @@ pub fn getIndex(
                     break;
                 }) orelse break;
 
-                // Discovery is supposed to only return faces that have our
-                // codepoint but we can't search presentation in discovery so
-                // we have to check it here.
+                // Discovery may return candidates without this codepoint,
+                // and it does not filter for the requested presentation.
                 const face: Collection.Entry = .{
                     .face = .{ .deferred = deferred_face },
                     .fallback = true,

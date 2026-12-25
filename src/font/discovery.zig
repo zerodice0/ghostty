@@ -263,6 +263,8 @@ pub const Descriptor = struct {
 
 pub const Fontconfig = struct {
     fc_config: *fontconfig.Config,
+    filter_lock: std.Io.Mutex = .init,
+    filter_safe: ?bool = null,
 
     pub fn init(lib: Library) fontconfig.Error!Fontconfig {
         _ = lib;
@@ -279,57 +281,182 @@ pub const Fontconfig = struct {
         self.fc_config.destroy();
     }
 
-    /// Discover fonts from a descriptor. This returns an iterator that can
-    /// be used to build up the deferred fonts.
+    /// Discover fonts from a descriptor. Named lookups and codepoint maps
+    /// use the first result even if it doesn't cover the requested codepoint.
     pub fn discover(
         self: *const Fontconfig,
         alloc: Allocator,
         desc: Descriptor,
     ) !DiscoverIterator {
         _ = alloc;
-
-        // Build our pattern that we'll search for
-        const pat = desc.toFcPattern();
-        errdefer pat.destroy();
-        assert(self.fc_config.substituteWithPat(pat, .pattern));
-        pat.defaultSubstitute();
-
-        // Search
-        const res = self.fc_config.fontSort(pat, false, null);
-        if (res.result != .match) return error.FontConfigFailed;
-        errdefer res.fs.destroy();
-
-        return .{
-            .config = self.fc_config,
-            .pattern = pat,
-            .set = res.fs,
-            .fonts = res.fs.fonts(),
-            .variations = desc.variations,
-            .i = 0,
-        };
+        return self.discoverWithFilter(desc, 0);
     }
 
     pub fn discoverFallback(
-        self: *const Fontconfig,
+        self: *Fontconfig,
         alloc: Allocator,
         collection: *Collection,
         desc: Descriptor,
     ) !DiscoverIterator {
         _ = collection;
-        return try self.discover(alloc, desc);
+        const filter_cp = if (desc.codepoint != 0 and desc.family == null and self.canFilter(alloc))
+            desc.codepoint
+        else
+            0;
+        return self.discoverWithFilter(desc, filter_cp);
+    }
+
+    fn discoverWithFilter(self: *const Fontconfig, desc: Descriptor, filter_cp: u32) !DiscoverIterator {
+        if (filter_cp != 0 and !self.anyFontMayCover(filter_cp)) return .{ .config = self.fc_config };
+
+        const pat = desc.toFcPattern();
+        errdefer pat.destroy();
+        assert(self.fc_config.substituteWithPat(pat, .pattern));
+        pat.defaultSubstitute();
+
+        const res = self.fc_config.fontSort(pat, false, null);
+        const set = res.fs orelse return error.FontConfigFailed;
+        errdefer set.destroy();
+        if (res.result != .match) return error.FontConfigFailed;
+
+        return .{
+            .config = self.fc_config,
+            .pattern = pat,
+            .set = set,
+            .fonts = set.fonts(),
+            .variations = desc.variations,
+            .filter_cp = filter_cp,
+            .request_has_lang = filter_cp != 0 and (pat.get(.lang, 0) catch null) != null,
+        };
+    }
+
+    fn canFilter(self: *Fontconfig, alloc: Allocator) bool {
+        const io = global.io();
+        self.filter_lock.lockUncancelable(io);
+        defer self.filter_lock.unlock(io);
+
+        if (self.filter_safe) |safe| return safe;
+        const safe = self.configAllowsFilter(alloc, io);
+        self.filter_safe = safe;
+        return safe;
+    }
+
+    fn configAllowsFilter(self: *const Fontconfig, alloc: Allocator, io: std.Io) bool {
+        const c = fontconfig.c;
+        if (comptime !@hasDecl(c, "FcConfigFileInfoIterInit")) return false;
+
+        const cfg = self.fc_config.cval();
+        if (c.FcConfigUptoDate(cfg) != c.FcTrue) return false;
+
+        // Fontconfig exposes paths, not the loaded rules. This assumes the
+        // files have not changed since the referenced config was loaded.
+        var iter: c.FcConfigFileInfoIter = undefined;
+        c.FcConfigFileInfoIterInit(cfg, &iter);
+        var seen = false;
+        while (true) {
+            var name: [*c]c.FcChar8 = null;
+            var enabled: c.FcBool = undefined;
+            if (c.FcConfigFileInfoIterGet(cfg, &iter, &name, null, &enabled) != c.FcTrue) break;
+            if (name == null) return false;
+            defer c.FcStrFree(name);
+
+            if (enabled == c.FcTrue) {
+                seen = true;
+                const path = std.mem.span(name);
+                // In-memory rules appear as a synthetic name ("memory").
+                if (!std.Io.Dir.path.isAbsolute(path)) return false;
+                const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20)) catch return false;
+                defer alloc.free(bytes);
+                if (!filterSafeConfigText(bytes)) return false;
+            }
+
+            if (c.FcConfigFileInfoIterNext(cfg, &iter) != c.FcTrue) break;
+        }
+
+        return seen;
+    }
+
+    /// Reject any file that could contain charset edits. Rendering can also
+    /// remove lang, making next() fail before a later candidate is reached.
+    fn filterSafeConfigText(bytes: []const u8) bool {
+        const mem = std.mem;
+        if (!std.unicode.utf8ValidateSlice(bytes) or mem.findScalar(u8, bytes, 0) != null) return false;
+        for ([_][]const u8{ "charset", "<!ENTITY", "&#" }) |needle| {
+            if (mem.find(u8, bytes, needle) != null) return false;
+        }
+        if ((mem.find(u8, bytes, "\"font\"") != null or mem.find(u8, bytes, "'font'") != null) and
+            (mem.find(u8, bytes, "\"lang\"") != null or mem.find(u8, bytes, "'lang'") != null))
+        {
+            return false;
+        }
+
+        const text = if (mem.startsWith(u8, bytes, "\xEF\xBB\xBF")) bytes[3..] else bytes;
+        if (mem.startsWith(u8, text, "<?xml")) {
+            const end = mem.find(u8, text, "?>") orelse return false;
+            const decl = text[0..end];
+            if (mem.find(u8, decl, "encoding") != null and
+                mem.find(u8, decl, "\"UTF-8\"") == null and
+                mem.find(u8, decl, "'UTF-8'") == null and
+                mem.find(u8, decl, "\"US-ASCII\"") == null and
+                mem.find(u8, decl, "'US-ASCII'") == null)
+            {
+                return false;
+            }
+        }
+        if (mem.find(u8, text, "<!DOCTYPE")) |start| {
+            var rest = text[start + "<!DOCTYPE".len ..];
+            while (true) {
+                const i = mem.findAny(u8, rest, "[>\"'") orelse return false;
+                const ch = rest[i];
+                rest = rest[i + 1 ..];
+                switch (ch) {
+                    '[' => return false,
+                    '>' => break,
+                    else => {
+                        const end = mem.findScalar(u8, rest, ch) orelse return false;
+                        rest = rest[end + 1 ..];
+                    },
+                }
+            }
+        }
+        return true;
+    }
+
+    fn anyFontMayCover(self: *const Fontconfig, cp: u32) bool {
+        for ([_]?*fontconfig.FontSet{
+            self.fc_config.fonts(.system),
+            self.fc_config.fonts(.application),
+        }) |maybe_set| {
+            const set = maybe_set orelse continue;
+            for (set.fonts()) |pat| if (mayCover(pat, cp)) return true;
+        }
+        return false;
+    }
+
+    fn mayCover(pat: *fontconfig.Pattern, cp: u32) bool {
+        // If the font has no charset, Fontconfig may fill it from the
+        // request. If there are several, it can pick any matching value.
+        var value = pat.get(.charset, 0) catch return true;
+        var i: u32 = 1;
+        while (true) : (i += 1) {
+            if (value != .char_set or value.char_set.hasChar(cp)) return true;
+            value = pat.get(.charset, i) catch |err| return err != error.FontconfigNoId;
+        }
     }
 
     pub const DiscoverIterator = struct {
         config: *fontconfig.Config,
-        pattern: *fontconfig.Pattern,
-        set: *fontconfig.FontSet,
-        fonts: []*fontconfig.Pattern,
-        variations: []const Variation,
-        i: usize,
+        pattern: ?*fontconfig.Pattern = null,
+        set: ?*fontconfig.FontSet = null,
+        fonts: []const *fontconfig.Pattern = &.{},
+        variations: []const Variation = &.{},
+        i: usize = 0,
+        filter_cp: u32 = 0,
+        request_has_lang: bool = false,
 
         pub fn deinit(self: *DiscoverIterator) void {
-            self.set.destroy();
-            self.pattern.destroy();
+            if (self.set) |set| set.destroy();
+            if (self.pattern) |pat| pat.destroy();
             self.* = undefined;
         }
 
@@ -343,15 +470,17 @@ pub const Fontconfig = struct {
         }
 
         pub fn next(self: *DiscoverIterator) fontconfig.Error!?DeferredFace {
+            const request = self.pattern orelse return null;
             const font_pattern = while (self.i < self.fonts.len) {
-                // Get the copied pattern from our fontset that has the
-                // attributes configured for rendering.
-                const font_pattern = try self.config.fontRenderPrepare(
-                    self.pattern,
-                    self.fonts[self.i],
-                );
+                const raw = self.fonts[self.i];
+                if (self.filter_cp != 0 and !mayCover(raw, self.filter_cp) and
+                    (self.request_has_lang or (raw.get(.lang, 0) catch null) != null))
+                {
+                    self.i += 1;
+                    continue;
+                }
 
-                // Increment whether we return this font or skip it.
+                const font_pattern = try self.config.fontRenderPrepare(request, raw);
                 self.i += 1;
 
                 // A font we cannot open is no use to us however well it
@@ -1304,14 +1433,94 @@ test "fontconfig codepoint" {
     var it = try fc.discover(alloc, .{ .codepoint = 'A', .size = 12 });
     defer it.deinit();
 
-    // The first result should have the codepoint. Later ones may not
-    // because fontconfig returns all fonts sorted.
+    // Direct discovery returns all fonts sorted.
     var face = (try it.next()).?;
     defer face.deinit();
     try testing.expect(face.hasCodepoint('A', null));
 
     // Should have other codepoints too
     try testing.expect(face.hasCodepoint('B', null));
+}
+
+test "fontconfig fallback requires inspectable rules without charset edits" {
+    const testing = std.testing;
+    const safe = Fontconfig.filterSafeConfigText;
+    try testing.expect(safe(
+        \\<?xml version="1.0" encoding="UTF-8"?>
+        \\<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+        \\<fontconfig><match target="font"><edit name="hinting"><bool>true</bool></edit></match></fontconfig>
+    ));
+    for ([_][]const u8{
+        "<edit name='charset'/>",
+        "<edit name='char&#115;et'/>",
+        "<!ENTITY name 'value'>",
+        "<!DOCTYPE fontconfig SYSTEM '>' [ ]><fontconfig/>",
+        "<?xml version='1.0' encoding='UTF-16'?><fontconfig/>",
+        "<\x00f\x00o\x00n\x00t\x00",
+        "\xFF\xFE",
+        "<match target='font'><edit name='lang' mode='delete_all'/></match>",
+    }) |text| try testing.expect(!safe(text));
+}
+
+test "fontconfig fallback coverage considers absent and alternate charsets" {
+    if (comptime options.backend != .fontconfig_freetype) return error.SkipZigTest;
+    const testing = std.testing;
+    const pat = fontconfig.Pattern.create();
+    defer pat.destroy();
+    try testing.expect(Fontconfig.mayCover(pat, 'Z'));
+
+    const a = fontconfig.CharSet.create();
+    defer a.destroy();
+    try testing.expect(a.addChar('A'));
+    try testing.expect(pat.add(.charset, .{ .char_set = a }, true));
+    try testing.expect(!Fontconfig.mayCover(pat, 'Z'));
+
+    const z = fontconfig.CharSet.create();
+    defer z.destroy();
+    try testing.expect(z.addChar('Z'));
+    try testing.expect(pat.add(.charset, .{ .char_set = z }, true));
+    try testing.expect(Fontconfig.mayCover(pat, 'Z'));
+    try testing.expect(!Fontconfig.mayCover(pat, 'B'));
+}
+
+test "fontconfig fallback returns an empty iterator without sorting empty font sets" {
+    if (comptime options.backend != .fontconfig_freetype) return error.SkipZigTest;
+    const c = fontconfig.c;
+    const cfg: *fontconfig.Config = @ptrCast(c.FcConfigCreate() orelse return error.OutOfMemory);
+    var fc: Fontconfig = .{ .fc_config = cfg };
+    defer fc.deinit();
+
+    var it = try fc.discoverWithFilter(.{ .codepoint = 'Z' }, 'Z');
+    defer it.deinit();
+    try std.testing.expect((try it.next()) == null);
+}
+
+test "fontconfig direct discovery retains a match without the requested codepoint" {
+    if (comptime options.backend != .fontconfig_freetype) return error.SkipZigTest;
+    const c = fontconfig.c;
+    const testing = std.testing;
+    const cfg: *fontconfig.Config = @ptrCast(c.FcConfigCreate() orelse return error.OutOfMemory);
+    var fc: Fontconfig = .{ .fc_config = cfg };
+    defer fc.deinit();
+    try testing.expectEqual(c.FcTrue, c.FcConfigBuildFonts(cfg.cval()));
+    const set = cfg.fonts(.system).?;
+
+    {
+        const pat = (Descriptor{ .family = "Fixture", .codepoint = 'A' }).toFcPattern();
+        errdefer pat.destroy();
+        try testing.expect(pat.add(.file, .{ .string = "fixture.ttf" }, false));
+        try testing.expect(pat.add(.index, .{ .integer = 0 }, false));
+        try testing.expect(pat.add(.lang, .{ .string = "en" }, false));
+        try testing.expect(set.add(pat));
+    }
+
+    const desc: Descriptor = .{ .family = "Fixture", .codepoint = 'Z' };
+    var direct = try fc.discover(testing.allocator, desc);
+    defer direct.deinit();
+    var face = (try direct.next()) orelse return error.FontNotFound;
+    defer face.deinit();
+    try testing.expect(face.hasCodepoint('A', null));
+    try testing.expect(!face.hasCodepoint('Z', null));
 }
 
 test "fontconfig render rules can add coverage for a specific request" {

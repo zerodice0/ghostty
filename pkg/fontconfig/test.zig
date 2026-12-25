@@ -27,27 +27,25 @@ test "fc-match" {
     var cfg = fontconfig.initLoadConfigAndFonts();
     defer cfg.destroy();
 
-    var pat = fontconfig.Pattern.create();
-    errdefer pat.destroy();
-    try testing.expect(cfg.substituteWithPat(pat, .pattern));
-    pat.defaultSubstitute();
-
-    const result = cfg.fontSort(pat, false, null);
-    errdefer result.fs.destroy();
-
     var fs = fontconfig.FontSet.create();
     defer fs.destroy();
-    defer for (fs.fonts()) |font| font.destroy();
 
     {
-        const fonts = result.fs.fonts();
+        const pat = fontconfig.Pattern.create();
+        defer pat.destroy();
+        try testing.expect(cfg.substituteWithPat(pat, .pattern));
+        pat.defaultSubstitute();
+
+        const result = cfg.fontSort(pat, false, null);
+        const sorted = result.fs orelse return error.FontconfigFailed;
+        defer sorted.destroy();
+        const fonts = sorted.fonts();
         try testing.expect(fonts.len > 0);
         for (fonts) |font| {
             const pat_prep = try cfg.fontRenderPrepare(pat, font);
+            errdefer pat_prep.destroy();
             try testing.expect(fs.add(pat_prep));
         }
-        result.fs.destroy();
-        pat.destroy();
     }
 
     {

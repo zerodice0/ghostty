@@ -17,6 +17,14 @@ pub const Config = opaque {
         return @ptrCast(c.FcFontList(self.cval(), pat.cval(), os.cval()));
     }
 
+    /// The config owns the returned set. It may not be initialized.
+    pub fn fonts(self: *Config, name: enum { system, application }) ?*FontSet {
+        return @ptrCast(c.FcConfigGetFonts(self.cval(), switch (name) {
+            .system => c.FcSetSystem,
+            .application => c.FcSetApplication,
+        }));
+    }
+
     pub fn fontSort(
         self: *Config,
         pat: *Pattern,
@@ -57,5 +65,5 @@ pub const Config = opaque {
 
 pub const FontSortResult = struct {
     result: Result,
-    fs: *FontSet,
+    fs: ?*FontSet,
 };
