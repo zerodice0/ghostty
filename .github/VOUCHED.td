@@ -79,6 +79,7 @@ beryesa
 binaryfire
 bitigchi
 bkircher
+bkorumaz
 bleikurr
 bo2themax
 bousii
@@ -192,6 +193,7 @@ helium777
 hlcfan
 howdeploy
 hqnna
+hu13
 huge
 hulet
 i999rri
@@ -266,6 +268,7 @@ louisunlimited
 luisnquin
 lynicis
 mac0ne
+mackness
 maddythewisp
 magnussp
 mahnokropotkinvich
@@ -370,6 +373,7 @@ reo101
 rewdy
 rgehan
 rhodes-b
+-ridloabelian slop comment machine gun
 rightaditya
 -riskirills66 Demonstrated indefensibly poor taste, judgement and AI steering capabilities
 rjwittams
