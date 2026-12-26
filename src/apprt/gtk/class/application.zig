@@ -52,6 +52,12 @@ const log = std.log.scoped(.gtk_ghostty_application);
 
 extern "c" fn setenv(name: ?[*]const u8, value: ?[*]const u8, overwrite: c_int) c_int;
 
+/// glibc only.
+extern "c" fn malloc_trim(pad: usize) c_int;
+
+/// True if we set `mesa_glthread` for ourselves. See `setGtkEnv`.
+var disabled_glthread: bool = false;
+
 /// Function used to funnel GLib/GObject/GTK log messages into Zig's logging
 /// system rather than just getting dumped directly to stderr.
 fn glibLogWriterFunction(
@@ -216,6 +222,10 @@ pub const Application = extern struct {
         /// This is a WeakRef because the dialog can close on its own
         /// outside of our own lifecycle and that's okay.
         config_errors_dialog: WeakRef(ConfigErrorsDialog) = .empty,
+
+        /// The pending timer that returns free heap memory to the system,
+        /// if any. See `scheduleHeapTrim`.
+        heap_trim_timer: ?c_uint = null,
 
         /// Display requests made since we last waited for the display
         /// server. See `paceDisplayRequests`.
@@ -899,6 +909,35 @@ pub const Application = extern struct {
             // If no delay is configured, treat it as expired.
             priv.quit_timer = .expired;
         }
+    }
+
+    /// Remove the Mesa setting we made for our own process, so that programs
+    /// we start don't inherit it. A value set by the user is kept.
+    pub fn removeMesaEnv(env: *std.process.Environ.Map) void {
+        if (disabled_glthread) _ = env.orderedRemove("mesa_glthread");
+    }
+
+    /// Return free heap memory to the system a few seconds after the last
+    /// call. Creating or closing a surface frees a lot of short-lived memory
+    /// (configuration, shader compilation, widgets) that glibc otherwise
+    /// keeps for the lifetime of the process.
+    pub fn scheduleHeapTrim(self: *Self) void {
+        if (comptime !builtin.target.isGnuLibC()) return;
+
+        const priv = self.private();
+        if (priv.heap_trim_timer) |source| _ = glib.Source.remove(source);
+        priv.heap_trim_timer = glib.timeoutAddSeconds(
+            5,
+            handleHeapTrim,
+            self,
+        );
+    }
+
+    fn handleHeapTrim(ud: ?*anyopaque) callconv(.c) c_int {
+        const self: *Self = @ptrCast(@alignCast(ud.?));
+        self.private().heap_trim_timer = null;
+        _ = malloc_trim(0);
+        return @intFromBool(glib.SOURCE_REMOVE);
     }
 
     /// This will get called when a new surface gets opened.
@@ -3406,6 +3445,14 @@ fn setGtkEnv(config: *const CoreConfig) std.Io.Writer.Error!void {
         const value = writer.buffered();
         log.warn("setting GDK_DISABLE={s}", .{value[0 .. value.len - 1]});
         _ = setenv("GDK_DISABLE", @ptrCast(value[0 .. value.len - 1 :0]), 1);
+    }
+
+    // Mesa starts a thread and allocates command batches for every OpenGL
+    // context to take driver work off the calling thread. Our contexts
+    // already draw on their own threads with few calls per frame, so for us
+    // it only costs memory and handoffs. The user's own choice wins.
+    if (std.c.getenv("mesa_glthread") == null) {
+        disabled_glthread = setenv("mesa_glthread", "false", 0) == 0;
     }
 
     // Sync environ after altering system env

@@ -49,22 +49,24 @@ pub fn open(
     // before spawning the process.
     spawn_opts.stderr = .pipe;
 
-    const exe = if (comptime build_config.snap) local_env: {
-        // In the snap on Linux the launcher exports LD_LIBRARY_PATH
-        // pointing at the snap's bundled libraries. Leaking this into
-        // child process can can be problematic, so let's drop it from the
-        // env.
+    const gtk = comptime apprt.runtime == apprt.gtk;
+    const exe = if (comptime build_config.snap or gtk) local_env: {
+        // The opened application must not inherit what only applies to us:
+        // the Mesa setting of the GTK apprt and, in the snap on Linux, the
+        // LD_LIBRARY_PATH that the launcher points at the snap's bundled
+        // libraries.
         //
         // Note that `spawn` copies the passed in `Environ.Map` into a
         // fresh `Environ` block, so this is safe to release immediately
         // after spawn.
         var environ_map = try global.environMap();
         defer environ_map.deinit();
-        _ = environ_map.orderedRemove("LD_LIBRARY_PATH");
+        if (comptime build_config.snap) _ = environ_map.orderedRemove("LD_LIBRARY_PATH");
+        if (comptime gtk) apprt.gtk.class.Application.removeMesaEnv(&environ_map);
         spawn_opts.environ_map = &environ_map;
         break :local_env try std.process.spawn(global.io(), spawn_opts);
     } else
-        // Non-snap releases don't need to alter the env.
+        // Others don't need to alter the env.
         try std.process.spawn(global.io(), spawn_opts);
 
     const thread = try std.Thread.spawn(.{}, openThread, .{ global.io(), exe });

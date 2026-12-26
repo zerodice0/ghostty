@@ -1663,6 +1663,7 @@ pub const Surface = extern struct {
         _ = env.orderedRemove("GDK_DEBUG");
         _ = env.orderedRemove("GDK_DISABLE");
         _ = env.orderedRemove("GSK_RENDERER");
+        Application.removeMesaEnv(&env);
 
         // Remove some environment variables that are set when Ghostty is launched
         // from a `.desktop` file, by D-Bus activation, or systemd.
@@ -2037,6 +2038,7 @@ pub const Surface = extern struct {
             alloc.destroy(v);
 
             priv.core_surface = null;
+            Application.default().scheduleHeapTrim();
         }
         if (priv.mouse_hover_url) |v| {
             glib.free(@ptrCast(@constCast(v)));
@@ -3971,6 +3973,7 @@ pub const Surface = extern struct {
         );
 
         self.updateFocus(priv.focused);
+        app.scheduleHeapTrim();
     }
 
     fn resizeOverlaySchedule(self: *Self) void {
