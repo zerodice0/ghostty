@@ -33,6 +33,8 @@ const compat_file = @import("../lib/compat/file.zig");
 
 const getConstraint = @import("../font/nerd_font_attributes.zig").getConstraint;
 
+extern "c" fn malloc_trim(pad: usize) c_int;
+
 const FileType = @import("../file_type.zig").FileType;
 
 const macos = switch (builtin.target.os.tag) {
@@ -162,9 +164,12 @@ test "occlusion blocks hidden draws and requests a fresh present of unchanged ce
     impl.swap_chain = null;
     impl.shaders = .uninit;
     impl.images = .empty;
+    impl.bg_image = null;
     impl.frame_dirty = true;
     impl.scrollbar_dirty = .init(false);
     if (comptime @hasDecl(Impl.API, "releaseDrawTarget")) impl.api.draw_target = null;
+    if (comptime @hasDecl(Impl.API, "supports_context_release")) impl.context_released = false;
+    impl.has_custom_shaders = false;
 
     impl.setVisible(false);
     try impl.drawFrame(false);
@@ -244,11 +249,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         pub const API = GraphicsAPI;
         pub const supports_idle_release = @hasDecl(GraphicsAPI, "supports_idle_release");
+        pub const supports_context_release = @hasDecl(GraphicsAPI, "supports_context_release");
 
         pub const GpuIdle = union(enum) {
             none,
             release: u64,
             cleanup: u64,
+            /// Hidden since this timestamp; release the graphics context
+            /// after the hidden-context timeout.
+            context: u64,
         };
 
         pub const ExportedFrame = if (@hasDecl(GraphicsAPI, "ExportedFrame")) GraphicsAPI.ExportedFrame else void;
@@ -425,6 +434,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Renderer-thread state for the single GPU idle timer.
         gpu_idle: if (supports_idle_release) GpuIdle else void =
             if (supports_idle_release) .none else {},
+
+        /// True when the graphics context was destroyed after this surface
+        /// stayed hidden. All GPU objects are gone and must be rebuilt after
+        /// the context is recreated.
+        context_released: if (supports_context_release) bool else void =
+            if (supports_context_release) false else {},
 
         /// This value is used to force-update swap chain targets in the
         /// event of a config change that requires it (such as blending mode).
@@ -1457,15 +1472,79 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     // The presenter may have dropped its frame while hidden.
                     // Present our retained cells even if none have changed.
                     self.frame_dirty = true;
+                    if (comptime supports_context_release) {
+                        if (self.gpu_idle == .context) self.gpu_idle = .none;
+                    }
                 } else {
                     // Drop only an unconsumed export. The presenter owns any
                     // frame it has already taken.
                     self.latest_frame.deinit(global.io());
                     self.releaseGpuResources();
+                    if (comptime supports_context_release) {
+                        if (!self.context_released and self.canReleaseContext()) {
+                            self.gpu_idle = .{ .context = monotonicNow() };
+                        }
+                    }
                 }
             }
 
             self.syncDisplayLink(null, null);
+        }
+
+        /// True if dropping the context would not throw away GPU-only state
+        /// that has no CPU copy to rebuild from.
+        fn canReleaseContext(self: *const Self) bool {
+            if (self.has_custom_shaders) return false;
+            if (self.bg_image) |img| {
+                if (img.hasTexture()) return false;
+            }
+            var it = self.images.images.iterator();
+            while (it.next()) |kv| {
+                if (kv.value_ptr.image.hasTexture()) return false;
+            }
+            return true;
+        }
+
+        /// Recreate the graphics context if it was released while hidden. The
+        /// next draw rebuilds everything else through the same paths that
+        /// follow a hide or an unrealize.
+        ///
+        /// Caller holds draw_mutex on the render thread.
+        fn ensureContext(self: *Self) !void {
+            if (comptime !supports_context_release) return;
+            if (!self.context_released) return;
+            try self.api.recreateContext();
+            self.context_released = false;
+            self.reinitialize_shaders = true;
+            self.frame_dirty = true;
+            if (@hasDecl(GraphicsAPI, "setViewport")) {
+                self.api.setViewport(self.size.screen.width, self.size.screen.height);
+            }
+        }
+
+        /// Release the graphics context after the surface has been hidden
+        /// long enough. The driver keeps megabytes of memory and several
+        /// threads for every context.
+        ///
+        /// Caller holds draw_mutex on the render thread.
+        pub fn releaseHiddenContext(self: *Self) void {
+            comptime assert(supports_context_release);
+            assert(!self.context_released);
+            defer self.gpu_idle = .none;
+            if (self.visible or !self.canReleaseContext()) return;
+
+            self.releaseGpuResources();
+            if (!self.shaders.defunct) self.shaders.deinit(self.alloc);
+            self.api.releaseContext();
+            self.context_released = true;
+
+            // The next update captures the terminal again. Keep the cells,
+            // because they are what we draw if synchronized output holds
+            // back that update.
+            self.resetTerminalState();
+
+            // glibc keeps what the driver just freed, so return it now.
+            if (comptime builtin.target.isGnuLibC()) _ = malloc_trim(0);
         }
 
         /// Release the render targets, atlas copies, and per-frame buffers.
@@ -1474,6 +1553,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Caller holds draw_mutex on the render thread with a current
         /// graphics context, including when the display is unrealized.
         pub fn releaseGpuResources(self: *Self) void {
+            // Without a context there is nothing left to release.
+            if (comptime supports_context_release) {
+                if (self.context_released) return;
+            }
+
             const had_swap_chain = self.swap_chain != null;
             if (self.swap_chain) |*sc| {
                 // Wait for all in-flight frames before freeing their buffers.
@@ -1495,7 +1579,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             if (comptime supports_idle_release) {
                 if (!realized) {
-                    self.gpu_idle = .none;
+                    // A hidden surface still has its context to release.
+                    if (self.gpu_idle != .context) self.gpu_idle = .none;
                 } else if (had_swap_chain) {
                     self.gpu_idle = .{ .cleanup = monotonicNow() };
                 }
@@ -2053,6 +2138,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             sync: bool,
         ) !bool {
             if (!self.visible or !self.display_realized.load(.monotonic)) return false;
+
+            // A released context must be rebuilt before any GL calls below,
+            // including surfaceSize and target creation.
+            try self.ensureContext();
 
             // After the graphics API is complete (so we defer) we want to
             // update our scrollbar state.
@@ -2620,7 +2709,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Some graphics APIs need to manually update their viewport,
             // like OpenGL. Do so here.
             if (@hasDecl(GraphicsAPI, "setViewport")) {
-                self.api.setViewport(self.size.screen.width, self.size.screen.height);
+                // A released context gets its viewport in `ensureContext`.
+                const released = if (comptime supports_context_release)
+                    self.context_released
+                else
+                    false;
+                if (!released) self.api.setViewport(self.size.screen.width, self.size.screen.height);
             }
 
             log.debug("screen size size={}", .{size});

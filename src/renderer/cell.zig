@@ -145,10 +145,9 @@ pub const Contents = struct {
     /// can result in a similar situation where multiple glyphs reside in the
     /// same column.
     ///
-    /// Allocations should nevertheless be exceedingly rare since hitting the
-    /// initial capacity of a list would require a row filled with underlined
-    /// struck through characters, at least one of which is a multi-glyph
-    /// composite.
+    /// Allocations should nevertheless be rare. A list starts with room for
+    /// one glyph per column and keeps its largest capacity, so each row
+    /// grows at most a few times for full rows with decorations.
     ///
     /// Rows are indexed as Contents.fg_rows[y + 1], because the first list in
     /// the collection is reserved for the cursor, which must be the first item
@@ -317,11 +316,9 @@ pub const Contents = struct {
         }
 
         // Foreground rows hold glyphs plus underlines, overlines, and
-        // strikethroughs. Three entries per column cover the common cases
-        // without reserving space for every decoration combination. We can't
-        // assume this capacity because combining glyphs and font substitutions
-        // can produce arbitrarily many glyphs in one column.
-        const fg_row_capacity = @as(usize, size.columns) * 3;
+        // strikethroughs. Most rows are far from full, so reserve one entry
+        // per column and let the few rows that need more grow.
+        const fg_row_capacity: usize = size.columns;
 
         // The cursor lists need just one cell. The rest get the full capacity.
         fg_rows[0] = try .initCapacity(alloc, 1);
@@ -776,7 +773,7 @@ test "partial cell uploads match a full flatten across three slots" {
                 const old_len = row.items.len;
                 cells.clear(y);
                 const len = random.uintLessThan(usize, 4);
-                for (0..len) |_| row.appendAssumeCapacity(glyph);
+                for (0..len) |_| try row.append(testing.allocator, glyph);
                 cells.rowRebuilt(y, old_len);
             },
         }

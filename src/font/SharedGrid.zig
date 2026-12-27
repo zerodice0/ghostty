@@ -103,7 +103,9 @@ pub fn init(
 
     var atlas_grayscale = try Atlas.init(alloc, 512, .grayscale);
     errdefer atlas_grayscale.deinit(alloc);
-    var atlas_color = try Atlas.init(alloc, 512, .bgra);
+    // Most grids hold no or few color glyphs, and every pixel takes 4 bytes
+    // here plus as many in each frame's texture, so start small.
+    var atlas_color = try Atlas.init(alloc, 128, .bgra);
     errdefer atlas_color.deinit(alloc);
 
     var result: SharedGrid = .{
@@ -509,16 +511,20 @@ fn renderGlyphByKey(
         glyph_index,
         render_opts,
     ) catch |err| switch (err) {
-        // If the atlas is full, we resize it
-        error.AtlasFull => blk: {
+        // If the atlas is full, we resize it. One step is enough unless the
+        // atlas is still small compared to the glyph.
+        error.AtlasFull => while (true) {
             try atlas.grow(alloc, atlas.size * 2);
-            break :blk try self.resolver.renderGlyph(
+            break self.resolver.renderGlyph(
                 alloc,
                 atlas,
                 index,
                 glyph_index,
                 render_opts,
-            );
+            ) catch |retry_err| {
+                if (retry_err == error.AtlasFull and atlas.size < 1024) continue;
+                return retry_err;
+            };
         },
 
         else => return err,

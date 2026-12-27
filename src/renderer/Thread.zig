@@ -18,7 +18,16 @@ const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.renderer_thread);
 
 const CURSOR_BLINK_INTERVAL = 600;
+
+/// How long the cursor keeps blinking without output or a focus change
+/// before it stays lit. Each blink wakes us, the apprt, the display server,
+/// and the GPU, which is nearly all the work an idle terminal does. This is
+/// the default of the GTK setting for the same purpose.
+const CURSOR_BLINK_TIMEOUT = 10_000;
 const GPU_IDLE_INTERVAL_MS = 2_000;
+/// A hidden surface keeps its graphics context for this long so quick tab
+/// switches do not pay for context teardown and recreation.
+const HIDDEN_CONTEXT_RELEASE_MS = 10_000;
 const supports_idle_release = rendererpkg.Renderer.supports_idle_release;
 
 const GpuIdleTimer = if (supports_idle_release) struct {
@@ -77,6 +86,10 @@ cursor_h: xev.Timer,
 cursor_c: xev.Completion = .{},
 cursor_c_cancel: xev.Completion = .{},
 cursor_deadline: ?std.Io.Timestamp = null,
+
+/// When the cursor stops blinking. Null once it has stopped, until the next
+/// `resetCursorPhase`.
+cursor_blink_end: ?std.Io.Timestamp = null,
 
 /// Incremental scrollback compression scheduling.
 compression: Compression = undefined,
@@ -444,9 +457,18 @@ fn drawFrame(self: *Thread, now: bool) void {
 }
 
 fn maybeArmGpuIdleTimer(self: *Thread) void {
-    if (self.renderer.gpu_idle != .none and self.gpu_idle_timer.completion.state() == .dead) {
-        self.armGpuIdleTimer(GPU_IDLE_INTERVAL_MS);
-    }
+    const state = self.renderer.gpu_idle;
+    if (state == .none) return;
+    if (self.gpu_idle_timer.completion.state() != .dead) return;
+
+    const delay_ms: u64 = if (state == .context) delay: {
+        const action = gpuIdleAction(state, rendererpkg.Renderer.monotonicNow());
+        break :delay switch (action) {
+            .wait => |v| v,
+            else => 1,
+        };
+    } else GPU_IDLE_INTERVAL_MS;
+    self.armGpuIdleTimer(delay_ms);
 }
 
 fn armGpuIdleTimer(self: *Thread, delay_ms: u64) void {
@@ -470,16 +492,23 @@ const GpuIdleAction = union(enum) {
     wait: u64,
     release,
     cleanup,
+    context,
 };
 
 fn gpuIdleAction(state: rendererpkg.Renderer.GpuIdle, now: u64) GpuIdleAction {
-    const since = switch (state) {
+    const interval_ms: u64, const since: u64 = switch (state) {
         .none => return .none,
-        .release, .cleanup => |since| since,
+        .release, .cleanup => |since| .{ GPU_IDLE_INTERVAL_MS, since },
+        .context => |since| .{ HIDDEN_CONTEXT_RELEASE_MS, since },
     };
-    const remaining = (GPU_IDLE_INTERVAL_MS * std.time.ns_per_ms) -| (now -| since);
+    const remaining = (interval_ms * std.time.ns_per_ms) -| (now -| since);
     if (remaining != 0) return .{ .wait = (remaining + std.time.ns_per_ms - 1) / std.time.ns_per_ms };
-    return if (state == .release) .release else .cleanup;
+    return switch (state) {
+        .release => .release,
+        .cleanup => .cleanup,
+        .context => .context,
+        .none => unreachable,
+    };
 }
 
 fn gpuIdleTimerCallback(
@@ -495,7 +524,10 @@ fn gpuIdleTimerCallback(
     const self = self_.?;
     const impl = self.renderer;
     const state = impl.gpu_idle;
-    if (state == .none or !impl.display_realized.load(.monotonic)) return .disarm;
+    if (state == .none) return .disarm;
+    // The hidden-context release is valid even while the widget is
+    // unrealized; the other idle actions need a realized display.
+    if (state != .context and !impl.display_realized.load(.monotonic)) return .disarm;
 
     // A draw replaces a pending cleanup with a fresh release deadline.
     // Neither a draw nor a hide needs to reset an already active timer.
@@ -514,6 +546,13 @@ fn gpuIdleTimerCallback(
             } else {
                 impl.cleanupIdleGpuResources();
             }
+        },
+        .context => {
+            impl.draw_mutex.lockUncancelable(global.io());
+            defer impl.draw_mutex.unlock(global.io());
+
+            if (impl.gpu_idle != .context) return .disarm;
+            impl.releaseHiddenContext();
         },
     }
     return .disarm;
@@ -639,6 +678,7 @@ fn renderCallback(
         if (!t.renderer.display_realized.load(.monotonic)) {
             t.stopCursorTimer();
             t.renderer.releaseGpuResources();
+            if (comptime supports_idle_release) t.maybeArmGpuIdleTimer();
             return .disarm;
         }
     }
@@ -648,6 +688,7 @@ fn renderCallback(
     // Kitty graphics animations pause with us and resume on visibility.
     if (!t.flags.visible) {
         t.stopCursorTimer();
+        if (comptime supports_idle_release) t.maybeArmGpuIdleTimer();
         return .disarm;
     }
 
@@ -660,7 +701,7 @@ fn renderCallback(
         log.warn("error rendering err={}", .{err});
 
     const cursor = &t.renderer.terminal_state.cursor;
-    if (!t.renderer.synchronized_output and shouldBlink(
+    if (!t.renderer.synchronized_output and t.cursor_blink_end != null and shouldBlink(
         t.flags.visible,
         t.flags.focused,
         cursor,
@@ -766,10 +807,10 @@ fn cursorDeadline(now: std.Io.Timestamp) std.Io.Timestamp {
 }
 
 fn resetCursorPhase(self: *Thread) void {
+    const now: std.Io.Timestamp = .now(global.io(), .awake);
     self.flags.cursor_blink_visible = true;
-    if (self.cursor_deadline != null) {
-        self.cursor_deadline = cursorDeadline(.now(global.io(), .awake));
-    }
+    self.cursor_blink_end = now.addDuration(.fromMilliseconds(CURSOR_BLINK_TIMEOUT));
+    if (self.cursor_deadline != null) self.cursor_deadline = cursorDeadline(now);
 }
 
 fn armCursorTimer(self: *Thread) void {
@@ -828,6 +869,16 @@ fn cursorTimerCallback(
         // A reset may have moved the deadline past this completion.
         t.armCursorTimer();
         return .disarm;
+    }
+
+    // Only stop in the lit phase, so that stopping needs no extra frame.
+    if (t.flags.cursor_blink_visible) {
+        const end = t.cursor_blink_end orelse now;
+        if (now.nanoseconds >= end.nanoseconds) {
+            t.cursor_blink_end = null;
+            t.cursor_deadline = null;
+            return .disarm;
+        }
     }
 
     t.flags.cursor_blink_visible = !t.flags.cursor_blink_visible;
@@ -916,6 +967,13 @@ test "GPU idle timer releases, cleans up once, and defers cleanup after a redraw
     const redrawn: rendererpkg.Renderer.GpuIdle = .{ .release = cleanup_at - 1 };
     try std.testing.expectEqual(GpuIdleAction{ .wait = GPU_IDLE_INTERVAL_MS }, gpuIdleAction(redrawn, cleanup_at));
     try std.testing.expectEqual(@as(GpuIdleAction, .release), gpuIdleAction(redrawn, cleanup_at - 1 + interval));
+
+    const hidden_at = cleanup_at + 100 * ms;
+    const hidden: rendererpkg.Renderer.GpuIdle = .{ .context = hidden_at };
+    const hidden_interval = HIDDEN_CONTEXT_RELEASE_MS * ms;
+    try std.testing.expectEqual(GpuIdleAction{ .wait = HIDDEN_CONTEXT_RELEASE_MS }, gpuIdleAction(hidden, hidden_at));
+    try std.testing.expectEqual(GpuIdleAction{ .wait = 1 }, gpuIdleAction(hidden, hidden_at + hidden_interval - 1));
+    try std.testing.expectEqual(@as(GpuIdleAction, .context), gpuIdleAction(hidden, hidden_at + hidden_interval));
 }
 
 test "cursor timer runs only when blink can change the frame" {

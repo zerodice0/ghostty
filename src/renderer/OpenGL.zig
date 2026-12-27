@@ -36,6 +36,9 @@ pub const swap_chain_count = 3;
 /// The presenter owns the exported frame independently of the swap chain.
 pub const supports_idle_release = true;
 
+/// Hidden surfaces can destroy their EGL context and recreate it on show.
+pub const supports_context_release = true;
+
 const log = std.log.scoped(.opengl);
 
 /// We require at least OpenGL 4.3
@@ -50,7 +53,8 @@ blending: configpkg.Config.AlphaBlending,
 /// The shared render device.
 device: *const Device,
 
-egl_context: *gl.egl.Context,
+/// Null while released by `releaseContext`.
+egl_context: ?*gl.egl.Context,
 
 /// The private draw target. Frame.complete finishes the export blit
 /// before the next frame can reuse it.
@@ -62,6 +66,28 @@ pub fn init(
     device: *const Device,
     opts: rendererpkg.Options,
 ) !OpenGL {
+    const context = try createContext(device);
+
+    // Release current so that the main thread
+    // doesn't hold onto the GL context forever.
+    defer device.display.releaseCurrent();
+
+    return .{
+        .alloc = alloc,
+        .blending = opts.config.blending,
+        .device = device,
+        .egl_context = context,
+    };
+}
+
+pub fn deinit(self: *OpenGL) void {
+    self.device.display.releaseCurrent();
+    if (self.egl_context) |context| context.destroy(self.device.display) catch {};
+    self.* = undefined;
+}
+
+/// Create a context and make it current on the calling thread.
+fn createContext(device: *const Device) !*egl.Context {
     const display = device.display;
 
     // Bind to OpenGL API explicitly before we create the context,
@@ -85,22 +111,7 @@ pub fn init(
         return err;
     };
 
-    // Release current so that the main thread
-    // doesn't hold onto the GL context forever.
-    defer display.releaseCurrent();
-
-    return .{
-        .alloc = alloc,
-        .blending = opts.config.blending,
-        .device = device,
-        .egl_context = context,
-    };
-}
-
-pub fn deinit(self: *OpenGL) void {
-    self.device.display.releaseCurrent();
-    self.egl_context.destroy(self.device.display) catch {};
-    self.* = undefined;
+    return context;
 }
 
 /// 32-bit windows cross-compilation breaks with `.c` for some reason, so...
@@ -175,6 +186,8 @@ fn glDebugMessageCallback(
 
 /// Prepares the provided GL context, loading it with glad.
 fn prepareContext(getProcAddress: anytype) !void {
+    // Unloading leaves this undefined, and loading doesn't write all of it.
+    gl.glad.context = std.mem.zeroes(gl.glad.Context);
     const version = try gl.glad.load(getProcAddress);
     const major = gl.glad.versionMajor(@intCast(version));
     const minor = gl.glad.versionMinor(@intCast(version));
@@ -213,10 +226,36 @@ pub fn threadEnter(self: *OpenGL, surface: *apprt.Surface) !void {
     try prepareContext(&gl.egl.getProcAddress);
 }
 
+/// Destroy the context of a surface that is not going to draw for a while.
+/// The caller must have freed all objects of the context. Called on the
+/// render thread.
+pub fn releaseContext(self: *OpenGL) void {
+    const context = self.egl_context.?;
+    gl.finish();
+    self.device.display.releaseCurrent();
+    gl.glad.unload();
+    context.destroy(self.device.display) catch {};
+    self.egl_context = null;
+}
+
+/// Undo `releaseContext`. The context stays released on failure, so this can
+/// be called again. Called on the render thread.
+pub fn recreateContext(self: *OpenGL) !void {
+    std.debug.assert(self.egl_context == null);
+    const context = try createContext(self.device);
+    errdefer {
+        self.device.display.releaseCurrent();
+        context.destroy(self.device.display) catch {};
+    }
+    try prepareContext(&gl.egl.getProcAddress);
+    self.egl_context = context;
+}
+
 /// Callback called by renderer.Thread when it exits. Called on the render
 /// thread; unbinds the context from this thread so it can be destroyed on
 /// the main thread.
 pub fn threadExit(self: *OpenGL) void {
+    if (self.egl_context == null) return;
     self.device.display.releaseCurrent();
     gl.glad.unload();
 }
@@ -292,7 +331,7 @@ pub fn present(
     // We only export DMABUFs when the apprt can present them.
     // Otherwise, use CPU buffers.
     if (presentation_health == .healthy) {
-        if (target.exportDmabuf(self.alloc, self.device.display, self.egl_context, draw_framebuffer)) |dmabuf| {
+        if (target.exportDmabuf(self.alloc, self.device.display, self.egl_context.?, draw_framebuffer)) |dmabuf| {
             const base = self.export_serial;
             self.export_serial +%= 1;
             var frame = dmabuf;

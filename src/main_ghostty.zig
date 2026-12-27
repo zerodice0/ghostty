@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const posix = std.posix;
 const build_config = @import("build_config.zig");
+const build_options = @import("build_options");
 const macos = @import("macos");
 const cli = @import("cli.zig");
 const renderer = @import("renderer.zig");
@@ -211,6 +212,20 @@ pub const std_options: std.Options = .{
     },
 
     .logFn = logFn,
+
+    // The standard library keeps a signal stack of this size (256 KiB by
+    // default) in thread-local storage. glibc clears that storage whenever
+    // any thread starts, including the dozens that GTK and the graphics
+    // driver create, so all of it stays resident for every thread.
+    //
+    // We only need it where a crash handler runs on the crashing thread:
+    // the standard library's handler in safe builds, and Breakpad on
+    // platforms other than Darwin (there it has its own thread).
+    .signal_stack_size = if (std.debug.default_enable_segfault_handler or
+        (build_options.sentry and !builtin.target.os.tag.isDarwin()))
+        (std.Options{}).signal_stack_size
+    else
+        null,
 
     // If are building for a non-MacOS Darwin target (e.g., iOS), we need to
     // disable stack tracing for the time being. This is due to the fact that

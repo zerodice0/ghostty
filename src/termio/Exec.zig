@@ -1321,6 +1321,12 @@ pub const ReadThread = struct {
     /// invisible on screen.
     const gather_budget_ns = 3 * std.time.ns_per_ms;
 
+    /// How long the pty must be quiet after bulk output before we return
+    /// the memory of the buffers to the system. Only Linux frees the pages
+    /// immediately on request, so elsewhere we keep them.
+    const release_timeout_ms = 2 * std.time.ms_per_s;
+    const release_supported = builtin.target.os.tag == .linux;
+
     /// The state shared between the gather and parse stages. This is
     /// a fixed ring of buffers plus the metadata to rotate ownership
     /// between the two threads. A buffer is owned by exactly one
@@ -1370,8 +1376,28 @@ pub const ReadThread = struct {
         /// remaining batches and then exits.
         done: bool = false,
 
-        /// The buffer storage itself.
-        bufs: [buffer_count][buffer_capacity]u8 = undefined,
+        /// The buffer storage itself. This is a separate mapping rather
+        /// than part of the thread's stack so that only pages that have
+        /// held output take up memory.
+        bufs: []align(std.heap.page_size_min) [buffer_capacity]u8,
+
+        /// Returns the memory of the buffers to the system. Must only be
+        /// called by the gather stage. Returns false if the parse stage
+        /// still owns a buffer, in which case this does nothing.
+        fn releaseBuffers(self: *Pipeline) bool {
+            // Only the gather stage publishes buffers, so an empty ring
+            // stays empty until we return.
+            self.mutex.lockUncancelable(global.io());
+            const empty = self.count == 0;
+            self.mutex.unlock(global.io());
+            if (!empty) return false;
+
+            const bytes = std.mem.sliceAsBytes(self.bufs);
+            posix.madvise(bytes.ptr, bytes.len, posix.MADV.DONTNEED) catch |err| {
+                log.warn("failed to release read buffers err={}", .{err});
+            };
+            return true;
+        }
     };
 
     fn threadMainPosix(fd: posix.fd_t, io: *termio.Termio, quit: posix.fd_t) void {
@@ -1404,7 +1430,16 @@ pub const ReadThread = struct {
         }
 
         // Shared pipeline
-        var pipeline: Pipeline = .{};
+        const bufs = std.heap.page_allocator.alignedAlloc(
+            [buffer_capacity]u8,
+            .fromByteUnits(std.heap.page_size_min),
+            buffer_count,
+        ) catch |err| {
+            log.err("read thread exiting, failed to allocate buffers err={}", .{err});
+            return;
+        };
+        defer std.heap.page_allocator.free(bufs);
+        var pipeline: Pipeline = .{ .bufs = bufs };
 
         // The idle self-pipe (see the Pipeline field docs). If we
         // can't create it we still run correctly, bridge polls are
@@ -1512,6 +1547,10 @@ pub const ReadThread = struct {
             .{ .fd = quit, .events = posix.POLL.IN, .revents = undefined },
             .{ .fd = pipeline.idle_read_fd, .events = posix.POLL.IN, .revents = undefined },
         };
+
+        // Whether the buffers hold enough memory to be worth releasing.
+        // Interactive output only ever touches the first page of each.
+        var releasable = false;
 
         while (true) {
             // Claim the next free buffer. This blocks only when the
@@ -1675,10 +1714,18 @@ pub const ReadThread = struct {
             // going idle. Still check the quit pipe at every batch boundary.
             const full = total == buffer_capacity;
             const fds: []posix.pollfd = if (full) pollfds[1..2] else pollfds[0..2];
-            _ = posix.poll(fds, if (full) 0 else -1) catch |err| {
+            if (comptime release_supported) {
+                if (total > std.heap.page_size_min) releasable = true;
+            }
+            const timeout: i32 = if (full) 0 else if (releasable) release_timeout_ms else -1;
+            const ready = posix.poll(fds, timeout) catch |err| {
                 log.warn("poll failed on read thread, exiting early err={}", .{err});
                 return;
             };
+            if (ready == 0 and !full) {
+                releasable = !pipeline.releaseBuffers();
+                continue;
+            }
 
             // If our quit fd is set, we're done.
             if (pollfds[1].revents & posix.POLL.IN != 0) {
