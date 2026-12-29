@@ -5072,6 +5072,9 @@ pub fn deccolm(self: *Terminal, mode: DeccolmMode) ?Stream.Action.ResizeWindow {
 ///
 /// Cell pixel dimensions must already be scaled for the current display DPI.
 pub const Resize = struct {
+    /// Reflow primary screen history separately from the visible area.
+    defer_history: bool = false,
+
     cols: size.CellCountInt,
     rows: size.CellCountInt,
     cell_size_px: ?struct {
@@ -5178,6 +5181,7 @@ pub fn resize(
         .cols = opts.cols,
         .rows = opts.rows,
         .reflow = self.modes.get(.wraparound),
+        .defer_history = opts.defer_history,
         .prompt_redraw = self.flags.shell_redraws_prompt,
         .pull_scrollback = self.flags.resize_pull_scrollback,
     });
@@ -5275,6 +5279,27 @@ pub fn resize(
         .left = 0,
         .right = opts.cols - 1,
     };
+}
+
+/// The resize revision to wait on if there is deferred history work.
+pub fn historyReflowRevision(self: *const Terminal) ?u64 {
+    // Only the primary screen supports reflow.
+    const pages = &self.screens.get(.primary).?.pages;
+    return if (pages.parked != null) pages.resize_revision else null;
+}
+
+/// Reflow a page of deferred history. Returns true if more work remains.
+pub fn reflowHistory(self: *Terminal) bool {
+    var more = self.screens.get(.primary).?.pages.reflowHistory();
+    if (self.screens.get(.alternate)) |alt| {
+        more = alt.pages.reflowHistory() or more;
+    }
+    return more;
+}
+
+/// Make the history available before computing coordinates or walking it.
+pub fn finishReflow(self: *Terminal) void {
+    while (self.reflowHistory()) {}
 }
 
 test "Terminal forwards optional scrollback limits" {

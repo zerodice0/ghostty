@@ -2052,6 +2052,8 @@ pub const CAPI = struct {
         defer core_surface.renderer_state.mutex.unlock(global.io());
 
         // If we don't have a selection, do nothing.
+        if (core_surface.io.terminal.screens.active.selection == null) return false;
+        core_surface.io.terminal.finishReflow();
         const core_sel = core_surface.io.terminal.screens.active.selection orelse return false;
 
         // Read the text from the selection.
@@ -2071,9 +2073,9 @@ pub const CAPI = struct {
         surface.core_surface.renderer_state.mutex.lockUncancelable(global.io());
         defer surface.core_surface.renderer_state.mutex.unlock(global.io());
 
-        const core_sel = sel.core(
-            surface.core_surface.renderer_state.terminal.screens.active,
-        ) orelse return false;
+        const t = surface.core_surface.renderer_state.terminal;
+        t.finishReflow();
+        const core_sel = sel.core(t.screens.active) orelse return false;
 
         return readTextLocked(surface, core_sel, result);
     }
@@ -2664,6 +2666,8 @@ pub const CAPI = struct {
             const surface = &ptr.core_surface;
             surface.renderer_state.mutex.lockUncancelable(global.io());
             defer surface.renderer_state.mutex.unlock(global.io());
+
+            surface.renderer_state.terminal.finishReflow();
 
             // Get our word selection
             const sel = sel: {

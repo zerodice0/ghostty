@@ -93,6 +93,7 @@ cursor_blink_end: ?std.Io.Timestamp = null,
 
 /// Incremental scrollback compression scheduling.
 compression: Compression = undefined,
+history_reflow: HistoryReflow,
 
 /// The surface we're rendering to.
 surface: *apprt.Surface,
@@ -181,6 +182,9 @@ pub fn init(
     var cursor_timer = try xev.Timer.init();
     errdefer cursor_timer.deinit();
 
+    var history_timer = try xev.Timer.init();
+    errdefer history_timer.deinit();
+
     // The mailbox for messaging this thread
     var mailbox = try Mailbox.create(alloc);
     errdefer mailbox.destroy(alloc);
@@ -196,6 +200,7 @@ pub fn init(
         .gpu_idle_timer = gpu_idle_timer,
         .draw_now = draw_now,
         .cursor_h = cursor_timer,
+        .history_reflow = .{ .timer = history_timer },
         .surface = surface,
         .renderer = renderer_impl,
         .state = state,
@@ -221,6 +226,7 @@ pub fn deinit(self: *Thread) void {
     if (supports_idle_release) self.gpu_idle_timer.handle.deinit();
     self.draw_now.deinit();
     self.cursor_h.deinit();
+    self.history_reflow.timer.deinit();
     if (comptime terminalpkg.compression_enabled)
         self.compression.deinit();
     self.loop.deinit();
@@ -570,6 +576,9 @@ fn wakeupCallback(
     };
 
     const t = self_.?;
+
+    // History reflow doesn't depend on rendering or surface visibility.
+    t.history_reflow.wake(t);
 
     // The timer renders everything published until then.
     if (t.pace_c.state() == .active or t.delayRender()) {
@@ -998,6 +1007,125 @@ test "cursor timer runs only when blink can change the frame" {
     state.cursor.visible = true;
     state.cursor.viewport = null;
     try testing.expect(!shouldBlink(true, true, &state.cursor, false));
+}
+
+const HistoryReflow = struct {
+    const ms = std.time.ns_per_ms;
+    const quiet_ms = 100;
+    const retry_ms = 10;
+
+    timer: xev.Timer,
+    completion: xev.Completion = .{},
+    timing: Timing = .{},
+
+    const Timing = struct {
+        revision: ?u64 = null,
+        ready_at: i96 = 0,
+
+        fn observe(self: *Timing, revision: ?u64, now: i96) void {
+            if (self.revision == revision) return;
+            self.revision = revision;
+            self.ready_at = now + quiet_ms * ms;
+        }
+
+        fn delay(self: *const Timing, now: i96) ?u64 {
+            if (self.revision == null) return null;
+            return @intCast(@divTrunc(@max(0, self.ready_at - now) + ms - 1, ms));
+        }
+    };
+
+    fn nowNs() i96 {
+        return std.Io.Timestamp.now(global.io(), .awake).nanoseconds;
+    }
+
+    fn schedule(self: *HistoryReflow, thread: *Thread, delay_ms: u64) void {
+        self.timer.run(
+            &thread.loop,
+            &self.completion,
+            delay_ms,
+            Thread,
+            thread,
+            timerCallback,
+        );
+    }
+
+    fn wake(self: *HistoryReflow, thread: *Thread) void {
+        const armed = self.completion.state() == .active;
+        const state = thread.state;
+        if (!state.mutex.tryLock()) {
+            if (!armed) self.schedule(thread, retry_ms);
+            return;
+        }
+        const revision = state.terminal.historyReflowRevision();
+        state.mutex.unlock(global.io());
+
+        const now = nowNs();
+        self.timing.observe(revision, now);
+        if (!armed) {
+            if (self.timing.delay(now)) |delay| self.schedule(thread, @max(delay, 1));
+        }
+    }
+
+    fn timerCallback(
+        thread_: ?*Thread,
+        _: *xev.Loop,
+        _: *xev.Completion,
+        result: xev.Timer.RunError!void,
+    ) xev.CallbackAction {
+        _ = result catch |err| switch (err) {
+            error.Canceled => return .disarm,
+            else => {
+                log.warn("error in history reflow timer err={}", .{err});
+                return .disarm;
+            },
+        };
+
+        const thread = thread_ orelse return .disarm;
+        const self = &thread.history_reflow;
+        if (self.step(thread)) |delay| self.schedule(thread, delay);
+        return .disarm;
+    }
+
+    fn step(self: *HistoryReflow, thread: *Thread) ?u64 {
+        const state = thread.state;
+        {
+            if (!state.mutex.tryLock()) return retry_ms;
+            defer state.mutex.unlock(global.io());
+
+            const start = nowNs();
+            const was_pending = self.timing.revision != null;
+            self.timing.observe(state.terminal.historyReflowRevision(), start);
+            if (self.timing.delay(start)) |delay| {
+                if (delay != 0) return delay;
+
+                while (state.terminal.reflowHistory()) {
+                    if (nowNs() - start >= ms) return 1;
+                }
+                self.timing.observe(null, start);
+            } else if (!was_pending) return null;
+        }
+
+        // Attaching history can change the scrollbar without changing cells.
+        thread.wakeup.notify() catch |err|
+            log.warn("error waking renderer after history reflow err={}", .{err});
+        return null;
+    }
+};
+
+test "renderer history reflow waits for the final resize" {
+    const testing = std.testing;
+    const ms = HistoryReflow.ms;
+    var timing: HistoryReflow.Timing = .{};
+    try testing.expectEqual(null, timing.delay(0));
+
+    timing.observe(1, 0);
+    try testing.expectEqual(@as(?u64, 1), timing.delay(99 * ms + 1));
+    timing.observe(2, 99 * ms);
+    timing.observe(2, 150 * ms);
+    try testing.expectEqual(@as(?u64, 49), timing.delay(150 * ms));
+    try testing.expectEqual(@as(?u64, 0), timing.delay(199 * ms));
+    timing.observe(null, 200 * ms);
+    try testing.expectEqual(null, timing.delay(200 * ms));
 }
 
 /// Schedules incremental terminal compression without waiting for the lock.

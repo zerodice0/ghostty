@@ -60,6 +60,7 @@ pub const Inspector = struct {
             surface.renderer_state.mutex.lockUncancelable(global.io());
             defer surface.renderer_state.mutex.unlock(global.io());
             const t = surface.renderer_state.terminal;
+            t.finishReflow();
 
             // Terminal info window
             {

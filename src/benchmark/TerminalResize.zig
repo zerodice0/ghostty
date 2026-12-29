@@ -13,6 +13,9 @@
 //! equivalent work. `--tracked-pins=N` adds pins spread over primary
 //! history during setup to measure the cost of tracking them through
 //! resize. With no history there are no extra pins to track.
+//! The `cols-deferred` mode uses the same cycles as `cols`, but only
+//! finishes reflowing scrollback once after the last resize. Use a large
+//! `--loops` value to amortize that one reflow over the drag.
 const TerminalResize = @This();
 
 const std = @import("std");
@@ -84,6 +87,10 @@ pub const Mode = enum {
     /// and growing unwraps them. This is the primary reflow benchmark.
     cols,
 
+    /// Like `cols`, but reflow cold history once after all resizes.
+    /// Subtract a run with `loops=0` to isolate the drag and final reflow.
+    @"cols-deferred",
+
     /// Like `cols`, but with wraparound mode disabled so the resize
     /// does not reflow. Useful as a baseline to isolate the cost of
     /// reflow itself from the rest of the resize.
@@ -128,7 +135,7 @@ pub fn benchmark(self: *TerminalResize) Benchmark {
     return .init(self, .{
         .stepFn = switch (self.opts.mode) {
             .noop => stepNoop,
-            .cols, .@"cols-no-reflow" => stepCols,
+            .cols, .@"cols-deferred", .@"cols-no-reflow" => stepCols,
             .rows => stepRows,
             .both => stepBoth,
         },
@@ -313,6 +320,7 @@ fn resizeTerminal(
     self.terminal.resize(self.alloc, .{
         .cols = cols,
         .rows = rows,
+        .defer_history = self.opts.mode == .@"cols-deferred",
         // Realistic cell pixel geometry: real apprt resizes always
         // carry it, and it exercises the pixel dimension updates.
         .cell_size_px = .{ .width = 10, .height = 20 },
@@ -348,7 +356,7 @@ fn stepCols(ptr: *anyopaque) Benchmark.Error!void {
     // resize doesn't), so pick a cycle count that makes each run long
     // enough to measure well above process startup and setup cost.
     const cycles: u64 = switch (self.opts.mode) {
-        .cols => 25,
+        .cols, .@"cols-deferred" => 25,
         .@"cols-no-reflow" => 1_500,
         else => unreachable,
     };
@@ -359,6 +367,7 @@ fn stepCols(ptr: *anyopaque) Benchmark.Error!void {
         try self.resizeTerminal(target, rows);
         try self.resizeTerminal(cols, rows);
     }
+    if (self.opts.mode == .@"cols-deferred") self.terminal.finishReflow();
 }
 
 fn stepRows(ptr: *anyopaque) Benchmark.Error!void {
@@ -407,6 +416,35 @@ test TerminalResize {
 
     const bench = impl.benchmark();
     _ = try bench.run(.once);
+}
+
+test "TerminalResize finishes deferred column reflow after the drag" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const impl = try create(alloc, .{
+        .mode = .@"cols-deferred",
+        .@"terminal-rows" = 10,
+        .@"terminal-cols" = 512,
+        .@"resize-cols" = 480,
+        .@"fill-lines" = 0,
+    });
+    defer impl.destroy(alloc);
+    try setup(impl);
+
+    // The default page size differs across builds. Fill enough whole
+    // pages rather than assuming a fixed line count will park history.
+    {
+        var stream = impl.terminal.vtStream();
+        defer stream.deinit();
+        const pages = &impl.terminal.screens.active.pages;
+        while (pages.totalPages() < 8) stream.nextSlice("scrollback line\r\n");
+    }
+
+    try impl.resizeTerminal(impl.targetCols(), impl.terminal.rows);
+    try testing.expect(impl.terminal.historyReflowRevision() != null);
+    try stepCols(impl);
+    try testing.expectEqual(impl.opts.@"terminal-cols", impl.terminal.cols);
+    try testing.expect(impl.terminal.historyReflowRevision() == null);
 }
 
 test "TerminalResize tracks pins across primary history" {

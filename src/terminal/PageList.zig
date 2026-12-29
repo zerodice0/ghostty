@@ -499,6 +499,10 @@ page_compression: IncrementalCompressionState = .{},
 /// Whole pages intersecting a viewport that does not follow the active area.
 compression_viewport: ?CompressionViewport = null,
 
+/// History that a resize set aside to be reflowed later. See
+/// `Resize.defer_history`.
+parked: ?*Parked = null,
+
 /// A node available for immediate reuse by createPage, bypassing the
 /// memory pool round trip. This is only set during column reflow
 /// (resizeCols), which destroys one source page for roughly every
@@ -576,6 +580,42 @@ rows: size.CellCountInt,
 /// only present with runtime safety enabled.
 pause_integrity_checks: if (build_options.slow_runtime_safety) usize else void =
     if (build_options.slow_runtime_safety) 0 else {},
+
+/// The oldest part of the history, taken out of `pages` by a resize so
+/// that only the rows near the active area have to be reflowed right away.
+///
+/// While history is parked it's as if it didn't exist: nothing in `pages`
+/// or `total_rows` includes it. These always hold:
+///
+///   - The viewport is the active area.
+///   - Every tracked pin is in `pages`.
+///   - Reflow ends the line at the parked boundary. A blank continuation
+///     without a prompt mark does not end a line, even without `wrap`.
+///
+/// Its pages still count towards `page_size`, and are pruned first.
+const Parked = struct {
+    /// The pages left to reflow. They may differ in width, because a
+    /// resize doesn't touch history that is already parked.
+    source: List,
+    source_rows: usize,
+
+    /// The pages reflowed so far to `cols`. They come before `source`, and
+    /// `cursor` is at the last row written.
+    done: List = .{},
+    cursor: ?ReflowCursor = null,
+    reuse_waste: usize = 0,
+
+    /// Blank rows still to be written if pruning removed the cursor's page.
+    pending_blanks: usize = 0,
+
+    /// The row count, which can change by the time the rows are reflowed.
+    fn rows(self: *const Parked) usize {
+        return self.source_rows + if (self.cursor) |*c|
+            c.total_rows + (c.new_rows -| 1)
+        else
+            self.pending_blanks;
+    }
+};
 
 /// The viewport location.
 pub const Viewport = union(enum) {
@@ -935,6 +975,19 @@ fn verifyIntegrity(self: *const PageList) IntegrityError!void {
         return IntegrityError.TotalRowsMismatch;
     }
 
+    // Parked history can only be hidden while nothing looks at it.
+    if (self.parked) |parked| {
+        assert(self.viewport == .active);
+        var rows: usize = 0;
+        var node_ = parked.source.first;
+        while (node_) |node| : (node_ = node.next) rows += node.rows();
+        assert(rows == parked.source_rows);
+        rows = 0;
+        node_ = parked.done.first;
+        while (node_) |node| : (node_ = node.next) rows += node.rows();
+        assert(rows == if (parked.cursor) |*c| c.total_rows else 0);
+    }
+
     // A line limit may only be exceeded when the oldest page also contains
     // active rows. Complete historical pages are always eligible for pruning.
     if (self.total_rows > self.rows) {
@@ -1045,6 +1098,7 @@ pub fn deinit(self: *PageList) void {
     self.tracked_pins.deinit(self.pool.alloc);
 
     // Release every page and node back to the pools, then free the pools.
+    self.dropParked();
     releasePages(&self.pool, self.pages);
     self.pool.deinit();
 }
@@ -1058,6 +1112,7 @@ pub fn deinit(self: *PageList) void {
 /// memory to fit the active area.
 pub fn reset(self: *PageList) void {
     defer self.assertIntegrity();
+    self.dropParked();
 
     // Reset discards all scrollback, so there is nothing left to compress.
     self.page_compression.reset();
@@ -1167,6 +1222,7 @@ pub fn clone(
     alloc: Allocator,
     opts: Clone,
 ) !PageList {
+    assert(self.parked == null);
     var it = self.pageIterator(
         .right_down,
         opts.top,
@@ -1309,6 +1365,19 @@ pub const Resize = struct {
     /// be truncated if the new size is smaller than the old size.
     reflow: bool = true,
 
+    /// Reflow only the rows near the active area now, and leave the rest
+    /// of the history for `reflowHistory`. The history that was left is
+    /// missing from this list until then, so the caller must call
+    /// `finishReflow` before anything looks at the history.
+    ///
+    /// Dragging a window edge resizes many times per second, and each one
+    /// would otherwise reflow the entire history to a width that is
+    /// replaced a moment later.
+    ///
+    /// Nothing is left for later if the viewport or a tracked pin is in
+    /// the history, or if there is too little history to be worth it.
+    defer_history: bool = false,
+
     /// Set this to the current cursor position in the active area. Some
     /// resize/reflow behavior depends on the cursor position.
     cursor: ?Cursor = null,
@@ -1390,9 +1459,8 @@ pub fn resize(self: *PageList, opts: Resize) Allocator.Error!void {
         self.resize_revision += 1;
     }
 
-    // Resizing forces all nodes to be decompressed today so we need to
-    // reschedule compression.
-    // TODO(mitchellh): Deferred reflow on non-viewport/non-active pages.
+    // A resize can move nodes or change their row counts, so restart
+    // compression from the new history.
     self.page_compression.reset();
     self.page_compression.markActivity();
     self.compression_viewport = null;
@@ -1410,6 +1478,26 @@ pub fn resize(self: *PageList, opts: Resize) Allocator.Error!void {
     // places and try to update it in place, we just invalidate it because
     // its too easy to get the logic wrong in here.
     self.viewport_pin_row_offset = null;
+
+    const rows = opts.rows orelse self.rows;
+    const cols_change = opts.cols != null and opts.cols.? != self.cols;
+    if (self.parked != null) {
+        if (opts.reflow and cols_change) {
+            // Parked rows never have to be reflowed to a width that we're
+            // about to replace.
+            self.unpark() catch {};
+        } else if (!opts.reflow or
+            rows -| self.rows > self.total_rows - self.rows)
+        {
+            // A taller active area takes rows from the history.
+            self.finishReflow();
+        }
+    }
+    // At width one, eager reflow loses the wide part of a wide character.
+    // Preserve that behavior instead of skipping this intermediate width.
+    if (opts.reflow and cols_change and opts.defer_history and opts.cols.? > 1) {
+        self.park(opts.cols.?, @max(rows, self.rows));
+    }
 
     if (!opts.reflow) {
         try self.resizeWithoutReflow(opts);
@@ -1448,7 +1536,9 @@ pub fn resize(self: *PageList, opts: Resize) Allocator.Error!void {
             const old_active_top = self.total_rows - self.rows;
             try self.resizeWithoutReflow(opts: {
                 var copy = opts;
-                copy.cols = self.cols;
+                // Only resize rows here. After unparking, older pages can
+                // differ in width; row trimming uses each page's own cells.
+                copy.cols = null;
                 break :opts copy;
             });
 
@@ -1568,28 +1658,7 @@ fn resizeCols(
     self.cols = cols;
 
     // Create the first node that contains our reflow.
-    const first_rewritten_node = node: {
-        const page = self.pages.first.?.page();
-        const cap = page.capacity.adjust(
-            .{ .cols = cols },
-        ) catch |err| err: {
-            comptime assert(@TypeOf(err) == error{OutOfMemory});
-
-            // We verify all maxed out page layouts work.
-            var cap = page.capacity;
-            cap.cols = cols;
-
-            // We're growing columns so we can only get less rows so use
-            // the lesser of our capacity and size so we minimize wasted
-            // rows.
-            cap.rows = @min(page.size.rows, cap.rows);
-            break :err cap;
-        };
-
-        const node = try self.createPage(.{ .cap = cap });
-        node.page().size.rows = 1;
-        break :node node;
-    };
+    const first_rewritten_node = try self.createReflowPage(self.pages.first.?.page());
 
     var source = self.pages.first;
     errdefer {
@@ -1649,11 +1718,7 @@ fn resizeCols(
             }
 
             if (!has_pins and blank_start == null and !blanking) {
-                if (page.styles.count() == 0 and page.hyperlinkCount() == 0 and page.graphemeCount() == 0) {
-                    for (rows) |*row| try reflow_cursor.reflowRow(.unmanaged, self, page, row, {}, null);
-                } else {
-                    for (rows) |*row| try reflow_cursor.reflowRow(.managed, self, page, row, {}, null);
-                }
+                try reflow_cursor.reflowPage(self, page);
             } else {
                 const cursor_pin = if (preserved_cursor) |c| c.tracked_pin else null;
                 for (rows, 0..) |*row, y| {
@@ -1691,6 +1756,10 @@ fn resizeCols(
         // log.warn("total old={} new={}", .{ self.total_rows, reflow_cursor.total_rows });
         self.total_rows = reflow_cursor.total_rows;
     }
+
+    // `park` keeps enough rows to fill the active area, unless most of
+    // them turned out to be blank.
+    if (self.total_rows < self.rows) self.finishReflow();
 
     // If our total rows is less than our active rows, we need to grow.
     // This can happen if you're growing columns such that enough active
@@ -1761,6 +1830,287 @@ fn resizeCols(
         while (req_rows > 0) {
             _ = try self.grow();
             req_rows -= 1;
+        }
+    }
+}
+
+/// Create the first page to reflow into, for text that begins in `source`.
+fn createReflowPage(self: *PageList, source: *const Page) Allocator.Error!*List.Node {
+    const cap = source.capacity.adjust(
+        .{ .cols = self.cols },
+    ) catch |err| err: {
+        comptime assert(@TypeOf(err) == error{OutOfMemory});
+
+        // We verify all maxed out page layouts work.
+        var cap = source.capacity;
+        cap.cols = self.cols;
+
+        // We're growing columns so we can only get less rows so use
+        // the lesser of our capacity and size so we minimize wasted
+        // rows.
+        cap.rows = @min(source.size.rows, cap.rows);
+        break :err cap;
+    };
+
+    const node = try self.createPage(.{ .cap = cap });
+    node.page().size.rows = 1;
+    return node;
+}
+
+/// Park the history that a resize to `cols` columns doesn't need in order
+/// to fill `rows` active rows. Does nothing if that isn't possible or if it
+/// isn't worth it.
+noinline fn park(self: *PageList, cols: size.CellCountInt, rows: size.CellCountInt) void {
+    assert(self.parked == null);
+    if (self.viewport != .active) return;
+
+    // Find the first page to keep.
+    const active = self.getTopLeft(.active);
+    const first = first: {
+        // The rows we have left at the new width, at the least. Reflow
+        // drops blank rows at the end, so if the active area is blank then
+        // the blank rows above it don't count either.
+        var kept: usize = 0;
+        var trailing = true;
+        var node = active.node;
+        var end: usize = active.y;
+        while (true) {
+            if (kept < rows) {
+                const page = node.page();
+                const page_rows = page.rows.ptr(page.memory);
+                while (trailing and end > 0) : (end -= 1) {
+                    const cells = page_rows[end - 1].cells.ptr(page.memory);
+                    if (!pagepkg.Cell.isEmptyAll(cells[0..page.size.cols])) trailing = false else continue;
+                    break;
+                }
+
+                // A line that takes n rows joins into at least 1/ratio of them.
+                kept += end / (std.math.divCeil(usize, cols, page.size.cols) catch unreachable);
+            }
+
+            const prev = node.prev orelse return;
+            if (kept >= rows) {
+                const prev_page = prev.page();
+                const last = prev_page.getRow(prev.rows() - 1);
+                // A blank continuation is skipped without a line break.
+                // Splitting there would put the next row on a new line
+                // even though eager reflow would append it to this one.
+                const ends_line = !last.wrap and !(last.wrap_continuation and
+                    last.semantic_prompt == .none and
+                    pagepkg.Cell.nonEmptyPrefixLen(prev_page.getCells(last)) == 0);
+                if (ends_line and !node.page().getRow(0).wrap_continuation) break :first node;
+            }
+            node = prev;
+            end = node.rows();
+        }
+    };
+
+    // Reflowing a few pages takes no longer than parking them.
+    {
+        var node = first;
+        for (0..4) |_| node = node.prev orelse return;
+    }
+
+    // Tracked pins have to stay in the list.
+    for (self.tracked_pins.keys()) |p| {
+        if (p == self.viewport_pin) continue;
+        var node: ?*List.Node = first;
+        const found = while (node) |n| : (node = n.next) {
+            if (n == p.node) break true;
+        } else false;
+        if (!found) return;
+    }
+
+    const parked = self.pool.alloc.create(Parked) catch return;
+
+    // The viewport pin has no meaning while the viewport is active.
+    self.viewport_pin.* = .{ .node = active.node, .y = active.y };
+
+    var kept_rows: usize = 0;
+    var node: ?*List.Node = first;
+    while (node) |n| : (node = n.next) kept_rows += n.rows();
+
+    const last = first.prev.?;
+    parked.* = .{
+        .source = .{ .first = self.pages.first, .last = last },
+        .source_rows = self.total_rows - kept_rows,
+    };
+    self.parked = parked;
+    last.next = null;
+    first.prev = null;
+    self.pages.first = first;
+    self.total_rows = kept_rows;
+    self.node_revision += 1;
+}
+
+/// Put all parked history back as it is. Pages keep the width they have, so
+/// the caller must reflow the whole list after this.
+noinline fn unpark(self: *PageList) Allocator.Error!void {
+    if (self.parked == null) return;
+
+    // We can only stop reflowing at the end of a line.
+    while (self.parked.?.cursor) |*cursor| {
+        const next = self.parked.?.source.first orelse break;
+        if (cursor.new_rows > 0 and !next.page().getRow(0).wrap_continuation) break;
+        try self.reflowParkedPage();
+    }
+    try self.flushParked();
+
+    const parked = self.parked.?;
+    defer self.pool.alloc.destroy(parked);
+    self.parked = null;
+    self.prependPages(parked.source);
+    self.prependPages(parked.done);
+    self.total_rows += parked.rows();
+    self.node_revision += 1;
+}
+
+/// Reflow one page of the history that `resize` left for later. Returns true
+/// if there is more left to do.
+pub fn reflowHistory(self: *PageList) bool {
+    if (self.parked == null) return false;
+    defer self.assertIntegrity();
+
+    if (self.parked.?.source.first != null) self.reflowParkedPage() catch return false;
+    if (self.parked.?.source.first != null) return true;
+    self.flushParked() catch return false;
+
+    const parked = self.parked.?;
+    defer self.pool.alloc.destroy(parked);
+    self.parked = null;
+    self.prependPages(parked.done);
+    self.total_rows += parked.rows();
+    self.node_revision += 1;
+
+    self.page_compression.reset();
+    self.page_compression.markActivity();
+    self.limits.enforce(self, .lines, .reclaim);
+    return false;
+}
+
+/// Reflow all the history that `resize` left for later. If we run out of
+/// memory then the history is lost.
+pub fn finishReflow(self: *PageList) void {
+    while (self.reflowHistory()) {}
+}
+
+/// Reflow the next parked page, of which there must be one.
+fn reflowParkedPage(self: *PageList) Allocator.Error!void {
+    errdefer {
+        log.warn("history lost, out of memory during reflow", .{});
+        self.dropParked();
+    }
+
+    const parked = self.parked.?;
+    const node = parked.source.first.?;
+    const page = node.page();
+    if (parked.cursor == null) try self.startParkedCursor(parked, page);
+    const cursor = &parked.cursor.?;
+
+    // The cursor adds its pages to `self.pages`.
+    self.pauseIntegrityChecks(true);
+    defer self.pauseIntegrityChecks(false);
+    const pages = self.pages;
+    self.pages = parked.done;
+    defer {
+        parked.done = self.pages;
+        self.pages = pages;
+    }
+
+    const rows = node.rows();
+    const next = node.next;
+    var pins: ReflowPins = .{};
+    _ = pins.startPage(node);
+    cursor.startSource(page);
+    const reused = try cursor.reusePage(self, node, &pins, &parked.reuse_waste);
+    if (!reused) try cursor.reflowPage(self, page);
+
+    parked.source.first = next;
+    if (next) |n| n.prev = null else parked.source.last = null;
+    parked.source_rows -= rows;
+    if (!reused) self.destroyNode(node);
+}
+
+fn startParkedCursor(self: *PageList, parked: *Parked, page: *const Page) Allocator.Error!void {
+    const first = try self.createReflowPage(page);
+    parked.done = .{ .first = first, .last = first };
+    parked.cursor = .init(first);
+    parked.cursor.?.new_rows = parked.pending_blanks;
+    parked.pending_blanks = 0;
+}
+
+/// Write the blank rows at the end of what was reflowed so far. They are
+/// deferred because they are dropped at the end of the screen, but parked
+/// history always has rows after it.
+fn flushParked(self: *PageList) Allocator.Error!void {
+    errdefer {
+        log.warn("history lost, out of memory during reflow", .{});
+        self.dropParked();
+    }
+
+    const parked = self.parked.?;
+    if (parked.cursor == null) {
+        if (parked.pending_blanks == 0) return;
+        try self.startParkedCursor(parked, self.pages.first.?.page());
+    }
+    const cursor = &parked.cursor.?;
+    assert(cursor.new_rows >= 1);
+    self.pauseIntegrityChecks(true);
+    defer self.pauseIntegrityChecks(false);
+    const pages = self.pages;
+    self.pages = parked.done;
+    defer {
+        parked.done = self.pages;
+        self.pages = pages;
+    }
+    while (cursor.new_rows > 1) : (cursor.new_rows -= 1) {
+        try cursor.cursorScrollOrNewPage(self, cursor.page);
+    }
+}
+
+fn prependPages(self: *PageList, list: List) void {
+    const last = list.last orelse return;
+    const first = self.pages.first.?;
+    last.next = first;
+    first.prev = last;
+    self.pages.first = list.first;
+}
+
+/// Destroy the oldest parked page. There must be parked history.
+fn pruneParked(self: *PageList) void {
+    const parked = self.parked.?;
+    const node = node: {
+        const cursor = if (parked.cursor) |*c| c else {
+            parked.pending_blanks = 0;
+            const node = parked.source.popFirst().?;
+            parked.source_rows -= node.rows();
+            break :node node;
+        };
+
+        const node = parked.done.popFirst().?;
+        if (node == cursor.node) {
+            parked.pending_blanks = cursor.new_rows -| 1;
+            parked.cursor = null;
+            parked.reuse_waste = 0;
+        } else {
+            cursor.total_rows -= node.rows();
+        }
+        break :node node;
+    };
+    self.destroyNode(node);
+    if (parked.cursor == null and parked.source.first == null) self.dropParked();
+}
+
+/// Destroy all parked history.
+fn dropParked(self: *PageList) void {
+    const parked = self.parked orelse return;
+    defer self.pool.alloc.destroy(parked);
+    self.parked = null;
+    for ([_]List{ parked.done, parked.source }) |list| {
+        var it = list.first;
+        while (it) |node| {
+            it = node.next;
+            self.destroyNode(node);
         }
     }
 }
@@ -2101,6 +2451,20 @@ const ReflowCursor = struct {
     }
 
     const RowMode = enum { unmanaged, managed, pinned };
+
+    /// Reflow every row of a page that has no tracked pins.
+    fn reflowPage(
+        self: *ReflowCursor,
+        list: *PageList,
+        page: *const Page,
+    ) Allocator.Error!void {
+        const rows = page.rows.ptr(page.memory)[0..page.size.rows];
+        if (page.styles.count() == 0 and page.hyperlinkCount() == 0 and page.graphemeCount() == 0) {
+            for (rows) |*row| try self.reflowRow(.unmanaged, list, page, row, {}, null);
+        } else {
+            for (rows) |*row| try self.reflowRow(.managed, list, page, row, {}, null);
+        }
+    }
 
     /// Reflow the provided row in to this cursor.
     fn reflowRow(
@@ -3790,9 +4154,8 @@ pub const Scroll = union(enum) {
     pin: Pin,
 };
 
-/// Scroll the viewport. This will never create new scrollback, allocate
-/// pages, etc. This can only be used to move the viewport within the
-/// previously allocated pages.
+/// Scroll the viewport within existing rows. Moving away from the active
+/// area requires finishing any deferred history reflow first.
 pub fn scroll(self: *PageList, behavior: Scroll) void {
     defer self.assertIntegrity();
 
@@ -3802,6 +4165,8 @@ pub fn scroll(self: *PageList, behavior: Scroll) void {
         self.refreshCompressionCursor();
         return;
     }
+
+    if (behavior != .active) self.finishReflow();
 
     // When the viewport moves, a new pass must reconsider the pages that
     // left it. A clamped scroll, such as following output at the bottom,
@@ -4403,9 +4768,11 @@ pub fn scrollbar(self: *PageList) Scrollbar {
         .len = self.rows,
     };
 
+    // Parked history is about to come back, so it keeps its place.
+    const parked = if (self.parked) |p| p.rows() else 0;
     return .{
-        .total = self.total_rows,
-        .offset = self.viewportRowOffset(),
+        .total = parked + self.total_rows,
+        .offset = parked + self.viewportRowOffset(),
         .len = self.rows, // Length is always rows
     };
 }
@@ -4532,6 +4899,7 @@ pub fn setMaxBytes(self: *PageList, max: ?usize) void {
 /// and a page which overlaps the active area is never split for enforcement.
 pub fn setMaxLines(self: *PageList, max: ?usize) void {
     defer self.assertIntegrity();
+    self.finishReflow();
 
     self.limits.set(.lines, max);
     self.limits.enforce(self, .lines, .reclaim);
@@ -4587,6 +4955,14 @@ pub fn grow(self: *PageList) Allocator.Error!?*List.Node {
     const pooled = layout.total_size <= std_size;
     const new_size = if (pooled) PagePool.item_size else layout.total_size;
 
+    // Parked history is older than our first page, so it's pruned first. As
+    // below, a new page only prunes one page. A narrower width can need more
+    // pages than the limit allows, and if we pruned them all then the history
+    // would be gone after making the window wide again.
+    const over = self.page_size + new_size > self.limits.max(.bytes);
+    const prune_parked = over and self.parked != null;
+    if (prune_parked) self.pruneParked();
+
     // If allocation would exceed our max size, we prune the first page.
     // When the first page and the new page both come from the pool, we
     // reuse the first page's pool item instead of allocating a new one.
@@ -4597,7 +4973,7 @@ pub fn grow(self: *PageList) Allocator.Error!?*List.Node {
     // initial allocation.
     if (self.pages.first != null and
         self.pages.first != self.pages.last and
-        self.page_size + new_size > self.limits.max(.bytes))
+        over and !prune_parked)
     prune: {
         const first = self.pages.popFirst().?;
         assert(first != last);
@@ -6828,6 +7204,7 @@ pub fn eraseHistory(
     self: *PageList,
     bl_pt: ?point.Point,
 ) void {
+    if (bl_pt != null) self.finishReflow();
     self.eraseRows(.{ .history = .{} }, bl_pt);
 }
 
@@ -6865,6 +7242,7 @@ fn eraseRows(
     // Erased history rows are gone for good, so mark the pins that pointed
     // to them as garbage.
     const discard = tl_pt == .history;
+    if (discard) self.dropParked();
 
     // A pageIterator iterates one page at a time from the back forward.
     // "back" here is in terms of scrollback, but actually the front of the
@@ -8491,6 +8869,12 @@ const Limits = struct {
     ) void {
         if (!self.exceeded(pagelist, key)) return;
 
+        // Parked history is older than the first page.
+        while (pagelist.parked != null) {
+            pagelist.pruneParked();
+            if (!self.exceeded(pagelist, key)) return;
+        }
+
         // A partially constructed clone can temporarily contain fewer rows than
         // its active area. It has no scrollback to prune.
         if (pagelist.total_rows <= pagelist.rows) return;
@@ -9740,6 +10124,470 @@ fn growColdPagesForTest(self: *PageList, count: usize) !void {
         if (cold_count >= count) return;
         _ = try self.grow();
     }
+}
+
+const DeferredReflowTest = struct {
+    const Terminal = @import("Terminal.zig");
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const width = 120;
+    const height = 12;
+
+    fn init(terminal: *Terminal) !void {
+        terminal.* = try .init(testing.io, alloc, .{
+            .cols = width,
+            .rows = height,
+            .max_scrollback_bytes = 16 * 1024 * 1024,
+        });
+    }
+
+    fn pages(terminal: *Terminal) *PageList {
+        return &terminal.screens.get(.primary).?.pages;
+    }
+
+    fn writeLine(stream: anytype, random: std.Random) void {
+        if (random.uintLessThan(u8, 7) == 0) {
+            stream.nextSlice("\r\n");
+            return;
+        }
+
+        if (random.boolean()) stream.nextSlice("\x1b]133;A\x07$ \x1b]133;B\x07");
+        if (random.boolean()) stream.nextSlice("\x1b[1;38;2;12;34;56m");
+        if (random.boolean()) stream.nextSlice("\x1b]8;id=test;https://example.test/\x07!\x1b]8;;\x07");
+        const fragment = "abcdef 界 e\u{0301} ghi  ";
+        for (0..random.intRangeAtMost(usize, 1, 17)) |_| stream.nextSlice(fragment);
+        stream.nextSlice("!\x1b[m\x1b]133;C\x07\r\n");
+    }
+
+    fn fill(terminal: *Terminal) !void {
+        const screen = terminal.screens.active;
+        const list = &screen.pages;
+        try list.growColdPagesForTest(14);
+
+        var prng: std.Random.DefaultPrng = .init(0x5041_524B);
+        const random = prng.random();
+        var continuation = false;
+        var prompt = false;
+        var node = list.pages.first;
+        while (node) |n| : (node = n.next) {
+            const page = n.page();
+            for (0..page.size.rows) |y| {
+                const row = page.getRow(y);
+                const first = y == 0;
+                const last = y + 1 == page.size.rows;
+                if (!first and !continuation and random.uintLessThan(u8, 5) == 0) continue;
+                if (!continuation) prompt = random.uintLessThan(u8, 5) == 0;
+                row.semantic_prompt = if (prompt) (if (continuation) .prompt_continuation else .prompt) else .none;
+                row.wrap_continuation = continuation;
+                row.wrap = if (last)
+                    n.next != null and random.uintLessThan(u8, 3) == 0
+                else
+                    random.boolean();
+                row.blank = false;
+                continuation = row.wrap;
+
+                const cells = page.getCells(row);
+                const len = if (row.wrap or row.wrap_continuation)
+                    width
+                else
+                    random.intRangeAtMost(usize, 16, width);
+                for (cells[0..len]) |*cell| cell.* = .init(random.intRangeAtMost(u21, 'a', 'z'));
+                if (first) {
+                    // One of each managed cell kind per page keeps the test
+                    // fast with the expensive page integrity checks enabled.
+                    cells[3] = .init('e');
+                    try page.appendGrapheme(row, &cells[3], 0x0301);
+                    cells[7] = .init(0x4E00);
+                    cells[7].wide = .wide;
+                    cells[8] = .{ .wide = .spacer_tail };
+                    cells[10].style_id = try page.styles.add(page.memory, .{
+                        .flags = .{ .bold = true },
+                        .fg_color = .rgb(.{ .r = 12, .g = 34, .b = 56 }),
+                    });
+                    row.styled = true;
+                    var uri = "https://example.test/".*;
+                    const link = try page.insertHyperlink(.{ .id = .{ .implicit = 1 }, .uri = &uri });
+                    try page.setHyperlink(row, &cells[11], link);
+                }
+            }
+        }
+
+        screen.cursor.page_pin.* = list.getBottomRight(.active).?.left(width - 1);
+        screen.cursorReload();
+    }
+
+    fn resize(terminal: *Terminal, cols: size.CellCountInt, rows: size.CellCountInt, deferred: bool) !void {
+        try terminal.resize(alloc, .{ .cols = cols, .rows = rows, .defer_history = deferred });
+    }
+
+    fn compare(eager: *Terminal, deferred: *Terminal) !void {
+        const a = pages(eager);
+        const b = pages(deferred);
+        try a.verifyIntegrity();
+        try b.verifyIntegrity();
+        try testing.expectEqual(a.total_rows, b.total_rows);
+        try testing.expectEqual(a.rows, b.rows);
+        try testing.expectEqual(a.cols, b.cols);
+        const ac = eager.screens.active.cursor;
+        const bc = deferred.screens.active.cursor;
+        try testing.expectEqual(ac.x, bc.x);
+        try testing.expectEqual(ac.y, bc.y);
+        try testing.expectEqual(ac.pending_wrap, bc.pending_wrap);
+
+        var ai = a.rowIterator(.right_down, .{ .screen = .{} }, null);
+        var bi = b.rowIterator(.right_down, .{ .screen = .{} }, null);
+        while (ai.next()) |ap| {
+            const bp = bi.next().?;
+            const a_page = ap.node.page();
+            const b_page = bp.node.page();
+            const ar = a_page.getRow(ap.y);
+            const br = b_page.getRow(bp.y);
+            try testing.expectEqual(ar.wrap, br.wrap);
+            try testing.expectEqual(ar.wrap_continuation, br.wrap_continuation);
+            try testing.expectEqual(ar.semantic_prompt, br.semantic_prompt);
+            for (a_page.getCells(ar), b_page.getCells(br)) |*a_cell, *b_cell| {
+                var av = a_cell.*;
+                var bv = b_cell.*;
+                av.style_id = 0;
+                bv.style_id = 0;
+                try testing.expectEqual(@as(u64, @bitCast(av)), @as(u64, @bitCast(bv)));
+                const a_style = if (a_cell.style_id == 0)
+                    stylepkg.Style{}
+                else
+                    a_page.styles.get(a_page.memory, a_cell.style_id).*;
+                const b_style = if (b_cell.style_id == 0)
+                    stylepkg.Style{}
+                else
+                    b_page.styles.get(b_page.memory, b_cell.style_id).*;
+                try testing.expectEqual(a_style, b_style);
+                if (a_cell.hasGrapheme()) try testing.expectEqualSlices(
+                    u21,
+                    a_page.lookupGrapheme(a_cell).?,
+                    b_page.lookupGrapheme(b_cell).?,
+                );
+                if (a_cell.hyperlink) {
+                    const ah = a_page.hyperlink_set.get(a_page.memory, a_page.lookupHyperlink(a_cell).?);
+                    const bh = b_page.hyperlink_set.get(b_page.memory, b_page.lookupHyperlink(b_cell).?);
+                    try testing.expect(ah.eql(a_page.memory, bh, b_page.memory));
+                }
+            }
+        }
+        try testing.expect(bi.next() == null);
+    }
+};
+
+test "PageList deferred reflow matches eager reflow across a resize burst" {
+    const F = DeferredReflowTest;
+    var a: F.Terminal = undefined;
+    var b: F.Terminal = undefined;
+    try F.init(&a);
+    defer a.deinit(F.alloc);
+    try F.init(&b);
+    defer b.deinit(F.alloc);
+    try F.fill(&a);
+    try F.fill(&b);
+
+    var a_stream = a.vtStream();
+    defer a_stream.deinit();
+    var b_stream = b.vtStream();
+    defer b_stream.deinit();
+    var rng: std.Random.DefaultPrng = .init(0x5245_5349_5A45);
+    const random = rng.random();
+
+    for (0..24) |i| {
+        const cols = random.intRangeAtMost(size.CellCountInt, 74, 165);
+        const rows = random.intRangeAtMost(size.CellCountInt, 8, 20);
+        try F.resize(&a, cols, rows, false);
+        try F.resize(&b, cols, rows, true);
+        if (i == 0) try F.testing.expect(F.pages(&b).parked != null);
+        if (random.boolean()) _ = b.reflowHistory();
+        if (random.boolean()) {
+            // Replay exactly the same output on both terminals.
+            const seed = random.int(u64);
+            var ar: std.Random.DefaultPrng = .init(seed);
+            var br: std.Random.DefaultPrng = .init(seed);
+            F.writeLine(&a_stream, ar.random());
+            F.writeLine(&b_stream, br.random());
+        }
+        if (i % 6 == 5) {
+            b.finishReflow();
+            try F.compare(&a, &b);
+        }
+    }
+}
+
+test "PageList deferred reflow parks again after partial progress" {
+    const F = DeferredReflowTest;
+    var t: F.Terminal = undefined;
+    try F.init(&t);
+    defer t.deinit(F.alloc);
+    try F.fill(&t);
+
+    const pages = F.pages(&t);
+    try F.resize(&t, 138, F.height, true);
+    try F.testing.expect(pages.parked != null);
+    try F.testing.expect(t.reflowHistory());
+    try F.testing.expect(pages.parked.?.done.first != null);
+    try F.resize(&t, 88, F.height - 2, true);
+    try F.testing.expect(pages.parked != null);
+    try F.testing.expectEqual(@as(size.CellCountInt, 88), pages.pages.first.?.cols());
+
+    try F.resize(&t, 88, F.height, true);
+    try F.testing.expect(pages.parked != null);
+    try F.resize(&t, 88, @intCast(pages.total_rows + 1), true);
+    try F.testing.expect(pages.parked == null);
+    try F.testing.expect(pages.total_rows >= pages.rows);
+}
+
+test "PageList deferred reflow preserves cleared active rows" {
+    const F = DeferredReflowTest;
+    var a: F.Terminal = undefined;
+    var b: F.Terminal = undefined;
+    try F.init(&a);
+    defer a.deinit(F.alloc);
+    try F.init(&b);
+    defer b.deinit(F.alloc);
+    try F.fill(&a);
+    try F.fill(&b);
+    for ([_]*F.Terminal{ &a, &b }) |t| {
+        var stream = t.vtStream();
+        defer stream.deinit();
+        stream.nextSlice("\x1b[22J\x1b[H");
+    }
+
+    try F.resize(&a, 151, F.height, false);
+    try F.resize(&b, 151, F.height, true);
+    b.finishReflow();
+    try F.compare(&a, &b);
+}
+
+test "PageList deferred reflow never parks after a skipped blank continuation" {
+    const F = DeferredReflowTest;
+    var a: F.Terminal = undefined;
+    var b: F.Terminal = undefined;
+    try F.init(&a);
+    defer a.deinit(F.alloc);
+    try F.init(&b);
+    defer b.deinit(F.alloc);
+    var expected_last: *Node = undefined;
+    for ([_]*F.Terminal{ &a, &b }) |t| {
+        try F.fill(t);
+        const active = F.pages(t).getTopLeft(.active);
+        try F.testing.expectEqual(@as(size.CellCountInt, 0), active.y);
+        const kept = active.node.prev.?;
+        const skipped = kept.prev.?;
+        const ends_line = skipped.prev.?;
+        expected_last = ends_line;
+
+        const page = skipped.page();
+        const wrapped = page.getRow(page.size.rows - 2);
+        page.resetRow(wrapped);
+        wrapped.blank = false;
+        wrapped.wrap = true;
+        @memset(page.getCells(wrapped), .init('x'));
+        const blank = page.getRow(page.size.rows - 1);
+        page.resetRow(blank);
+        blank.wrap_continuation = true;
+        kept.page().getRow(0).wrap_continuation = false;
+        page.getRow(0).wrap_continuation = false;
+
+        const prefix = ends_line.page();
+        const end = prefix.getRow(prefix.size.rows - 1);
+        prefix.resetRow(end);
+        end.blank = false;
+        prefix.getCells(end)[0] = .init('y');
+    }
+
+    try F.resize(&a, 94, F.height, false);
+    try F.resize(&b, 94, F.height, true);
+    try F.testing.expectEqual(expected_last, F.pages(&b).parked.?.source.last.?);
+    b.finishReflow();
+    try F.compare(&a, &b);
+}
+
+test "PageList deferred reflow never parks across a wrapped line" {
+    const F = DeferredReflowTest;
+    var t: F.Terminal = undefined;
+    try F.init(&t);
+    defer t.deinit(F.alloc);
+    var stream = t.vtStream();
+    defer stream.deinit();
+    const pages = F.pages(&t);
+    const fragment: [120]u8 = @splat('x');
+    while (pages.totalPages() < 8) stream.nextSlice(&fragment);
+    try F.resize(&t, 148, F.height, true);
+    try F.testing.expect(pages.parked == null);
+}
+
+test "PageList deferred reflow keeps historical pins and viewports accessible" {
+    const F = DeferredReflowTest;
+    var t: F.Terminal = undefined;
+    try F.init(&t);
+    defer t.deinit(F.alloc);
+    try F.fill(&t);
+
+    const pages = F.pages(&t);
+    {
+        const tracked = try pages.trackPin(pages.getTopLeft(.history));
+        defer pages.untrackPin(tracked);
+        try F.resize(&t, 138, F.height, true);
+        try F.testing.expect(pages.parked == null);
+        try F.testing.expect(pages.pinIsValid(tracked.*));
+    }
+
+    pages.scroll(.{ .row = 1 });
+    try F.testing.expect(pages.viewport == .pin);
+    try F.resize(&t, 155, F.height, true);
+    try F.testing.expect(pages.parked == null);
+    try F.testing.expect(pages.viewport == .pin);
+
+    pages.scroll(.active);
+    try F.resize(&t, 138, F.height, true);
+    try F.testing.expect(pages.parked != null);
+    try F.testing.expect(pages.scrollbar().total > pages.total_rows);
+    pages.scroll(.{ .delta_row = -1 });
+    try F.testing.expect(pages.parked == null);
+    try F.testing.expectEqual(pages.total_rows - pages.rows - 1, pages.scrollbar().offset);
+}
+
+test "PageList deferred reflow prunes parked history before new output" {
+    const F = DeferredReflowTest;
+    var t: F.Terminal = undefined;
+    try F.init(&t);
+    defer t.deinit(F.alloc);
+    try F.fill(&t);
+
+    const pages = F.pages(&t);
+    try F.resize(&t, 102, F.height, true);
+    try F.testing.expect(pages.parked != null);
+    try F.testing.expect(t.reflowHistory());
+    const limit = pages.page_size - pages.parked.?.done.first.?.mappingSize();
+    pages.setMaxBytes(limit);
+    try F.testing.expect(pages.parked != null);
+    try F.testing.expect(pages.page_size <= limit);
+
+    const source = pages.parked.?.source_rows;
+    var stream = t.vtStream();
+    defer stream.deinit();
+    while (pages.parked != null and pages.parked.?.source_rows == source) {
+        stream.nextSlice("more output\r\n");
+    }
+    t.finishReflow();
+}
+
+test "PageList deferred reflow keeps history over the byte limit like eager reflow" {
+    const F = DeferredReflowTest;
+    var a: F.Terminal = undefined;
+    var b: F.Terminal = undefined;
+    try F.init(&a);
+    defer a.deinit(F.alloc);
+    try F.init(&b);
+    defer b.deinit(F.alloc);
+    try F.fill(&a);
+    try F.fill(&b);
+
+    // Fill the limit, so that a narrower width needs more than it allows.
+    for ([_]*F.Terminal{ &a, &b }) |t| {
+        const pages = F.pages(t);
+        pages.setMaxBytes(pages.page_size);
+    }
+    for ([_]size.CellCountInt{ 50, F.width }) |cols| {
+        try F.resize(&a, cols, F.height, false);
+        try F.resize(&b, cols, F.height, true);
+        try F.testing.expect(F.pages(&b).parked != null);
+        b.finishReflow();
+        try F.compare(&a, &b);
+    }
+}
+
+test "PageList deferred reflow applies the line limit at completion" {
+    const F = DeferredReflowTest;
+    var t: F.Terminal = undefined;
+    try F.init(&t);
+    defer t.deinit(F.alloc);
+    try F.fill(&t);
+    const pages = F.pages(&t);
+    // A narrower grid creates more physical rows at the same line limit.
+    pages.setMaxLines(pages.total_rows - pages.rows);
+    try F.resize(&t, 76, F.height, true);
+    try F.testing.expect(pages.parked != null);
+    t.finishReflow();
+    try F.testing.expect(pages.total_rows - pages.rows <= pages.limits.max(.lines));
+}
+
+test "PageList deferred reflow erases resets and frees parked history" {
+    const F = DeferredReflowTest;
+    for ([_]enum { erase, reset, deinit }{ .erase, .reset, .deinit }) |op| {
+        var t: F.Terminal = undefined;
+        try F.init(&t);
+        defer t.deinit(F.alloc);
+        try F.fill(&t);
+        const pages = F.pages(&t);
+        try F.resize(&t, 138, F.height, true);
+        try F.testing.expect(pages.parked != null);
+        try F.testing.expect(t.reflowHistory());
+        switch (op) {
+            .erase => pages.eraseHistory(null),
+            .reset => t.fullReset(),
+            .deinit => continue,
+        }
+        try F.testing.expect(pages.parked == null);
+        try F.testing.expectEqual(@as(usize, pages.rows), pages.total_rows);
+    }
+}
+
+test "PageList deferred reflow reads compressed source pages" {
+    const F = DeferredReflowTest;
+    if (!terminal_mem.canReclaim(.strict)) return error.SkipZigTest;
+
+    var a: F.Terminal = undefined;
+    var b: F.Terminal = undefined;
+    try F.init(&a);
+    defer a.deinit(F.alloc);
+    try F.init(&b);
+    defer b.deinit(F.alloc);
+    try F.fill(&a);
+    try F.fill(&b);
+    const pages = F.pages(&b);
+    _ = pages.compress(.full);
+    try F.testing.expect(pages.pages.first.?.isCompressed());
+
+    try F.resize(&a, 138, F.height, false);
+    try F.resize(&b, 138, F.height, true);
+    try F.testing.expect(pages.parked.?.source.first.?.isCompressed());
+    try F.testing.expect(b.reflowHistory());
+    _ = pages.compress(.live);
+    b.finishReflow();
+    try F.compare(&a, &b);
+}
+
+test "PageList deferred reflow drops parked history on allocation failure" {
+    const F = DeferredReflowTest;
+    var t: F.Terminal = undefined;
+    try F.init(&t);
+    defer t.deinit(F.alloc);
+    try F.fill(&t);
+    const pages = F.pages(&t);
+    try F.resize(&t, 138, F.height, true);
+    try F.testing.expect(pages.parked != null);
+
+    var held: std.ArrayList(PagePool.ItemPtr) = .empty;
+    defer {
+        for (held.items) |item| pages.pool.pages.destroy(item);
+        held.deinit(F.alloc);
+    }
+    while (pages.pool.pages.freeCount() > 0) {
+        try held.append(F.alloc, try pages.pool.pages.create());
+    }
+    const page_alloc = pages.pool.pages.allocator;
+    var failing: std.testing.FailingAllocator = .init(page_alloc, .{ .fail_index = 0 });
+    pages.pool.pages.allocator = failing.allocator();
+    defer pages.pool.pages.allocator = page_alloc;
+    const rows = pages.total_rows;
+    try F.testing.expect(!t.reflowHistory());
+    try F.testing.expect(failing.has_induced_failure);
+    try F.testing.expect(pages.parked == null);
+    try F.testing.expectEqual(rows, pages.total_rows);
 }
 
 /// Fill the current tail page to capacity without allocating a successor.

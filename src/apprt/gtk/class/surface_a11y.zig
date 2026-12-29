@@ -258,8 +258,9 @@ fn buildSnapshot(
     core_surface.renderer_state.mutex.lockUncancelable(global.io());
     defer core_surface.renderer_state.mutex.unlock(global.io());
 
-    const screen: *terminal.Screen =
-        core_surface.renderer_state.terminal.screens.active;
+    const t = core_surface.renderer_state.terminal;
+    t.finishReflow();
+    const screen: *terminal.Screen = t.screens.active;
 
     a11y.text.build(alloc, snap, screen) catch |err| {
         log.warn("ax text build failed: {}", .{err});

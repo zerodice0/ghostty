@@ -295,6 +295,7 @@ pub const TerminalSearch = struct {
         t: *Terminal,
         active_dirty: bool,
     ) void {
+        t.finishReflow();
         const alloc = self.alloc;
 
         // Update our active screen

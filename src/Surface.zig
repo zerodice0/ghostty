@@ -2075,7 +2075,7 @@ pub fn dumpText(
 }
 
 /// Same as `dumpText` but assumes the renderer state mutex is already
-/// held.
+/// held. Restore deferred history before resolving the selection.
 pub fn dumpTextLocked(
     self: *Surface,
     alloc: Allocator,
@@ -2204,6 +2204,7 @@ pub fn hasSelection(self: *const Surface) bool {
 pub fn selectionString(self: *Surface, alloc: Allocator) !?[:0]const u8 {
     self.renderer_state.mutex.lockUncancelable(global.io());
     defer self.renderer_state.mutex.unlock(global.io());
+    self.io.terminal.finishReflow();
     const sel = self.io.terminal.screens.active.selection orelse return null;
     return try self.io.terminal.screens.active.selectionString(alloc, .{
         .sel = sel,
@@ -4053,6 +4054,7 @@ pub fn mouseButtonCallback(
     if (button == .left and action == .release) {
         self.renderer_state.mutex.lockUncancelable(global.io());
         defer self.renderer_state.mutex.unlock(global.io());
+        self.io.terminal.finishReflow();
 
         // The selection gesture tracks whether a press became a drag by
         // comparing the release cell to the original press cell. Resolve the
@@ -4170,7 +4172,8 @@ pub fn mouseButtonCallback(
         self.renderer_state.mutex.lockUncancelable(global.io());
         defer self.renderer_state.mutex.unlock(global.io());
         const t: *terminal.Terminal = self.renderer_state.terminal;
-        const screen: *terminal.Screen = self.renderer_state.terminal.screens.active;
+        t.finishReflow();
+        const screen: *terminal.Screen = t.screens.active;
 
         const pos = try self.rt_surface.getCursorPos();
         const pin = pin: {
@@ -4269,6 +4272,7 @@ pub fn mouseButtonCallback(
     if (button == .right and action == .press) sel: {
         self.renderer_state.mutex.lockUncancelable(global.io());
         defer self.renderer_state.mutex.unlock(global.io());
+        self.io.terminal.finishReflow();
 
         // Get our viewport pin
         const screen: *terminal.Screen = self.renderer_state.terminal.screens.active;
@@ -4394,6 +4398,8 @@ fn maybePromptClick(self: *Surface) !bool {
     // If we have a selection currently, then releasing the mouse completes
     // the selection and we don't do prompt moving.
     if (screen.selection != null) return false;
+
+    t.finishReflow();
 
     // Get the pin for our mouse click.
     const pos = try self.rt_surface.getCursorPos();
@@ -4631,6 +4637,7 @@ fn mouseModsWithCapture(self: *Surface, mods: input.Mods) input.Mods {
 ///
 /// Requires the renderer state mutex is held.
 fn processLinks(self: *Surface, pos: apprt.CursorPos) !bool {
+    self.io.terminal.finishReflow();
     const link = try self.linkAtPos(pos) orelse return false;
     switch (link.action) {
         .open => {
@@ -4897,6 +4904,7 @@ pub fn cursorPosCallback(
         // selection.
         const t: *terminal.Terminal = self.renderer_state.terminal;
         if (self.mouse.activeLeftClickPin(&t.screens) == null) break :select;
+        t.finishReflow();
 
         // All roads lead to requiring a re-render at this point.
         try self.queueRender();
@@ -5242,6 +5250,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
         .copy_to_clipboard => |format| {
             self.renderer_state.mutex.lockUncancelable(global.io());
             defer self.renderer_state.mutex.unlock(global.io());
+            self.io.terminal.finishReflow();
 
             if (self.io.terminal.screens.active.selection) |sel| {
                 try self.copySelectionToClipboards(
@@ -5270,6 +5279,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
             self.renderer_state.mutex.lockUncancelable(global.io());
             defer self.renderer_state.mutex.unlock(global.io());
+            self.io.terminal.finishReflow();
             if (try self.linkAtPos(pos)) |link_info| {
                 const url_text = switch (link_info.action) {
                     .open => url_text: {
@@ -5467,6 +5477,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             {
                 self.renderer_state.mutex.lockUncancelable(global.io());
                 defer self.renderer_state.mutex.unlock(global.io());
+                self.io.terminal.finishReflow();
                 const sel = self.io.terminal.screens.active.selection orelse return false;
                 const tl = sel.topLeft(self.io.terminal.screens.active);
                 self.io.terminal.screens.active.scroll(.{ .pin = tl });
@@ -5845,6 +5856,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
         .adjust_selection => |direction| {
             self.renderer_state.mutex.lockUncancelable(global.io());
             defer self.renderer_state.mutex.unlock(global.io());
+            self.io.terminal.finishReflow();
 
             const screen: *terminal.Screen = self.io.terminal.screens.active;
             const sel = if (screen.selection) |*sel| sel else {
@@ -5959,6 +5971,7 @@ fn writeScreenFile(
     {
         self.renderer_state.mutex.lockUncancelable(global.io());
         defer self.renderer_state.mutex.unlock(global.io());
+        self.io.terminal.finishReflow();
 
         // We only dump history if we have history. We still keep
         // the file and write the empty file to the pty so that this

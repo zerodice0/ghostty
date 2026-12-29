@@ -555,6 +555,7 @@ pub fn resize(
             .{
                 .cols = grid_size.columns,
                 .rows = grid_size.rows,
+                .defer_history = true,
                 .cell_size_px = .{
                     .width = self.size.cell.width,
                     .height = self.size.cell.height,
@@ -686,6 +687,8 @@ pub fn clearScreen(self: *Termio, td: *ThreadData, history: bool) !void {
         // for alt screen, we do nothing.
         if (self.terminal.screens.active_key == .alternate) return;
 
+        if (!history) self.terminal.finishReflow();
+
         // Clear our selection
         self.terminal.screens.active.clearSelection();
 
@@ -745,7 +748,7 @@ pub fn scrollViewport(
 pub fn jumpToPrompt(self: *Termio, delta: isize) void {
     self.renderer_state.mutex.lockUncancelable(global.io());
     defer self.renderer_state.mutex.unlock(global.io());
-    self.terminal.screens.active.scroll(.{ .delta_prompt = delta });
+    self.terminal.scrollViewport(.{ .delta_prompt = delta });
 }
 
 /// Called when focus is gained or lost (when focus events are enabled)

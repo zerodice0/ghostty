@@ -1877,6 +1877,8 @@ pub inline fn eraseHistory(
 ) void {
     defer self.assertIntegrity();
 
+    if (bl != null) self.pages.finishReflow();
+
     // Placements anchored in the erased rows are removed first, while
     // their pins still identify those rows. Erasing marks those pins as
     // garbage and moves them to the top-left of the retained rows.
@@ -2162,6 +2164,9 @@ pub const Resize = struct {
     /// lost from the top of the scrollback.
     reflow: bool = true,
 
+    /// Reflow cold history separately from the visible area.
+    defer_history: bool = false,
+
     /// Set this to enable prompt redraw on resize. This signals
     /// that the running program can redraw the prompt if the cursor is
     /// currently at a prompt. This detects OSC133 prompts lines and clears
@@ -2279,6 +2284,7 @@ pub inline fn resize(
         .rows = opts.rows,
         .cols = opts.cols,
         .reflow = opts.reflow,
+        .defer_history = opts.defer_history,
         .cursor = .{
             .x = self.cursor.x,
             .y = self.cursor.y,
@@ -2433,7 +2439,7 @@ pub inline fn resize(
 /// > echo hi_    (.prompt_continuation, cursor here)
 /// ```
 fn promptRedrawStart(
-    self: *const Screen,
+    self: *Screen,
     redraw: osc.semantic_prompt.Redraw,
     reflows: bool,
 ) ?Pin {
@@ -2463,13 +2469,15 @@ fn promptRedrawStart(
         },
         .true => start: {
             var it = self.cursor.page_pin.promptIterator(.left_up, null);
-            break :start it.next() orelse {
-                // This should never happen because promptIterator should always
-                // find a prompt if we already verified our row is some kind of
-                // prompt.
-                log.warn("cursor on prompt line but promptIterator found no prompt", .{});
-                break :start null;
-            };
+            if (it.next()) |p| break :start p;
+            if (self.pages.parked != null) {
+                // A multiline prompt can start before the parked boundary.
+                self.pages.finishReflow();
+                it = self.cursor.page_pin.promptIterator(.left_up, null);
+                if (it.next()) |p| break :start p;
+            }
+            log.warn("cursor on prompt line but promptIterator found no prompt", .{});
+            break :start null;
         },
     };
 }
@@ -3383,6 +3391,7 @@ pub fn selectLine(self: *const Screen, opts: SelectLine) ?Selection {
 /// Return the selection for all contents on the screen. Surrounding
 /// whitespace is omitted. If there is no selection, this returns null.
 pub fn selectAll(self: *Screen) ?Selection {
+    self.pages.finishReflow();
     const start = selectAllBoundary(self.pages.getTopLeft(.screen), .right_down) orelse return null;
     const end = selectAllBoundary(self.pages.getBottomRight(.screen).?, .left_up).?;
     return .init(start, end, false);
