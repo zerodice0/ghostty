@@ -143,6 +143,7 @@ drepper
 dungdm93
 dzhlobo
 edsarmiento
+eikehein
 ekaterinepapava
 ekusiadadus
 elias8
@@ -189,6 +190,7 @@ heaths
 heddxh heddxh
 heitoraugustoln
 helium777
+hermanmalik
 -highimpact-dev Disrespectful AI user
 hlcfan
 howdeploy
@@ -267,6 +269,7 @@ lotheac
 louisunlimited
 luisnquin
 lynicis
+m-cro
 mac0ne
 mackness
 maddythewisp
